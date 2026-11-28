@@ -245,7 +245,8 @@ func TestImportResultsPanelShowsPerFileOutcomes(t *testing.T) {
 	}
 }
 
-// #36：导出菜单项必须说清楚导出的是已保存版本还是当前编辑器内容。
+// #36：导出菜单项必须说清楚导出的是已保存版本还是当前编辑器内容，
+// 并在草稿未保存时同时给出"保存后导出"和"只导出已保存版本"两条路。
 func TestExportMenuLabelsDistinguishSavedAndDraftVersions(t *testing.T) {
 	svc, _ := newRealHostsService(t, "127.0.0.1 a.com\n")
 	model := newAdminWorkbench(t, svc)
@@ -253,21 +254,71 @@ func TestExportMenuLabelsDistinguishSavedAndDraftVersions(t *testing.T) {
 	model.Load()
 	model.SelectProfile(model.Profiles[0].ID)
 
-	if got := model.ExportMenuTitle(); got != "Export…" {
-		t.Fatalf("title = %q, want the plain export label", got)
+	entries := model.ExportMenuEntries()
+	if len(entries) != 1 {
+		t.Fatalf("entries = %+v, want a single export item", entries)
 	}
-	if !strings.Contains(model.ExportMenuSubtitle(), "saved profile") {
-		t.Fatalf("subtitle = %q, must name the exported version", model.ExportMenuSubtitle())
+	if entries[0].Title != "Export…" {
+		t.Fatalf("title = %q, want the plain export label", entries[0].Title)
+	}
+	if !strings.Contains(entries[0].Subtitle, "saved profile") {
+		t.Fatalf("subtitle = %q, must name the exported version", entries[0].Subtitle)
 	}
 
 	model.Editor.Select(0, 0)
 	model.Editor.Insert("10.0.0.9 draft.local\n")
 	model.SyncFromEditor()
-	if got := model.ExportMenuTitle(); got != "Save and Export…" {
-		t.Fatalf("title = %q, want the save-then-export label", got)
+	entries = model.ExportMenuEntries()
+	if len(entries) != 2 {
+		t.Fatalf("entries = %+v, want both a save-then-export and a saved-version item", entries)
 	}
-	if !strings.Contains(model.ExportMenuSubtitle(), "draft") {
-		t.Fatalf("subtitle = %q, must mention the draft", model.ExportMenuSubtitle())
+	if entries[0].Title != "Save and Export…" {
+		t.Fatalf("title = %q, want the save-then-export label", entries[0].Title)
+	}
+	if !strings.Contains(entries[0].Subtitle, "Saves your changes") {
+		t.Fatalf("subtitle = %q, must mention the save", entries[0].Subtitle)
+	}
+	if entries[1].Title != "Export Saved Version…" {
+		t.Fatalf("title = %q, want the saved-version label", entries[1].Title)
+	}
+	if !strings.Contains(entries[1].Subtitle, "unsaved changes stay") {
+		t.Fatalf("subtitle = %q, must say the draft is left alone", entries[1].Subtitle)
+	}
+}
+
+// #36：草稿有未保存修改时，"只导出已保存版本"必须导出存储里的内容，
+// 且草稿原样留在编辑器里（不被保存、也不被丢弃）。
+func TestExportSavedVersionLeavesDraftUntouched(t *testing.T) {
+	svc, _ := newRealHostsService(t, "127.0.0.1 saved.local\n")
+	exportDir := t.TempDir()
+	model := newAdminWorkbench(t, svc)
+	model.Load()
+	model.SelectProfile(model.Profiles[0].ID)
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("10.0.0.9 draft.local\n")
+	model.SyncFromEditor()
+	model.Picker = fakePicker{dir: exportDir}
+
+	model.ExportSavedVersion()
+	if model.Problem != nil {
+		t.Fatalf("export problem = %+v", model.Problem)
+	}
+	if !model.Modified() {
+		t.Fatal("exporting the saved version must not save the draft")
+	}
+	entries, err := os.ReadDir(exportDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("exports = %v err=%v", entries, err)
+	}
+	data, err := os.ReadFile(filepath.Join(exportDir, entries[0].Name()))
+	if err != nil {
+		t.Fatalf("read export: %v", err)
+	}
+	if !strings.Contains(string(data), "saved.local") {
+		t.Fatalf("exported content = %q, want the stored profile", data)
+	}
+	if strings.Contains(string(data), "draft.local") {
+		t.Fatalf("exported content = %q, must not contain the unsaved draft", data)
 	}
 }
 
@@ -387,5 +438,56 @@ func TestImportIsReachableFromTheEmptyView(t *testing.T) {
 	tester.Frame()
 	if len(model.PendingImportFiles) != 1 {
 		t.Fatalf("pending files = %v, want the import preview to open", model.PendingImportFiles)
+	}
+}
+
+// #36：全部导入失败时往往一个 Profile 都没有，此时逐项原因不能因为
+// "没有选中 Profile"而看不见。
+func TestImportResultsShowEvenWithoutAnyProfile(t *testing.T) {
+	svc, _ := newRealHostsService(t)
+	importDir := t.TempDir()
+	writeHostsFile(t, importDir, "bad.hosts", "not-an-ip bad.local\n")
+	model := newAdminWorkbench(t, svc)
+	model.Load()
+	model.Picker = fakePicker{dir: importDir}
+
+	model.ImportFromDirectory()
+	model.ConfirmImport()
+	if len(model.Profiles) != 0 {
+		t.Fatalf("profiles = %+v, want none", model.Profiles)
+	}
+
+	tester := ui.NewTester(model.View, 1120, 760)
+	tester.Frame()
+	if !tester.HasText("bad.hosts") {
+		t.Fatalf("per-file reason missing without a selected profile: %q", tester.Texts())
+	}
+}
+
+// #36：保存后不该还显示"未保存"。服务返回的是它自己的规范化文本
+// （一行多主机会被拆成多行），拿它跟编辑器文本比会让 Profile 永远
+// 停在"未保存"状态——退出时还会误报有草稿要丢。
+func TestSaveClearsTheUnsavedFlag(t *testing.T) {
+	svc, _ := newRealHostsService(t, "127.0.0.1 a.com\n")
+	model := newAdminWorkbench(t, svc)
+	model.Load()
+	model.SelectProfile(model.Profiles[0].ID)
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("127.0.0.1 b.com c.com\n")
+	model.SyncFromEditor()
+	if !model.Modified() {
+		t.Fatal("draft not modified")
+	}
+
+	model.Save()
+	if model.Problem != nil {
+		t.Fatalf("save problem = %+v", model.Problem)
+	}
+	if model.Modified() {
+		draft := model.currentDraft()
+		t.Fatalf("still modified after save: content=%q saved=%q", draft.content, draft.savedContent)
+	}
+	if model.hasUnsavedDrafts() {
+		t.Fatal("no draft should be reported as unsaved after save")
 	}
 }

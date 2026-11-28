@@ -255,6 +255,19 @@ func (m *HostsWorkbenchModel) Save() {
 	m.Phase = HostsPhaseApplying
 	m.BusyLabel = "Saving profile…"
 	m.Problem = nil
+	m.saveCurrentDraft(id, ctx, func() {
+		m.refreshProfiles(id, ctx)
+	})
+}
+
+// saveCurrentDraft 保存当前草稿，成功后交给 after 继续后续流程（导出、
+// 预览等）；保存失败则中止后续流程并展示错误。三条"先存后做"的路径
+// 共用这一份保存逻辑，避免各自复制后走偏（#36 review）。
+func (m *HostsWorkbenchModel) saveCurrentDraft(id uint64, ctx context.Context, after func()) {
+	draft := m.currentDraft()
+	if draft == nil {
+		return
+	}
 	profileID := m.SelectedID
 	content := draft.content
 	revision := draft.revision
@@ -268,7 +281,10 @@ func (m *HostsWorkbenchModel) Save() {
 			if !m.current(id) {
 				return
 			}
-			draft.savedContent = detail.Content
+			// savedContent 记的是"上次保存的编辑器文本"，不是服务返回的
+			// 规范化文本：服务把规则重新渲染过（如一行多主机拆成多行），
+			// 拿渲染结果跟编辑器文本比会让 Profile 永远停在"未保存"。
+			draft.savedContent = content
 			draft.revision = detail.Revision
 			if m.Staged != nil {
 				// 分栏预览下 Save 是修复流程的自然一步：保留计划与冲突
@@ -277,7 +293,7 @@ func (m *HostsWorkbenchModel) Save() {
 				m.PreviewNeedsUpdate = true
 			}
 		})
-		m.refreshProfiles(id, ctx)
+		after()
 	})
 }
 
@@ -314,21 +330,7 @@ func (m *HostsWorkbenchModel) saveDraftThenPreviewApply() {
 	profileID := m.SelectedID
 	profile := m.selectedProfile()
 	ensureEnabled := profile != nil && !profile.Enabled
-	content := draft.content
-	revision := draft.revision
-	m.runAsync(func() {
-		detail, err := m.Service.SaveProfile(ctx, profileID, content, revision)
-		if err != nil {
-			m.dispatchError(id, "save", err)
-			return
-		}
-		m.dispatch(func() {
-			if !m.current(id) {
-				return
-			}
-			draft.savedContent = detail.Content
-			draft.revision = detail.Revision
-		})
+	m.saveCurrentDraft(id, ctx, func() {
 		m.refreshProfilesThenPreview(id, ctx, profileID, true, ensureEnabled)
 	})
 }

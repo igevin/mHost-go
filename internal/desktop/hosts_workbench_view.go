@@ -58,6 +58,9 @@ func (m *HostsWorkbenchModel) View(c *ui.Context) {
 				}
 			})
 		}
+		// 导入结果面板放在横幅下面、与 Profile 是否被选中无关：全部导入
+		// 失败时往往一个 Profile 都没有，逐项原因恰恰是这时唯一的反馈。
+		m.importResultsPanel(c)
 
 		if len(m.Profiles) == 0 {
 			m.hostsEmptyView(c)
@@ -85,7 +88,6 @@ func (m *HostsWorkbenchModel) View(c *ui.Context) {
 						}).Grow(1).FillWidth()
 					}
 					m.receiptArea(c)
-					m.importResultsPanel(c)
 				}
 			})
 		})
@@ -438,10 +440,12 @@ func (m *HostsWorkbenchModel) profileActionsMenu(c *ui.Context, profile *app.Hos
 		if menu.Item(enableLabel).Disabled(m.busy()).Subtitle("Storage state · not the same as Active").Chosen() {
 			m.ToggleSelectedEnabled()
 		}
-		exportItem := menu.Item(m.ExportMenuTitle()).Disabled(m.busy() || m.Picker == nil)
-		exportItem.Subtitle(m.ExportMenuSubtitle())
-		if exportItem.Chosen() {
-			m.ExportSelected()
+		for _, entry := range m.ExportMenuEntries() {
+			exportItem := menu.Item(entry.Title).Disabled(m.busy() || m.Picker == nil)
+			exportItem.Subtitle(entry.Subtitle)
+			if exportItem.Chosen() {
+				entry.Action()
+			}
 		}
 		menu.Separator()
 		if menu.Item("Delete").Danger().Disabled(m.busy() || profile.Protected).Chosen() {

@@ -41,6 +41,15 @@ func (s *Service) ExportProfile(ctx context.Context, profileID, dir string) (str
 	if strings.TrimSpace(dir) == "" {
 		return "", &app.UIError{Kind: app.ErrorInvalidPath, Message: "Choose an export directory"}
 	}
+	// 目标目录必须已经存在。原子写会顺手建目录，那会把用户路径拼错
+	// 变成"静默长出一棵目录树"。
+	info, err := os.Stat(dir)
+	if err != nil {
+		return "", &app.UIError{Kind: app.ErrorInvalidPath, Message: "Export failed", Path: dir, Detail: err.Error(), Cause: err}
+	}
+	if !info.IsDir() {
+		return "", &app.UIError{Kind: app.ErrorInvalidPath, Message: "Choose an export directory", Path: dir}
+	}
 	name := sanitizeFileName(detail.Name)
 	if name == "" {
 		name = "profile"
@@ -85,10 +94,12 @@ func (s *Service) ImportProfileFile(ctx context.Context, path string) (app.Profi
 		result.Reason = "not a .hosts file"
 		return result, &app.UIError{Kind: app.ErrorValidation, Message: "Choose a .hosts file", Path: path}
 	}
-	data, err := os.ReadFile(path)
+	data, err := s.volume.ReadFile(path)
 	if err != nil {
 		result.Status = app.ProfileImportFailed
-		result.Reason = "cannot read the file"
+		// 原因里带上底层错误（权限不足 / 文件不存在 / 是目录……），
+		// 否则逐项结果只有一句"读不到"，用户无从下手。
+		result.Reason = "cannot read the file: " + err.Error()
 		return result, &app.UIError{Kind: app.ErrorInvalidPath, Message: "Cannot read the file", Path: path, Detail: err.Error(), Cause: err}
 	}
 	name := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))

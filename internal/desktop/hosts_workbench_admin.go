@@ -323,14 +323,23 @@ func uniqueProfileName(base string, existing []string) string {
 }
 
 // ExportSelected 把当前 profile 导出到用户选择的目录（.hosts 文本）。
-// 草稿有未保存修改时先保存再导出，保证导出内容与用户看到的编辑器
-// 内容一致（#36）；否则导出的是已保存版本。
+// 草稿有未保存修改时先保存再导出（导出的是保存后的 profile 内容）；
+// 否则直接导出已保存版本。
 func (m *HostsWorkbenchModel) ExportSelected() {
 	if m.busy() || m.Admin == nil || m.Picker == nil || m.SelectedID == "" {
 		return
 	}
 	if m.Modified() {
 		m.saveDraftThenExport()
+		return
+	}
+	m.ExportSavedVersion()
+}
+
+// ExportSavedVersion 只导出已保存的 profile，不碰当前草稿——草稿有
+// 未保存修改（甚至保存不了）时，用户仍需要拿到已保存版本的文件。
+func (m *HostsWorkbenchModel) ExportSavedVersion() {
+	if m.busy() || m.Admin == nil || m.Picker == nil || m.SelectedID == "" {
 		return
 	}
 	id, ctx := m.beginOperation()
@@ -341,7 +350,7 @@ func (m *HostsWorkbenchModel) ExportSelected() {
 }
 
 // saveDraftThenExport 先保存当前草稿再导出；保存失败时中止导出，
-// 避免导出"已保存版本"却让用户以为导出的是编辑器内容。
+// 避免导出的是另一个版本却让用户以为是刚编辑的内容。
 func (m *HostsWorkbenchModel) saveDraftThenExport() {
 	draft := m.currentDraft()
 	if m.busy() || m.Service == nil || draft == nil || !m.Modified() {
@@ -352,23 +361,24 @@ func (m *HostsWorkbenchModel) saveDraftThenExport() {
 	m.BusyLabel = "Saving profile…"
 	m.Problem = nil
 	profileID := m.SelectedID
-	content := draft.content
-	revision := draft.revision
-	m.runAsync(func() {
-		detail, err := m.Service.SaveProfile(ctx, profileID, content, revision)
-		if err != nil {
-			m.dispatchError(id, "save", err)
-			return
-		}
-		m.dispatch(func() {
-			if !m.current(id) {
-				return
-			}
-			draft.savedContent = detail.Content
-			draft.revision = detail.Revision
-			m.BusyLabel = "Exporting…"
-		})
+	m.saveCurrentDraft(id, ctx, func() {
+		// 列表里的规则数与修订号跟着这次保存一起刷新，别让侧栏留着旧值。
+		m.refreshProfilesAfterSave(id, ctx)
 		m.exportSelectedWith(id, ctx, profileID, true)
+	})
+}
+
+// refreshProfilesAfterSave 在 worker 侧刷新列表，再在主线程合并；不
+// 改 Phase——后续的导出流程还要继续用同一个 operation。
+func (m *HostsWorkbenchModel) refreshProfilesAfterSave(id uint64, ctx context.Context) {
+	profiles, err := m.Service.ListProfiles(ctx)
+	if err != nil {
+		return
+	}
+	m.dispatch(func() {
+		if m.current(id) {
+			m.Profiles = profiles
+		}
 	})
 }
 
@@ -404,7 +414,7 @@ func (m *HostsWorkbenchModel) exportSelectedWith(id uint64, ctx context.Context,
 				return
 			}
 			if savedDraft {
-				m.Info = "Draft saved · exported to " + path
+				m.Info = "Changes saved · exported to " + path
 			} else {
 				m.Info = "Exported the saved profile to " + path
 			}
@@ -414,21 +424,38 @@ func (m *HostsWorkbenchModel) exportSelectedWith(id uint64, ctx context.Context,
 	})
 }
 
-// ExportMenuTitle 返回导出菜单项的标题。有未保存修改时明确说清会先
-// 保存，避免"导出的是哪个版本"只能靠猜（#36）。
-func (m *HostsWorkbenchModel) ExportMenuTitle() string {
+// ExportMenuEntries 返回导出菜单项。草稿有未保存修改时给两条路：
+// 保存后导出，或直接导出已保存版本——让"导出的是哪个版本"由用户决定，
+// 而不是靠按钮禁用把人堵死（#36）。
+func (m *HostsWorkbenchModel) ExportMenuEntries() []ExportMenuEntry {
 	if m.Modified() {
-		return "Save and Export…"
+		return []ExportMenuEntry{
+			{
+				Title:    "Save and Export…",
+				Subtitle: "Saves your changes, then writes the profile to the chosen folder",
+				Action:   m.ExportSelected,
+			},
+			{
+				Title:    "Export Saved Version…",
+				Subtitle: "Writes the stored profile; your unsaved changes stay in the editor",
+				Action:   m.ExportSavedVersion,
+			},
+		}
 	}
-	return "Export…"
+	return []ExportMenuEntry{
+		{
+			Title:    "Export…",
+			Subtitle: "Writes the saved profile into the chosen folder",
+			Action:   m.ExportSelected,
+		},
+	}
 }
 
-// ExportMenuSubtitle 说明这一项导出的到底是哪个版本的内容。
-func (m *HostsWorkbenchModel) ExportMenuSubtitle() string {
-	if m.Modified() {
-		return "Saves the current draft, then writes it to the chosen folder"
-	}
-	return "Writes the saved profile into the chosen folder"
+// ExportMenuEntry 是一条导出菜单项。
+type ExportMenuEntry struct {
+	Title    string
+	Subtitle string
+	Action   func()
 }
 
 // ImportFromDirectory 让用户选目录，列出其中的 .hosts 文件交给用户
@@ -477,6 +504,9 @@ func (m *HostsWorkbenchModel) ImportFromDirectory() {
 				m.Info = "No .hosts files found in " + dir
 				return
 			}
+			// 新的一批导入开始准备：清掉上一批的结果，避免旧行被当成
+			// 这一批的反馈读。
+			m.ImportResults = nil
 			m.PendingImportDir = dir
 			m.PendingImportFiles = files
 		})

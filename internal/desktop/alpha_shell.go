@@ -487,7 +487,7 @@ func (m *AlphaModel) settingsView(c *ui.Context) {
 			ui.Text(c, "System hosts: "+m.Boot.HostsPath)
 		}
 		ui.Text(c, fmt.Sprintf("Apply backups: %d", m.backupCount)).SingleLine()
-		ui.Text(c, "Import/Export: use the Import… / Export… buttons on the Hosts page.").FontSize(12).TextColor(theme.TextMuted)
+		ui.Text(c, "Import/Export: use “Import Folder…” in the profile list, and “Export…” under Profile actions on the Hosts page.").FontSize(12).TextColor(theme.TextMuted)
 		ui.Text(c, "DNS and AdBlock are not part of the Hosts-only Alpha.").FontSize(12).TextColor(theme.TextMuted)
 	})
 }

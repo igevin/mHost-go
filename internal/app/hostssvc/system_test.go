@@ -253,3 +253,40 @@ func TestExportProfileKeepsUnicodeName(t *testing.T) {
 		t.Fatalf("basename = %q, want 默认.hosts", filepath.Base(path))
 	}
 }
+
+// #36：导出目标目录必须已经存在——原子写会顺手建目录，那会把用户
+// 拼错的路径变成"静默长出一棵目录树"。
+func TestExportProfileRejectsMissingDirectory(t *testing.T) {
+	profile := testProfile("11111111-1111-4111-8111-111111111111", "office", "127.0.0.1 a.com\n")
+	env := newTestEnv(t, "127.0.0.1 keep.me\n", profile)
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+
+	if _, err := env.service.ExportProfile(context.Background(), profile.ID, missing); err == nil {
+		t.Fatal("exporting into a missing directory must fail")
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatalf("the missing directory must not be created: %v", err)
+	}
+}
+
+// #36：读不到文件的原因必须带上底层错误，用户才分得清是权限问题、
+// 文件不存在还是把目录当成了文件。
+func TestImportProfileFileFailureReasonCarriesCause(t *testing.T) {
+	env := newTestEnv(t, "127.0.0.1 keep.me\n")
+	dir := t.TempDir()
+	blocked := filepath.Join(dir, "blocked.hosts")
+	if err := os.Mkdir(blocked, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	result, err := env.service.ImportProfileFile(context.Background(), blocked)
+	if err == nil {
+		t.Fatal("an unreadable file must fail")
+	}
+	if !strings.Contains(result.Reason, "cannot read the file") {
+		t.Fatalf("reason = %q, want the read failure", result.Reason)
+	}
+	if len(result.Reason) <= len("cannot read the file") {
+		t.Fatalf("reason = %q, want the underlying cause appended", result.Reason)
+	}
+}
