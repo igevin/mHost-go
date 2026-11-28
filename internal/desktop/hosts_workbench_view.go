@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
@@ -16,7 +17,9 @@ func (m *HostsWorkbenchModel) View(c *ui.Context) {
 	}
 	m.SyncFromEditor()
 	m.updateHostsDiagnostics()
-	ui.Column(c).Fill().Children(func() {
+	ui.Column(c).Fill().OnShortcut(ui.Cmd, ui.KeyN, func() {
+		m.RequestCreateProfile()
+	}).Children(func() {
 		if !m.Chromeless {
 			m.chromeHeader(c, theme)
 		}
@@ -68,8 +71,72 @@ func (m *HostsWorkbenchModel) View(c *ui.Context) {
 			})
 		})
 	})
+	m.createProfileDialog(c)
+	m.renameProfileDialog(c)
 	m.pendingQuitDialog(c)
 	m.pendingDeleteDialog(c)
+}
+
+func (m *HostsWorkbenchModel) createProfileDialog(c *ui.Context) {
+	if !m.PendingCreate {
+		return
+	}
+	open := true
+	ui.Modal(c, &open, func() {
+		ui.Column(c).Width(360).Gap(12).Padding(16).Children(func() {
+			ui.Text(c, "New Profile").FontSize(18).Bold()
+			ui.Text(c, "Choose a name for this hosts profile.").FontSize(12).TextColor(c.Theme().TextMuted)
+			name := ui.TextInput(c, &m.createName).AutoFocus().Placeholder("Profile name")
+			if strings.TrimSpace(m.createName) == "" {
+				name.Error("Name is required")
+			}
+			if name.Submitted() {
+				m.ConfirmCreateProfile()
+			}
+			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+				if ui.Button(c, "Cancel").Clicked() {
+					m.CancelCreateProfile()
+				}
+				if ui.PrimaryButton(c, "Create").Disabled(strings.TrimSpace(m.createName) == "").Clicked() {
+					m.ConfirmCreateProfile()
+				}
+			})
+		})
+	})
+	if !open {
+		m.CancelCreateProfile()
+	}
+}
+
+func (m *HostsWorkbenchModel) renameProfileDialog(c *ui.Context) {
+	if m.PendingRename == "" {
+		return
+	}
+	open := true
+	ui.Modal(c, &open, func() {
+		ui.Column(c).Width(360).Gap(12).Padding(16).Children(func() {
+			ui.Text(c, "Rename Profile").FontSize(18).Bold()
+			ui.Text(c, "Rules and system hosts content stay unchanged.").FontSize(12).TextColor(c.Theme().TextMuted)
+			name := ui.TextInput(c, &m.renameName).AutoFocus().Placeholder("Profile name")
+			if strings.TrimSpace(m.renameName) == "" {
+				name.Error("Name is required")
+			}
+			if name.Submitted() {
+				m.ConfirmRenameProfile()
+			}
+			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+				if ui.Button(c, "Cancel").Clicked() {
+					m.CancelRenameProfile()
+				}
+				if ui.PrimaryButton(c, "Rename").Disabled(strings.TrimSpace(m.renameName) == "").Clicked() {
+					m.ConfirmRenameProfile()
+				}
+			})
+		})
+	})
+	if !open {
+		m.CancelRenameProfile()
+	}
 }
 
 func (m *HostsWorkbenchModel) pendingQuitDialog(c *ui.Context) {
@@ -161,53 +228,64 @@ func (m *HostsWorkbenchModel) hostsEmptyView(c *ui.Context) {
 
 func (m *HostsWorkbenchModel) profileSidebar(c *ui.Context) {
 	theme := c.Theme()
-	ui.Column(c).Width(230).FillHeight().Padding(10, 12).Gap(4).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
+	profiles := m.filteredProfiles()
+	ui.Column(c).Width(230).FillHeight().Padding(10, 12).Gap(6).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "PROFILES").FontSize(11).TextColor(theme.TextMuted).Grow(1)
 			if m.Admin != nil && ui.Button(c, "＋ New").Disabled(m.busy()).Clicked() {
-				m.CreateNewProfile()
+				m.RequestCreateProfile()
 			}
 		})
-		if len(m.Profiles) > 4 {
-			ui.TextInput(c, &m.SearchQuery)
+		if m.Admin != nil && m.Picker != nil && ui.Button(c, "Import…").Disabled(m.busy()).Clicked() {
+			m.ImportFromDirectory()
 		}
-		profiles := m.filteredProfiles()
+		if len(m.Profiles) > 0 {
+			ui.TextInput(c, &m.SearchQuery).Placeholder("Search profiles")
+		}
 		if len(profiles) == 0 && m.SearchQuery != "" {
 			ui.Text(c, "No profiles match").FontSize(12).TextColor(theme.TextMuted)
 		}
 		for _, profile := range profiles {
-			label := profile.Name
-			if !profile.Enabled {
-				label += "  ⏸"
-			}
-			if draft := m.drafts[profile.ID]; draft != nil && draft.content != draft.savedContent {
-				label += " ●"
-			}
-			if profile.Protected {
-				label += "  🔒"
-			}
-			clicked := false
-			if profile.ID == m.SelectedID {
-				clicked = ui.PrimaryButton(c, label).Disabled(m.busy()).Clicked()
-			} else {
-				clicked = ui.Button(c, label).Disabled(m.busy()).Clicked()
-			}
-			if clicked {
-				m.SelectProfile(profile.ID)
-			}
+			m.profileListRow(c, profile)
 		}
 		ui.Spacer(c)
-		ui.Text(c, m.appliedStatusText()).FontSize(11).TextColor(theme.TextMuted)
+		ui.Text(c, m.activeStatusText()).FontSize(11).TextColor(theme.TextMuted).MinWidth(0).SingleLine().Ellipsis("…")
 	})
 }
 
-func (m *HostsWorkbenchModel) appliedStatusText() string {
-	if m.Applied.ProfileID == "" {
-		return "Managed block: none applied"
+func (m *HostsWorkbenchModel) profileListRow(c *ui.Context, profile app.HostsProfile) {
+	theme := c.Theme()
+	selected := profile.ID == m.SelectedID
+	item := ui.ButtonBase(c).FillWidth().Padding(8, 10).Radius(theme.Radius).Tooltip(profile.Name)
+	if selected {
+		item.Background(theme.Accent.Alpha(0.16))
 	}
-	status := "Managed block: " + m.Applied.ProfileName
+	if item.Disabled(m.busy()).Clicked() {
+		m.SelectProfile(profile.ID)
+	}
+	item.Children(func() {
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			name := ui.Text(c, profile.Name).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			if selected {
+				name.Bold()
+			}
+			if draft := m.drafts[profile.ID]; draft != nil && draft.content != draft.savedContent {
+				ui.Badge(c, "Unsaved")
+			}
+			if !profile.Enabled {
+				ui.Badge(c, "Disabled")
+			}
+		})
+	})
+}
+
+func (m *HostsWorkbenchModel) activeStatusText() string {
+	if m.Applied.ProfileID == "" {
+		return "No active profile"
+	}
+	status := "Active: " + m.Applied.ProfileName
 	if m.Applied.Drifted {
-		status += " · drifted"
+		status += " · changed outside mHost"
 	}
 	return status
 }
@@ -216,55 +294,66 @@ func (m *HostsWorkbenchModel) profileHeader(c *ui.Context) {
 	theme := c.Theme()
 	profile := m.selectedProfile()
 	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-		if profile != nil {
-			ui.Text(c, profile.Name).FontSize(20).Bold()
-		}
-		if m.Modified() {
-			ui.Badge(c, "Modified")
-		} else {
-			ui.Badge(c, "Stored")
-		}
-		if profile != nil && profile.Protected {
-			ui.Badge(c, "Read only")
-		}
-		if m.Applied.ProfileID == m.SelectedID && m.SelectedID != "" {
-			if m.Applied.Drifted {
-				ui.Badge(c, "Drifted")
-			} else {
-				ui.Badge(c, "Applied")
-			}
-		}
-		if profile != nil {
-			ui.Text(c, fmt.Sprintf("%d rules", profile.RuleCount)).FontSize(12).TextColor(theme.TextMuted)
-		}
+		ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				if profile != nil {
+					ui.Text(c, profile.Name).FontSize(20).Bold().Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				}
+				if m.Modified() {
+					ui.Badge(c, "Unsaved")
+				} else {
+					ui.Badge(c, "Saved")
+				}
+				if m.Applied.ProfileID == m.SelectedID && m.SelectedID != "" {
+					if m.Applied.Drifted {
+						ui.Badge(c, "Changed outside mHost")
+					} else {
+						ui.Badge(c, "Active")
+					}
+				}
+			})
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				if profile != nil {
+					ui.Text(c, fmt.Sprintf("%d rules", profile.RuleCount)).FontSize(12).TextColor(theme.TextMuted).SingleLine()
+				}
+				if profile != nil && profile.Protected {
+					ui.Badge(c, "Read only")
+				}
+			})
+		})
 		if m.Admin != nil && profile != nil {
-			enableLabel := "Disable"
-			if !profile.Enabled {
-				enableLabel = "Enable"
-			}
-			if ui.Button(c, enableLabel).Disabled(m.busy()).Clicked() {
-				m.ToggleSelectedEnabled()
-			}
-			if ui.Button(c, "Duplicate").Disabled(m.busy()).Clicked() {
-				m.DuplicateSelected()
-			}
-			if ui.Button(c, "Delete").Disabled(m.busy() || profile.Protected).Clicked() {
-				m.RequestDelete(profile.ID)
-			}
-			exportDisabled := m.busy() || m.Picker == nil || m.Modified()
-			if ui.Button(c, "Export…").Disabled(exportDisabled).Clicked() {
-				m.ExportSelected()
-			}
-			if m.Modified() {
-				ui.Text(c, "Export stores the saved profile · save first").FontSize(11).TextColor(theme.TextMuted)
-			}
+			m.profileActionsMenu(c, profile)
 		}
-		if m.Admin != nil && ui.Button(c, "Import…").Disabled(m.busy() || m.Picker == nil).Clicked() {
-			m.ImportFromDirectory()
-		}
-		ui.Spacer(c)
-		ui.Text(c, m.appliedStatusText()).FontSize(12).TextColor(theme.TextMuted)
 	})
+}
+
+func (m *HostsWorkbenchModel) profileActionsMenu(c *ui.Context, profile *app.HostsProfile) {
+	ui.MenuButton(c, "Profile actions", func(menu *ui.Menu) {
+		if menu.Item("Rename…").Disabled(m.busy() || profile.Protected).Chosen() {
+			m.RequestRenameProfile()
+		}
+		if menu.Item("Duplicate").Disabled(m.busy()).Chosen() {
+			m.DuplicateSelected()
+		}
+		enableLabel := "Disable Profile"
+		if !profile.Enabled {
+			enableLabel = "Enable Profile"
+		}
+		if menu.Item(enableLabel).Disabled(m.busy()).Subtitle("Storage state · not the same as Active").Chosen() {
+			m.ToggleSelectedEnabled()
+		}
+		exportItem := menu.Item("Export…").Disabled(m.busy() || m.Picker == nil || m.Modified())
+		if m.Modified() {
+			exportItem.Subtitle("Save the current draft first")
+		}
+		if exportItem.Chosen() {
+			m.ExportSelected()
+		}
+		menu.Separator()
+		if menu.Item("Delete").Danger().Disabled(m.busy() || profile.Protected).Chosen() {
+			m.RequestDelete(profile.ID)
+		}
+	}).Disabled(m.busy())
 }
 
 func (m *HostsWorkbenchModel) toolbar(c *ui.Context) {
@@ -280,8 +369,15 @@ func (m *HostsWorkbenchModel) toolbar(c *ui.Context) {
 		}
 		ui.Spacer(c)
 		if m.Staged == nil {
-			if ui.PrimaryButton(c, "Apply…").Disabled(m.busy() || m.SelectedID == "").Clicked() {
+			applyLabel := "Apply…"
+			if profile := m.selectedProfile(); profile != nil && !profile.Enabled {
+				applyLabel = "Enable and Preview…"
+			}
+			if ui.PrimaryButton(c, applyLabel).Disabled(m.busy() || m.SelectedID == "").Clicked() {
 				m.StartApply()
+			}
+			if profile := m.selectedProfile(); profile != nil && !profile.Enabled {
+				ui.Text(c, "This profile is disabled · enabling allows applying it").FontSize(11).TextColor(theme.TextMuted)
 			}
 		} else {
 			if ui.Button(c, "Cancel Preview").Disabled(m.busy()).Clicked() {

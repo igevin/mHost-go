@@ -14,7 +14,7 @@ Hosts Rewrite Workbench 是 #16 的交互验证台：证明新设计的 hosts �
 - Save（存草稿）与 Apply（改写管理块）仍然显式区分；有未保存草稿时 Apply… 先自动保存，再进入预览和最终确认，顺序及失败原因可见。
 - staged 内嵌预览替代模态弹窗：diff、冲突与保留选择、备份说明在同一面板内。
 - Apply 回执常驻；失败时 Rollback 是回执区的持久动作，不依赖弹窗存续。
-- 存储态（Stored/Modified）与应用态（Applied/Drifted）分离展示。
+- 存储态（Saved/Unsaved）与应用态（Active/Changed outside mHost）分离展示。
 
 非目标：
 
@@ -32,7 +32,7 @@ Hosts Rewrite Workbench 是 #16 的交互验证台：证明新设计的 hosts �
 | 默认只读，点 Edit Rules 进入编辑，草稿在 View/Editor 双份维护 | 选中即编辑；草稿存 per-profile 草稿表，切换不丢失 |
 | 校验错误列表堆在编辑器下方，与行脱节 | editor 原生 diagnostics 落到行；问题面板点击跳行 |
 | different-IP 冲突静默禁用 Confirm | 冲突列出 domain/行/IP，必须选择保留哪个 IP 才能 Apply |
-| Enable/Disable 开关同时改 Profile 态并触发改写 | Save 为显式保存；Apply… 是带预览的最终改写入口，必要时先保存草稿；Header 分示 Stored/Modified 与 Applied/Drifted |
+| Enable/Disable 开关同时改 Profile 态并触发改写 | Save 为显式保存；Apply… 是带预览的最终改写入口，必要时先保存草稿；Header 分示 Saved/Unsaved 与 Active/Changed outside mHost |
 | 预览/执行中/成功/失败四态挤一个模态弹窗 | staged 内嵌预览面板（DiffView）+ 常驻回执区 |
 | Rollback 只在弹窗存活期间可用 | Rollback 是回执区的持久按钮 |
 | 带未保存修改切 Profile 直接丢草稿 | 直接切换且草稿按 Profile 保留；确认只出现在真正退出并可能丢草稿时 |
@@ -46,15 +46,15 @@ Hosts Rewrite Workbench 是 #16 的交互验证台：证明新设计的 hosts �
 ┌──────────────────────────────────────────────────────────────────────┐
 │ mHost  Phase 2 · Hosts Rewrite Workbench            [Reload Profiles] │
 ├──────────────┬───────────────────────────────────────────────────────┤
-│ PROFILES     │ Profile 名称  [Stored|Modified] [Applied|Drifted] 规则数│
-│  开发环境 ●   │ [Save]                    [Apply…]                   │
-│  冲突样本     │ ┌─ 编辑器（gutter 诊断、Cmd-F、行号）────────────────┐ │
-│  解析错误样本 │ └────────────────────────────────────────────────────┘ │
-│  内置系统 🔒  │ Ln/Col · 行数 · 诊断数                                │
-│              │ Problems (n) · 点击跳行                               │
+│ PROFILES     │ Profile 名称  [Saved|Unsaved] [Active|Changed outside] │
+│  开发环境     │ [Save]                    [Apply…]                   │
+│  [Unsaved]   │ ┌─ 编辑器（gutter 诊断、Cmd-F、行号）────────────────┐ │
+│  冲突样本     │ └────────────────────────────────────────────────────┘ │
+│  解析错误样本 │ Ln/Col · 行数 · 诊断数                                │
+│  [Read only] │ Problems (n) · 点击跳行                               │
 │              │ 常驻回执区（含 Rollback to Backup）                      │
 ├──────────────┴───────────────────────────────────────────────────────┤
-│ Managed block: 当前归属 Profile · drifted 状态                         │
+│ Active: 当前系统 Profile · changed outside mHost 状态                  │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -77,18 +77,18 @@ staged 预览状态替换编辑器区域：
 
 1. 初始空态只显示安全文案和 `Load Demo Profiles`；不访问任何真实数据。
 2. 加载后自动选中第一个 Profile，编辑器直接可编辑（单一可编辑表面）。
-3. Protected Profile 编辑器只读（🔒 标记）。
+3. Protected Profile 编辑器只读（Read only 文字标记）。
 4. `Reload Profiles` 重新读取列表与应用态，保留未保存草稿。
 
 ### 4.2 编辑与诊断
 
-1. 编辑直接写入当前 Profile 的草稿；Header 显示 `Modified`，侧栏对应项标记 ●。
+1. 编辑直接写入当前 Profile 的草稿；Header 显示 `Unsaved`，侧栏对应项显示 Unsaved 文字标记。
 2. 诊断在 Buffer Version 变化时重算（沿用 Phase 0 模式）：非法 IP、同域不同 IP 为 Error（阻断类），同 IP 重复为 Warning。
 3. 底部问题面板列出全部诊断；点击一条将光标跳到对应行（GoTo）。
 
 ### 4.3 保存
 
-1. `Save` 仅写 Profile 存储（Demo 中为内存），成功后回到 `Stored`，侧栏 ● 消失。
+1. `Save` 仅写 Profile 存储（Demo 中为内存），成功后回到 `Saved`，侧栏 Unsaved 标记消失。
 2. 保存按 Load 时的 Revision 乐观并发；冲突返回 stale 错误。
 3. 保存会使已 staged 的预览失效（服务侧 Revision 变化）。
 
@@ -111,8 +111,8 @@ staged 预览状态替换编辑器区域：
 
 ### 4.6 存储态与应用态
 
-- Header 显示当前 Profile 的 `Stored`/`Modified`。
-- 当管理块当前归属所选 Profile 时显示 `Applied`；Demo 服务可标记 drift，此时显示 `Drifted`。
+- Header 显示当前 Profile 的 `Saved`/`Unsaved`。
+- 当管理块当前归属所选 Profile 时显示 `Active`；Demo 服务可标记 drift，此时显示 `Changed outside mHost`。
 - 底部状态栏常显管理块归属与 drift 状态。
 
 ## 5. 状态模型与并发

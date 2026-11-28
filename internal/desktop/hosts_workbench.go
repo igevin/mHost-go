@@ -48,6 +48,8 @@ type HostsWorkbenchModel struct {
 
 	PendingDelete string
 	PendingQuit   bool
+	PendingCreate bool
+	PendingRename string
 	QuitRequested bool
 	DemoMode      bool
 	Chromeless    bool // Alpha 壳嵌入时隐藏自身标题栏（壳已有导航头）
@@ -71,6 +73,8 @@ type HostsWorkbenchModel struct {
 	savedForPreview   bool // Apply… 刚自动保存了草稿；取消预览时需说明系统未变
 	quitDiscard       bool // 用户明确选择不保存退出；允许框架后续 quit 事件
 	quitAfterSaveAll  bool
+	createName        string
+	renameName        string
 }
 
 func NewHostsWorkbenchModel(service app.HostsService) *HostsWorkbenchModel {
@@ -250,17 +254,25 @@ func (m *HostsWorkbenchModel) Save() {
 	})
 }
 
-// StartApply 是 Apply… 按钮入口：未修改时直接预览；有草稿时先保存，
-// 保存成功后再进入同一个预览流程。系统改写仍必须经过预览和最终确认。
+// StartApply 是 Apply… 按钮入口：有草稿时先保存；停用 Profile 随后显式
+// 启用；无草稿的启用 Profile 直接进入预览。系统改写仍必须经过预览和最终确认。
 func (m *HostsWorkbenchModel) StartApply() {
 	if m.busy() || m.SelectedID == "" {
 		return
 	}
-	if !m.Modified() {
-		m.PreviewApply()
+	profile := m.selectedProfile()
+	if profile == nil {
 		return
 	}
-	m.saveDraftThenPreviewApply()
+	if m.Modified() {
+		m.saveDraftThenPreviewApply()
+		return
+	}
+	if !profile.Enabled {
+		m.enableThenPreview(false)
+		return
+	}
+	m.PreviewApply()
 }
 
 func (m *HostsWorkbenchModel) saveDraftThenPreviewApply() {
@@ -272,6 +284,8 @@ func (m *HostsWorkbenchModel) saveDraftThenPreviewApply() {
 	m.Phase = HostsPhaseApplying
 	m.Problem = nil
 	profileID := m.SelectedID
+	profile := m.selectedProfile()
+	ensureEnabled := profile != nil && !profile.Enabled
 	content := draft.content
 	revision := draft.revision
 	m.runAsync(func() {
@@ -287,13 +301,41 @@ func (m *HostsWorkbenchModel) saveDraftThenPreviewApply() {
 			draft.savedContent = detail.Content
 			draft.revision = detail.Revision
 		})
-		m.refreshProfilesThenPreview(id, ctx, profileID)
+		m.refreshProfilesThenPreview(id, ctx, profileID, true, ensureEnabled)
 	})
 }
 
-// refreshProfilesThenPreview 在 worker 侧刷新列表，再在主线程生成预览；
-// 刷新失败不得继续预览。
-func (m *HostsWorkbenchModel) refreshProfilesThenPreview(id uint64, ctx context.Context, profileID string) {
+// enableThenPreview 将停用 Profile 显式启用后继续 Apply 流程；这是对用户
+// 点击 Enable and Preview… 的主动确认，不在后台隐式改变语义。
+func (m *HostsWorkbenchModel) enableThenPreview(savedForPreview bool) {
+	if m.busy() || m.Admin == nil || m.SelectedID == "" {
+		return
+	}
+	profileID := m.SelectedID
+	id, ctx := m.beginOperation()
+	m.Phase = HostsPhaseApplying
+	m.Problem = nil
+	m.runAsync(func() {
+		detail, err := m.Admin.SetProfileEnabled(ctx, profileID, true)
+		if err != nil {
+			m.dispatchError(id, "enable_profile", err)
+			return
+		}
+		m.dispatch(func() {
+			if !m.current(id) {
+				return
+			}
+			if draft := m.drafts[profileID]; draft != nil {
+				draft.revision = detail.Revision
+			}
+		})
+		m.refreshProfilesThenPreview(id, ctx, profileID, savedForPreview, false)
+	})
+}
+
+// refreshProfilesThenPreview 在 worker 侧刷新列表，再在主线程继续 Apply
+// 流程；刷新失败不得继续预览。ensureEnabled 用于保存后刚被启用的路径。
+func (m *HostsWorkbenchModel) refreshProfilesThenPreview(id uint64, ctx context.Context, profileID string, savedForPreview bool, ensureEnabled bool) {
 	profiles, err := m.Service.ListProfiles(ctx)
 	m.dispatch(func() {
 		if !m.current(id) {
@@ -306,9 +348,14 @@ func (m *HostsWorkbenchModel) refreshProfilesThenPreview(id uint64, ctx context.
 		m.Profiles = profiles
 		m.Phase = HostsPhaseIdle
 		m.finishOperation()
-		if m.SelectedID == profileID {
-			m.previewApply(true)
+		if m.SelectedID != profileID {
+			return
 		}
+		if ensureEnabled {
+			m.enableThenPreview(savedForPreview)
+			return
+		}
+		m.previewApply(savedForPreview)
 	})
 }
 

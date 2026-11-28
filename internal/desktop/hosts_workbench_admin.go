@@ -67,14 +67,45 @@ func equalFoldASCII(a, b string) bool {
 	return true
 }
 
+// RequestCreateProfile 打开命名对话框；CreateNewProfile 保留为直接使用
+// 去重默认名的编程入口（测试和旧调用方）。
+func (m *HostsWorkbenchModel) RequestCreateProfile() {
+	if m.busy() || m.Admin == nil || m.PendingCreate {
+		return
+	}
+	m.Problem = nil
+	m.createName = uniqueProfileName("New Profile", m.profileNames())
+	m.PendingCreate = true
+}
+
+func (m *HostsWorkbenchModel) ConfirmCreateProfile() {
+	if !m.PendingCreate || m.busy() || m.Admin == nil {
+		return
+	}
+	name := strings.TrimSpace(m.createName)
+	if name == "" {
+		m.Problem = &app.UIError{Kind: app.ErrorValidation, Message: "Profile name is required"}
+		return
+	}
+	m.PendingCreate = false
+	m.CreateNewProfileWithName(name)
+}
+
+func (m *HostsWorkbenchModel) CancelCreateProfile() {
+	m.PendingCreate = false
+}
+
 // CreateNewProfile 新建 profile 并选中。名称为 "New Profile" 系列去重。
 func (m *HostsWorkbenchModel) CreateNewProfile() {
+	m.CreateNewProfileWithName(uniqueProfileName("New Profile", m.profileNames()))
+}
+
+func (m *HostsWorkbenchModel) CreateNewProfileWithName(name string) {
 	if m.busy() || m.Admin == nil {
 		return
 	}
 	id, ctx := m.beginOperation()
 	m.Problem = nil
-	name := uniqueProfileName("New Profile", m.profileNames())
 	m.runAsync(func() {
 		detail, err := m.Admin.CreateProfile(ctx, name, "# New profile\n")
 		if err != nil {
@@ -117,6 +148,61 @@ func (m *HostsWorkbenchModel) DuplicateSelected() {
 	})
 }
 
+// RequestRenameProfile 打开重命名对话框并预填当前名称。
+func (m *HostsWorkbenchModel) RequestRenameProfile() {
+	if m.busy() || m.Admin == nil || m.SelectedID == "" {
+		return
+	}
+	profile := m.selectedProfile()
+	if profile == nil {
+		return
+	}
+	m.Problem = nil
+	m.PendingRename = profile.ID
+	m.renameName = profile.Name
+}
+
+func (m *HostsWorkbenchModel) ConfirmRenameProfile() {
+	profileID := m.PendingRename
+	if profileID == "" || m.busy() || m.Admin == nil {
+		return
+	}
+	name := strings.TrimSpace(m.renameName)
+	if name == "" {
+		m.Problem = &app.UIError{Kind: app.ErrorValidation, Message: "Profile name is required"}
+		return
+	}
+	m.PendingRename = ""
+	id, ctx := m.beginOperation()
+	m.Phase = HostsPhaseApplying
+	m.Problem = nil
+	m.runAsync(func() {
+		detail, err := m.Admin.RenameProfile(ctx, profileID, name)
+		if detail.ID != "" {
+			m.dispatch(func() {
+				if !m.current(id) {
+					return
+				}
+				if draft := m.drafts[profileID]; draft != nil {
+					draft.revision = detail.Revision
+				}
+				if m.Applied.ProfileID == profileID {
+					m.Applied.ProfileName = detail.Name
+				}
+			})
+		}
+		if err != nil {
+			m.dispatchError(id, "rename_profile", err)
+			return
+		}
+		m.refreshProfiles(id, ctx)
+	})
+}
+
+func (m *HostsWorkbenchModel) CancelRenameProfile() {
+	m.PendingRename = ""
+}
+
 // ToggleSelectedEnabled 切换当前 profile 的启用标记（存储态）。
 func (m *HostsWorkbenchModel) ToggleSelectedEnabled() {
 	if m.busy() || m.Admin == nil || m.SelectedID == "" {
@@ -144,6 +230,9 @@ func (m *HostsWorkbenchModel) ToggleSelectedEnabled() {
 			// （review 建议项）。
 			if draft := m.drafts[profileID]; draft != nil {
 				draft.revision = detail.Revision
+			}
+			if !enabled && m.Applied.ProfileID == profileID {
+				m.Info = "Profile disabled · system hosts still uses it until you apply or roll back"
 			}
 		})
 		m.refreshProfiles(id, ctx)

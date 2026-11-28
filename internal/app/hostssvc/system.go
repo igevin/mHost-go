@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	app "github.com/igevin/mHost-go/internal/app"
+	"github.com/igevin/mHost-go/internal/storage"
 )
 
 // SystemHostsContent 返回系统 hosts 当前全量内容（只读视图用）。
@@ -84,8 +85,30 @@ func (s *Service) ImportProfileFile(ctx context.Context, path string) (app.Hosts
 		name = "Imported"
 	}
 	detail, err := s.CreateProfile(ctx, name, string(data))
+	if isProfileNameInUse(err) {
+		// 导入是文件驱动的批量入口：同名文件不视为用户输入冲突，
+		// 自动追加明确后缀，避免静默覆盖或整批失败。
+		all, listErr := s.loadAllProfiles()
+		if listErr != nil {
+			return app.HostsProfileDetail{}, fmt.Errorf("import %s: %w", path, listErr)
+		}
+		name = uniqueImportedProfileName(name, all)
+		detail, err = s.CreateProfile(ctx, name, string(data))
+	}
 	if err != nil {
 		return app.HostsProfileDetail{}, fmt.Errorf("import %s: %w", path, err)
 	}
 	return detail, nil
+}
+
+func uniqueImportedProfileName(base string, all []storage.Profile) string {
+	taken := map[string]bool{}
+	for _, profile := range all {
+		taken[profile.Name] = true
+	}
+	candidate := base + " (imported)"
+	for i := 2; taken[candidate]; i++ {
+		candidate = fmt.Sprintf("%s (imported %d)", base, i)
+	}
+	return candidate
 }

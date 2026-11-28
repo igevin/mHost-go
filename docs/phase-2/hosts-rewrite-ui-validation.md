@@ -17,7 +17,7 @@ go test ./internal/app/demo/ -run TestHostsService -v
 | --- | --- |
 | 初始空态安全文案、Demo 徽标 | TestHostsWorkbenchInitialViewShowsSafetyCopy |
 | 加载后自动选中、编辑器内容、初始应用态 | TestHostsWorkbenchLoadSelectsFirstProfile |
-| 编辑 → Modified → Save → Stored | TestHostsWorkbenchEditSaveMarksStoredState |
+| 编辑 → Unsaved → Save → Saved | TestHostsWorkbenchEditSaveMarksStoredState |
 | 脏切换确认（Stay/Switch）与草稿保留 | TestHostsWorkbenchDirtySwitchRequiresConfirmation / TestHostsWorkbenchDraftPreservedAcrossSwitch / TestHostsWorkbenchDirtySwitchDialogFromView |
 | 行内诊断 + 问题面板点击跳行 | TestHostsWorkbenchViewShowsInlineDiagnosticsAndProblemsPanel |
 | 预览后编辑使计划失效、原因可见 | TestHostsWorkbenchEditingInvalidatesStagedPlan |
@@ -38,11 +38,11 @@ go test ./internal/app/demo/ -run TestHostsService -v
 ### 2.1 基础流程
 
 1. 空态显示 "No profile is loaded until you start the demo" 与 "Demo service · no /etc/hosts writes" 徽标。
-2. 点击 Load Demo Profiles：左侧出现四个 Profile；自动选中"开发环境"，编辑器显示规则内容，Header 显示 Stored、规则数、底部显示 Managed block: 内置系统。
-3. 编辑器内直接输入一行 `127.0.0.1 new.local`：Header 变 Modified，侧栏"开发环境"出现 ●，工具行显示 "Unsaved changes · Apply will save this profile first"。
-4. 点击 Save：回到 Stored，● 消失；也可在下一步由 Apply… 自动完成保存。
+2. 点击 Load Demo Profiles：左侧出现四个 Profile；自动选中"开发环境"，编辑器显示规则内容，Header 显示 Saved、规则数、底部显示 Active: 内置系统。
+3. 编辑器内直接输入一行 `127.0.0.1 new.local`：Header 变 Unsaved，侧栏"开发环境"出现 Unsaved 文字标记，工具行显示 "Unsaved changes · Apply will save this profile first"。
+4. 点击 Save：回到 Saved，Unsaved 消失；也可在下一步由 Apply… 自动完成保存。
 5. 点击 Apply…：编辑器区域切换为预览面板；若刚才未手动保存，会先保存当前草稿，再展示 DiffView 中管理块从 `mhost.internal` 到开发环境规则的变化，底部 Cancel / Apply Changes。
-6. 点击 Apply Changes：预览关闭，回执区显示 "Apply verified · 1 checked" 与逐项结果；底部状态变为 Managed block: 开发环境；Header 出现 Applied 徽标。
+6. 点击 Apply Changes：预览关闭，回执区显示 "Apply verified · 1 checked" 与逐项结果；底部状态变为 Active: 开发环境；Header 出现 Active 徽标。
 7. 验证 `/etc/hosts` 未被修改（Demo 承诺）：`cat /etc/hosts | grep mhost-managed` 应无输出（除非此前有其他来源）。
 
 ### 2.2 冲突与阻断
@@ -56,7 +56,7 @@ go test ./internal/app/demo/ -run TestHostsService -v
 ### 2.3 草稿保护
 
 1. 在"开发环境"输入任意内容（不保存），直接点击"冲突样本"：无切换确认，立即切到冲突样本。
-2. 切回"开发环境"：草稿内容仍在，Header 显示 Modified，侧栏保留 ●。
+2. 切回"开发环境"：草稿内容仍在，Header 显示 Unsaved，侧栏保留 Unsaved 标记。
 3. 真正退出宿主应用且仍有未保存草稿时，应显示 Save All / Quit Without Saving / Cancel；取消后草稿不丢失。
 
 ### 2.4 失败与回滚（需调试手段注入）
@@ -65,7 +65,7 @@ Demo 服务的故障注入默认不暴露 UI 开关；手动验证可临时在�
 
 1. Apply 失败：回执区显示 "Apply incomplete · 1 failed · backup ... available" 与错误横幅；管理块归属不变；回执区出现 Rollback to Backup。
 2. 点击 Rollback to Backup：回执变为 "Apply verified"，管理块归属恢复。
-3. SetDrift(true) 后：底部状态与所选 Profile 的 Header 显示 drifted/Drifted。
+3. SetDrift(true) 后：底部状态与所选 Profile 的 Header 显示 changed outside mHost / Changed outside mHost。
 
 ### 2.5 退出语义
 
