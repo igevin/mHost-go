@@ -187,6 +187,30 @@ func (m *HostsWorkbenchModel) switchToProfile(profileID string) {
 	})
 }
 
+// applySavedDetail 用服务端返回的规范化内容更新草稿基线：真实服务
+// SaveProfile 返回重新渲染后的文本（多域名行拆行、空行丢弃等），
+// content/savedContent 必须一并同步，否则脏判定恒真——Save 后仍显示
+// 未保存、Apply… 保存后预览被守卫拦截、Save All 对同一 Profile 无限
+// 循环（review 必修复项）。该草稿正呈现在编辑器中时同步刷新缓冲区。
+func (m *HostsWorkbenchModel) applySavedDetail(profileID string, draft *hostsDraft, detail app.HostsProfileDetail) {
+	draft.content = detail.Content
+	draft.savedContent = detail.Content
+	draft.revision = detail.Revision
+	if m.SelectedID != profileID {
+		return
+	}
+	pos := m.Editor.CursorPos()
+	m.Editor.Buffer.Reset(detail.Content)
+	if pos.Line >= m.Editor.Buffer.LineCount() {
+		pos.Line = m.Editor.Buffer.LineCount() - 1
+		if pos.Line < 0 {
+			pos.Line = 0
+		}
+	}
+	m.Editor.GoTo(pos)
+	m.diagnosticVersion = 0
+}
+
 func (m *HostsWorkbenchModel) presentDraft(profileID string, draft *hostsDraft) {
 	m.SelectedID = profileID
 	m.Staged = nil
@@ -261,8 +285,7 @@ func (m *HostsWorkbenchModel) Save() {
 			if !m.current(id) {
 				return
 			}
-			draft.savedContent = detail.Content
-			draft.revision = detail.Revision
+			m.applySavedDetail(profileID, draft, detail)
 			if m.Staged != nil {
 				// 分栏预览下 Save 是修复流程的自然一步：保留计划与冲突
 				// 选择，只标记待更新，避免用户丢失已完成的预览上下文。
@@ -319,8 +342,7 @@ func (m *HostsWorkbenchModel) saveDraftThenPreviewApply() {
 			if !m.current(id) {
 				return
 			}
-			draft.savedContent = detail.Content
-			draft.revision = detail.Revision
+			m.applySavedDetail(profileID, draft, detail)
 		})
 		m.refreshProfilesThenPreview(id, ctx, profileID, true, ensureEnabled)
 	})
@@ -835,8 +857,7 @@ func (m *HostsWorkbenchModel) saveNextDraft(id uint64, ctx context.Context) {
 				if !m.current(id) {
 					return
 				}
-				draft.savedContent = detail.Content
-				draft.revision = detail.Revision
+				m.applySavedDetail(profileID, draft, detail)
 			})
 			m.saveNextDraft(id, ctx)
 		})

@@ -129,6 +129,11 @@ func (m *AlphaModel) View(c *ui.Context) {
 		default:
 			m.dataView(c)
 		}
+		// #37 review：退出选择框挂在 workbench 的 View 里，非 Hosts 页
+		// 按 Cmd-Q 被拦截时由壳层补渲染，避免"无反应、无提示"。
+		if m.SelectedNav != 0 {
+			m.Hosts.pendingQuitDialog(c)
+		}
 	})
 }
 
