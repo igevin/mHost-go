@@ -21,11 +21,16 @@
 - [ ] 编辑 profile：行内诊断出现（故意写 `999.999.999.999 x.com` 与重复域名验证 error/warning）
 - [ ] 保存解析错误内容被拒绝并逐行给出原因
 - [ ] 修改 Profile 后点击 Apply…：内容先自动保存，再显示管理块 diff；保存失败时停留在编辑态并显示原因
-- [ ] Apply… 预览显示管理块 diff；有冲突时必须选择保留 IP 才能继续
-- [ ] 自动保存后取消预览：Profile 保持已保存，系统 Hosts 未修改，并有明确提示
+- [ ] Apply… 预览显示管理块 diff；预览与编辑器同屏，可直接修改后点击 Update Preview
+- [ ] 真实 Alpha 预览显示 `System target: /etc/hosts`，Demo 才显示 simulated，二者不会混淆
+- [ ] 有冲突时先完成多个 Keep 选择，再点击 Update Preview；未更新前 Apply Changes 禁用且原因可见
+- [ ] 预览存在解析错误时显示 Go to Problem，并可跳到编辑器对应行
+- [ ] Back to Editing 返回编辑器且不改系统 Hosts；自动保存后取消预览提示 Profile 已保存、系统 Hosts 未修改
 - [ ] Apply 后 `/etc/hosts` 管理块（`# ---- mHost start ----`）内容与预览一致，块外内容未变
-- [ ] Apply/Rollback 弹出系统管理员密码框；输入密码后 `/etc/hosts` 管理块写入成功，回执三项齐全且 verification readback 为 true
-- [ ] 在密码框点取消：hosts 不变，回执显示"授权已取消"（非可重试错误）
+- [ ] Apply/Rollback 弹出系统管理员密码框；等待授权期间界面显示具体阶段；输入密码后 `/etc/hosts` 管理块写入成功，回执默认显示 `Applied successfully · Verified`
+- [ ] 展开 Details 可见 System Hosts / Read-back verification 等步骤；不显示 readback true、managed_block 等内部字段名
+- [ ] 写入失败或读回失败时回执明确说明系统 Hosts 未改变或已从备份恢复，并提供 Retry/Undo 路径
+- [ ] 在密码框点取消：hosts 不变，回执显示 `Apply canceled · System hosts unchanged`（中性提示，不是可重试错误）
 - [ ] 回滚后 `/etc/hosts` 恢复为应用前内容，Header 应用态跟随变化
 - [ ] 外部改动管理块后，Header 显示 Changed outside mHost
 
