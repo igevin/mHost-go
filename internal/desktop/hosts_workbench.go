@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 
 	"github.com/egoist/mygo/ui/editor"
@@ -455,7 +456,9 @@ func (m *HostsWorkbenchModel) UpdatePreview() {
 		m.StartApply()
 		return
 	}
-	m.PreviewApply()
+	// 保留自动保存标记：用户在自动保存后更新预览再返回编辑，
+	// 仍应看到“Profile 已保存，系统 Hosts 未修改”的说明。
+	m.previewApply(m.savedForPreview)
 }
 
 // ApplyBlockedReason returns why Apply is disabled, or "" when it is allowed.
@@ -608,36 +611,102 @@ func (m *HostsWorkbenchModel) refreshApplied(id uint64, ctx context.Context) {
 	m.refreshProfiles(id, ctx)
 }
 
-// RetryProblem 只处理服务明确标记 Retryable 的错误；授权取消等中性
-// 提示不提供 Retry，避免把“未改动”误导向重复提权。
+// RetryProblem 只处理服务明确标记 Retryable 且有明确重试动作的错误；
+// 授权取消等中性提示不提供 Retry，避免把“未改动”误导向重复提权。
 func (m *HostsWorkbenchModel) RetryProblem() {
 	if m.Problem == nil || !m.Problem.Retryable || m.busy() {
 		return
 	}
-	operation := m.Problem.Operation
+	action := m.retryAction()
+	if action == nil {
+		return
+	}
 	m.Problem = nil
 	m.ProblemDetailsOpen = false
-	switch operation {
+	action()
+}
+
+func (m *HostsWorkbenchModel) canRetryProblem() bool {
+	return m.retryAction() != nil
+}
+
+// retryAction 按 operation 精确映射。没有安全、明确的重试路径时返回
+// nil，UI 不展示 Retry，避免按钮可点但只清错不做任何事。
+func (m *HostsWorkbenchModel) retryAction() func() {
+	if m.Problem == nil {
+		return nil
+	}
+	switch m.Problem.Operation {
 	case "save":
-		m.Save()
+		if m.Modified() {
+			return m.Save
+		}
 	case "save_all":
-		m.SaveAll()
-	case "apply", "preview_apply", "refresh_profiles", "enable_profile":
-		// 失败会消费 Plan ID；Retry 重建预览，最终改写仍需用户再次确认。
-		m.StartApply()
+		if m.hasUnsavedDrafts() {
+			return m.SaveAll
+		}
+	case "apply", "enable_profile":
+		if m.SelectedID != "" {
+			// 失败会消费 Plan ID；Retry 重建预览，最终改写仍需用户再次确认。
+			return m.StartApply
+		}
+	case "preview_apply":
+		if m.SelectedID != "" {
+			return func() { m.previewApply(m.savedForPreview) }
+		}
+	case "refresh_profiles", "load":
+		if m.Service != nil {
+			return m.Load
+		}
+	case "load_profile":
+		if m.Service != nil && m.SelectedID != "" {
+			profileID := m.SelectedID
+			return func() { m.switchToProfile(profileID) }
+		}
+	case "refresh_applied":
+		if m.Service != nil {
+			return m.ReloadApplied
+		}
 	case "rollback":
 		rollbackID := m.LastRollbackID
 		if rollbackID == "" && m.Receipt != nil && m.Receipt.RollbackRef != nil {
 			rollbackID = m.Receipt.RollbackRef.ID
 		}
 		if rollbackID != "" {
-			m.Rollback(rollbackID)
+			return func() { m.Rollback(rollbackID) }
 		}
 	case "export_profile":
-		m.ExportSelected()
+		if m.Admin != nil && m.Picker != nil && m.SelectedID != "" {
+			return m.ExportSelected
+		}
 	case "import_profiles":
-		m.ImportFromDirectory()
+		if m.Admin != nil && m.Picker != nil {
+			return m.ImportFromDirectory
+		}
+	case "create_profile":
+		if m.Admin != nil && strings.TrimSpace(m.createName) != "" {
+			return func() { m.PendingCreate = true }
+		}
+	case "rename_profile":
+		if m.Admin != nil && m.SelectedID != "" && strings.TrimSpace(m.renameName) != "" {
+			profileID := m.SelectedID
+			return func() { m.PendingRename = profileID }
+		}
+	case "duplicate_profile":
+		if m.Admin != nil && m.SelectedID != "" {
+			return m.DuplicateSelected
+		}
+	case "delete_profile":
+		if m.Admin != nil && m.SelectedID != "" {
+			profileID := m.SelectedID
+			return func() { m.RequestDelete(profileID) }
+		}
+	case "set_enabled":
+		if m.Admin != nil && m.SelectedID != "" {
+			return m.ToggleSelectedEnabled
+		}
 	}
+	return nil
 }
 
 func (m *HostsWorkbenchModel) DismissProblem() {
@@ -645,13 +714,21 @@ func (m *HostsWorkbenchModel) DismissProblem() {
 	m.ProblemDetailsOpen = false
 }
 
-// GoToFirstProblem 从预览阻断区跳到编辑器中的第一个诊断位置。
+// GoToFirstProblem 从预览阻断区跳到第一条 Error 级诊断；只有 warning
+// 时才退回第一条诊断，避免用户跳到非阻断位置后仍无法 Apply。
 func (m *HostsWorkbenchModel) GoToFirstProblem() {
 	diagnostics := m.Editor.Diagnostics()
 	if len(diagnostics) == 0 {
 		return
 	}
-	pos := m.Editor.Buffer.Pos(diagnostics[0].Start)
+	target := diagnostics[0]
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Severity == editor.SeverityError {
+			target = diagnostic
+			break
+		}
+	}
+	pos := m.Editor.Buffer.Pos(target.Start)
 	m.Editor.GoTo(editor.Pos{Line: pos.Line})
 }
 

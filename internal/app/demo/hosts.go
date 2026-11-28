@@ -250,7 +250,7 @@ func (s *HostsService) Apply(ctx context.Context, planID string, resolutions map
 		backup.Result = app.BackupResultFailed
 		s.backups[len(s.backups)-1] = backup
 		receipt.Results = append(receipt.Results,
-			app.ApplyResult{Entity: "managed_block", Status: app.WriteFailed, Issue: blockerIssue("managed block write failed (injected failure)")},
+			app.ApplyResult{Entity: "managed_block", Status: app.WriteFailed, Issue: issueWithCode("write_failed", "managed block write failed (injected failure)")},
 			app.ApplyResult{Entity: "verification", Status: app.WriteSkipped},
 		)
 		return receipt, demoError(app.ErrorWrite, "Managed block write failed; the previous block is preserved")
@@ -267,7 +267,7 @@ func (s *HostsService) Apply(ctx context.Context, planID string, resolutions map
 		backup.Result = app.BackupResultFailed
 		s.backups[len(s.backups)-1] = backup
 		receipt.Results = append(receipt.Results,
-			app.ApplyResult{Entity: "verification", Status: app.WriteWritten, Issue: blockerIssue("readback does not match the merged block (injected mismatch)")},
+			app.ApplyResult{Entity: "verification", Status: app.WriteWritten, Issue: issueWithCode("readback_mismatch", "readback does not match the merged block (injected mismatch)")},
 		)
 		return receipt, demoError(app.ErrorReadback, "Readback verification failed after applying")
 	}
@@ -588,8 +588,8 @@ func cloneConflicts(conflicts []app.Conflict) []app.Conflict {
 	return cloned
 }
 
-func blockerIssue(message string) *app.StorageIssue {
-	return &app.StorageIssue{Code: "injected", Severity: app.SeverityError, Message: message, Recoverable: true}
+func issueWithCode(code, message string) *app.StorageIssue {
+	return &app.StorageIssue{Code: code, Severity: app.SeverityError, Message: message, Recoverable: true}
 }
 
 func contains(values []string, want string) bool {

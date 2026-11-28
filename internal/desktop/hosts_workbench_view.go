@@ -30,7 +30,7 @@ func (m *HostsWorkbenchModel) View(c *ui.Context) {
 			ui.Column(c).Gap(4).Padding(10, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
 				ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, hostsErrorLabel(problem)+problem.Message).Bold().Grow(1).MinWidth(0)
-					if problem.Retryable && ui.Button(c, "Retry").Disabled(m.busy()).Clicked() {
+					if problem.Retryable && m.canRetryProblem() && ui.Button(c, "Retry").Disabled(m.busy()).Clicked() {
 						m.RetryProblem()
 					}
 					if problem.Detail != "" && ui.Button(c, "Copy Details").Clicked() {
@@ -644,10 +644,14 @@ func hostsErrorLabel(problem app.UIError) string {
 	case app.ErrorStale:
 		return "Stale operation: "
 	case app.ErrorPermission:
-		if !problem.Retryable {
+		message := strings.ToLower(problem.Message)
+		if !problem.Retryable && strings.Contains(message, "authorization was canceled") {
 			return "Notice: "
 		}
-		return "Authorization: "
+		if strings.Contains(message, "authorization") {
+			return "Authorization: "
+		}
+		return "Permission error: "
 	case app.ErrorBackup:
 		return "Backup/restore error: "
 	case app.ErrorInternal:
@@ -680,7 +684,8 @@ func applyReceiptSummary(receipt app.ApplyReceipt) string {
 	case issues["authorization_failed"]:
 		return "Authorization failed · System hosts unchanged"
 	case issues["readback_mismatch"]:
-		return "Apply failed · System hosts restored from backup"
+		// 读回失败后的恢复结果取决于 writer 的具体分支；摘要不替服务断言。
+		return "Apply failed · Verification did not pass"
 	case failed > 0:
 		// Apply 写失败/备份失败都会保留原块；具体步骤放 Details。
 		return "Apply failed · System hosts unchanged"

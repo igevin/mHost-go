@@ -890,8 +890,23 @@ func TestApplyReceiptSummaryClassifiesNonWriteFailures(t *testing.T) {
 		Entity: "verification", Status: app.WriteWritten,
 		Issue: &app.StorageIssue{Code: "readback_mismatch"},
 	}}}
-	if got := applyReceiptSummary(readback); got != "Apply failed · System hosts restored from backup" {
+	if got := applyReceiptSummary(readback); got != "Apply failed · Verification did not pass" {
 		t.Fatalf("readback summary = %q", got)
+	}
+}
+
+func TestHostsWorkbenchDemoReadbackFailureUsesRealIssueCode(t *testing.T) {
+	service := demo.NewHostsService()
+	model := newTestHostsWorkbench(service)
+	loadAndSelect(t, model, "dev")
+	service.FailNextReadback()
+	model.PreviewApply()
+	model.Apply()
+	if model.Receipt == nil {
+		t.Fatal("receipt missing for injected readback failure")
+	}
+	if got := applyReceiptSummary(*model.Receipt); got != "Apply failed · Verification did not pass" {
+		t.Fatalf("demo readback summary = %q", got)
 	}
 }
 
@@ -915,6 +930,75 @@ func TestHostsWorkbenchRetryableErrorOffersRetry(t *testing.T) {
 	}
 	if model.Staged == nil || model.Problem != nil {
 		t.Fatalf("retry should rebuild a preview: staged=%+v problem=%+v", model.Staged, model.Problem)
+	}
+}
+
+func TestHostsWorkbenchUpdatePreviewKeepsAutoSavedNotice(t *testing.T) {
+	model := newTestHostsWorkbench(demo.NewHostsService())
+	loadAndSelect(t, model, "conflict")
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("# auto-save note\n")
+	model.SyncFromEditor()
+	model.StartApply()
+	if !model.savedForPreview || model.Staged == nil {
+		t.Fatalf("auto-save preview state: saved=%v staged=%+v", model.savedForPreview, model.Staged)
+	}
+	model.ChooseResolution("api.demo.test", "192.168.1.1")
+	model.UpdatePreview()
+	if !model.savedForPreview {
+		t.Fatal("Update Preview lost the auto-save marker")
+	}
+	model.CancelStaged()
+	if model.Info == "" || !strings.Contains(model.Info, "Profile saved") || !strings.Contains(model.Info, "system hosts unchanged") {
+		t.Fatalf("auto-saved notice missing after update/cancel: %q", model.Info)
+	}
+}
+
+func TestHostsWorkbenchRetryMappingIsOperationSpecific(t *testing.T) {
+	model := newTestHostsWorkbench(demo.NewHostsService())
+	loadAndSelect(t, model, "dev")
+
+	model.Problem = &app.UIError{Kind: app.ErrorInternal, Operation: "refresh_profiles", Message: "List failed", Retryable: true}
+	if !model.canRetryProblem() {
+		t.Fatal("refresh_profiles should offer a list-refresh retry")
+	}
+	model.RetryProblem()
+	if model.Problem != nil || model.Staged != nil || len(model.Profiles) == 0 {
+		t.Fatalf("refresh retry should reload list without starting Apply: problem=%+v staged=%+v profiles=%d", model.Problem, model.Staged, len(model.Profiles))
+	}
+
+	model.Problem = &app.UIError{Kind: app.ErrorInternal, Operation: "unknown_future_operation", Message: "No mapped action", Retryable: true}
+	if model.canRetryProblem() {
+		t.Fatal("unmapped operation must not advertise Retry")
+	}
+	model.RetryProblem()
+	if model.Problem == nil {
+		t.Fatal("unmapped retry must not silently clear the error")
+	}
+}
+
+func TestHostsWorkbenchGoToFirstProblemPrefersErrorDiagnostic(t *testing.T) {
+	model := newTestHostsWorkbench(demo.NewHostsService())
+	loadAndSelect(t, model, "broken")
+	// 在真实错误前制造同 IP 重复 warning；跳转到阻断错误而不是第一条 warning。
+	model.Editor.Buffer.Reset("127.0.0.1 same.test\n127.0.0.1 same.test\nnot-an-ip broken.test\n")
+	model.PreviewApply()
+	tester := ui.NewTester(model.View, 1120, 760)
+	tester.Frame()
+	model.GoToFirstProblem()
+	if pos := model.Editor.CursorPos(); pos.Line != 2 {
+		t.Fatalf("cursor line = %d, want first error at line 3", pos.Line+1)
+	}
+}
+
+func TestHostsWorkbenchPermissionLabelsSeparateCancelFromFailure(t *testing.T) {
+	canceled := app.UIError{Kind: app.ErrorPermission, Message: "Administrator authorization was canceled; the system hosts was not changed"}
+	if got := hostsErrorLabel(canceled); got != "Notice: " {
+		t.Fatalf("canceled label = %q", got)
+	}
+	readFailure := app.UIError{Kind: app.ErrorPermission, Message: "Cannot read the system hosts file before restoring", Retryable: true}
+	if got := hostsErrorLabel(readFailure); got != "Permission error: " {
+		t.Fatalf("permission failure label = %q", got)
 	}
 }
 
