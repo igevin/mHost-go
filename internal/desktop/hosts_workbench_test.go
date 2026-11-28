@@ -1119,3 +1119,104 @@ func TestHostsWorkbenchDirtySwitchFromViewSwitchesImmediately(t *testing.T) {
 		t.Fatalf("draft lost after view switch: %q modified=%v", model.Editor.Buffer.String(), model.Modified())
 	}
 }
+
+// #37 review 修复（根因在 #38 合入的草稿保存流）：真实服务 SaveProfile
+// 返回规范化文本，保存后必须把草稿基线同步为规范化内容，否则脏判定
+// 恒真——Save 后仍显示未保存、Apply… 保存后预览死锁、Save All 无限循环。
+
+func TestWorkbenchSaveSyncsNormalizedBaseline(t *testing.T) {
+	svc, _ := newRealHostsService(t, "192.168.1.10 api.dev.local db.dev.local\n")
+	model := newAdminWorkbench(t, svc)
+	model.Load()
+	model.SelectProfile(model.Profiles[0].ID)
+
+	// 多域名行：保存时被规范化拆行，原文 ≠ 规范化结果
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("1.1.1.1 joined.a joined.b\n")
+	model.SyncFromEditor()
+	if !model.Modified() {
+		t.Fatal("draft should be modified before save")
+	}
+
+	model.Save()
+	if model.Problem != nil {
+		t.Fatalf("save problem = %+v", model.Problem)
+	}
+	if model.Modified() {
+		t.Fatal("draft should be clean after save (normalized baseline)")
+	}
+}
+
+func TestWorkbenchStartApplyPreviewsAfterSave(t *testing.T) {
+	svc, _ := newRealHostsService(t, "192.168.1.10 api.dev.local db.dev.local\n")
+	model := newAdminWorkbench(t, svc)
+	model.Load()
+	model.SelectProfile(model.Profiles[0].ID)
+
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("1.1.1.1 joined.a joined.b\n")
+	model.SyncFromEditor()
+
+	model.StartApply()
+	if model.Problem != nil {
+		t.Fatalf("start apply problem = %+v", model.Problem)
+	}
+	if model.Staged == nil {
+		t.Fatalf("preview should be staged after save+preview (phase=%v)", model.Phase)
+	}
+	if model.Modified() {
+		t.Fatal("draft should be clean after apply-save")
+	}
+}
+
+func TestWorkbenchSaveAllAndQuitTerminates(t *testing.T) {
+	svc, _ := newRealHostsService(t, "192.168.1.10 api.dev.local db.dev.local\n")
+	model := newAdminWorkbench(t, svc)
+	model.Load()
+	model.SelectProfile(model.Profiles[0].ID)
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("1.1.1.1 joined.a joined.b\n")
+	model.SyncFromEditor()
+
+	quit := false
+	model.SetOnSafeToQuit(func() { quit = true })
+	model.SaveAllAndQuit()
+	if model.Problem != nil {
+		t.Fatalf("save-all problem = %+v", model.Problem)
+	}
+	if !quit {
+		t.Fatal("Save All should complete and quit")
+	}
+}
+
+// TestWorkbenchSaveAllAndQuitAsyncDispatch 用异步 Dispatch 模拟生产
+// 线程模型：保存链的下一步必须等基线更新（UI 线程）后再继续，否则
+// 刚保存的草稿仍被判脏 → 重复保存 → ErrStaleOperation，Save All
+// 永不完成（review 必修复项；同步 dispatch 的测试掩盖了该时序）。
+func TestWorkbenchSaveAllAndQuitAsyncDispatch(t *testing.T) {
+	svc, _ := newRealHostsService(t, "192.168.1.10 api.dev.local db.dev.local\n")
+	model := newAdminWorkbench(t, svc)
+	model.Load()
+	model.SelectProfile(model.Profiles[0].ID)
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("1.1.1.1 joined.a joined.b\n")
+	model.SyncFromEditor()
+
+	var queue []func()
+	model.Dispatch = func(fn func()) { queue = append(queue, fn) }
+
+	quit := false
+	model.SetOnSafeToQuit(func() { quit = true })
+	model.SaveAllAndQuit()
+	for len(queue) > 0 {
+		fn := queue[0]
+		queue = queue[1:]
+		fn()
+	}
+	if model.Problem != nil {
+		t.Fatalf("save-all problem = %+v", model.Problem)
+	}
+	if !quit {
+		t.Fatal("Save All should complete and quit with async dispatch")
+	}
+}
