@@ -918,6 +918,28 @@ func TestHostsWorkbenchRetryableErrorOffersRetry(t *testing.T) {
 	}
 }
 
+func TestHostsWorkbenchRollbackRetryUsesLastBackup(t *testing.T) {
+	model := newTestHostsWorkbench(demo.NewHostsService())
+	loadAndSelect(t, model, "dev")
+	model.PreviewApply()
+	model.Apply()
+	backupID := model.Receipt.RollbackRef.ID
+	model.Rollback(backupID)
+	if model.LastRollbackID != backupID {
+		t.Fatalf("last rollback = %q, want %q", model.LastRollbackID, backupID)
+	}
+
+	model.Receipt = nil // 强制 Retry 使用 LastRollbackID，而不是回执里的 RollbackRef。
+	model.Problem = &app.UIError{Kind: app.ErrorBackup, Operation: "rollback", Message: "Rollback failed", Retryable: true}
+	model.RetryProblem()
+	if model.Problem != nil {
+		t.Fatalf("rollback retry problem = %+v", model.Problem)
+	}
+	if model.Applied.ProfileID != "protected" {
+		t.Fatalf("rollback retry did not use the last backup target: %+v", model.Applied)
+	}
+}
+
 func TestHostsWorkbenchDirtySwitchFromViewSwitchesImmediately(t *testing.T) {
 	model := newTestHostsWorkbench(demo.NewHostsService())
 	loadAndSelect(t, model, "dev")

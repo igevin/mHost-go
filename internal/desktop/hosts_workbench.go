@@ -49,6 +49,7 @@ type HostsWorkbenchModel struct {
 	Problem            *app.UIError
 	ProblemDetailsOpen bool
 	BusyLabel          string
+	LastRollbackID     string
 
 	PendingDelete string
 	PendingQuit   bool
@@ -529,6 +530,7 @@ func (m *HostsWorkbenchModel) Rollback(backupID string) {
 	if m.busy() || backupID == "" {
 		return
 	}
+	m.LastRollbackID = backupID
 	id, ctx := m.beginOperation()
 	m.Phase = HostsPhaseApplying
 	m.BusyLabel = "Restoring backup · waiting for administrator authorization…"
@@ -624,8 +626,12 @@ func (m *HostsWorkbenchModel) RetryProblem() {
 		// 失败会消费 Plan ID；Retry 重建预览，最终改写仍需用户再次确认。
 		m.StartApply()
 	case "rollback":
-		if m.Receipt != nil && m.Receipt.RollbackRef != nil {
-			m.Rollback(m.Receipt.RollbackRef.ID)
+		rollbackID := m.LastRollbackID
+		if rollbackID == "" && m.Receipt != nil && m.Receipt.RollbackRef != nil {
+			rollbackID = m.Receipt.RollbackRef.ID
+		}
+		if rollbackID != "" {
+			m.Rollback(rollbackID)
 		}
 	case "export_profile":
 		m.ExportSelected()
