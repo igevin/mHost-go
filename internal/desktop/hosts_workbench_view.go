@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -8,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	app "github.com/igevin/mHost-go/internal/app"
+	"github.com/igevin/mHost-go/internal/elevate"
 )
 
 func (m *HostsWorkbenchModel) View(c *ui.Context) {
@@ -397,14 +399,12 @@ func (m *HostsWorkbenchModel) toolbar(c *ui.Context) {
 				ui.Text(c, "This profile is disabled · enabling allows applying it").FontSize(11).TextColor(theme.TextMuted)
 			}
 		} else {
-			if ui.Button(c, "Cancel Preview").Disabled(m.busy()).Clicked() {
-				m.CancelStaged()
-			}
+			// 预览态的 Cancel/Apply/Update 统一放在预览面板，工具栏只保留
+			// 状态说明，避免同一动作两套文案并行出现。
 			if reason := m.ApplyBlockedReason(); reason != "" {
 				ui.Text(c, reason).FontSize(11).TextColor(theme.TextMuted)
-			}
-			if ui.PrimaryButton(c, "Apply Changes").Disabled(m.ApplyBlockedReason() != "").Clicked() {
-				m.Apply()
+			} else {
+				ui.Text(c, "Preview ready · review the staged diff").FontSize(11).TextColor(theme.TextMuted)
 			}
 		}
 	})
@@ -645,7 +645,7 @@ func hostsErrorLabel(problem app.UIError) string {
 		return "Stale operation: "
 	case app.ErrorPermission:
 		message := strings.ToLower(problem.Message)
-		if !problem.Retryable && strings.Contains(message, "authorization was canceled") {
+		if errors.Is(problem.Cause, elevate.ErrCanceled) || (!problem.Retryable && strings.Contains(message, "authorization was canceled")) {
 			return "Notice: "
 		}
 		if strings.Contains(message, "authorization") {

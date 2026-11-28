@@ -263,8 +263,12 @@ func (m *HostsWorkbenchModel) Save() {
 			}
 			draft.savedContent = detail.Content
 			draft.revision = detail.Revision
-			m.Staged = nil
-			m.PlanStale = false
+			if m.Staged != nil {
+				// 分栏预览下 Save 是修复流程的自然一步：保留计划与冲突
+				// 选择，只标记待更新，避免用户丢失已完成的预览上下文。
+				m.PlanStale = true
+				m.PreviewNeedsUpdate = true
+			}
 		})
 		m.refreshProfiles(id, ctx)
 	})
@@ -401,7 +405,12 @@ func (m *HostsWorkbenchModel) previewApply(savedForPreview bool) {
 				return
 			}
 			if err != nil {
-				m.savedForPreview = false
+				if savedForPreview {
+					m.Info = "Profile saved · system hosts unchanged"
+				}
+				// 保留 savedForPreview：用户随后重试预览并返回编辑时，
+				// 仍应知道刚才自动保存没有改写系统 Hosts。
+				m.savedForPreview = savedForPreview
 				m.setError("preview_apply", err)
 				return
 			}

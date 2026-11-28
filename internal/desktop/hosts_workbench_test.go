@@ -10,9 +10,10 @@ import (
 	"github.com/egoist/mygo/ui"
 	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/app/demo"
+	"github.com/igevin/mHost-go/internal/elevate"
 )
 
-func newTestHostsWorkbench(service *demo.HostsService) *HostsWorkbenchModel {
+func newTestHostsWorkbench(service app.HostsService) *HostsWorkbenchModel {
 	model := NewHostsWorkbenchModel(service)
 	model.Async = func(fn func()) { fn() }
 	model.Dispatch = func(fn func()) { fn() }
@@ -695,6 +696,18 @@ func TestHostsWorkbenchStagedPreviewKeepsEditorVisible(t *testing.T) {
 			t.Fatalf("%q missing in split preview: %q", text, tester.Texts())
 		}
 	}
+	if tester.HasText("Cancel Preview") {
+		t.Fatalf("toolbar duplicates the preview-panel cancel action: %q", tester.Texts())
+	}
+	applyChangesCount := 0
+	for _, text := range tester.Texts() {
+		if text == "Apply Changes" {
+			applyChangesCount++
+		}
+	}
+	if applyChangesCount != 1 {
+		t.Fatalf("Apply Changes should exist only in the preview panel, got %d: %q", applyChangesCount, tester.Texts())
+	}
 	if err := tester.Click("Back to Editing"); err != nil {
 		t.Fatalf("click back to editing: %v (texts %q)", err, tester.Texts())
 	}
@@ -933,6 +946,68 @@ func TestHostsWorkbenchRetryableErrorOffersRetry(t *testing.T) {
 	}
 }
 
+type failPreviewAfterSaveService struct {
+	app.HostsService
+	failPreview bool
+}
+
+func (s *failPreviewAfterSaveService) SaveProfile(ctx context.Context, profileID, content string, baseRevision uint64) (app.HostsProfileDetail, error) {
+	s.failPreview = true
+	return s.HostsService.SaveProfile(ctx, profileID, content, baseRevision)
+}
+
+func (s *failPreviewAfterSaveService) PreviewApply(ctx context.Context, profileID string, resolutions map[string]string) (app.ApplyPlan, error) {
+	if s.failPreview {
+		return app.ApplyPlan{}, fmt.Errorf("preview unavailable after save")
+	}
+	return s.HostsService.PreviewApply(ctx, profileID, resolutions)
+}
+
+func TestHostsWorkbenchPreviewFailureAfterAutoSaveExplainsSavedState(t *testing.T) {
+	service := &failPreviewAfterSaveService{HostsService: demo.NewHostsService()}
+	model := newTestHostsWorkbench(service)
+	loadAndSelect(t, model, "dev")
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("# save before preview failure\n")
+	model.SyncFromEditor()
+
+	model.StartApply()
+	if model.Problem == nil {
+		t.Fatal("expected preview failure after successful save")
+	}
+	if !model.savedForPreview {
+		t.Fatal("preview failure should keep the auto-save marker for retry/cancel")
+	}
+	if model.Info == "" || !strings.Contains(model.Info, "Profile saved") || !strings.Contains(model.Info, "system hosts unchanged") {
+		t.Fatalf("saved-but-unchanged notice missing after preview failure: %q", model.Info)
+	}
+}
+
+func TestHostsWorkbenchSavePreservesStagedPreviewContext(t *testing.T) {
+	model := newTestHostsWorkbench(demo.NewHostsService())
+	loadAndSelect(t, model, "conflict")
+	model.PreviewApply()
+	model.ChooseResolution("api.demo.test", "192.168.1.1")
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("# fix during preview\n")
+	model.SyncFromEditor()
+
+	model.Save()
+	if model.Staged == nil {
+		t.Fatal("Save dropped the staged preview")
+	}
+	if !model.PlanStale || !model.PreviewNeedsUpdate {
+		t.Fatalf("Save should mark the staged preview for update: stale=%v update=%v", model.PlanStale, model.PreviewNeedsUpdate)
+	}
+	if model.Resolutions["api.demo.test"] != "192.168.1.1" {
+		t.Fatalf("Save dropped conflict choices: %+v", model.Resolutions)
+	}
+	model.UpdatePreview()
+	if !strings.Contains(model.Staged.MergedBlock, "192.168.1.1 api.demo.test") {
+		t.Fatalf("updated preview lost conflict choice: %q", model.Staged.MergedBlock)
+	}
+}
+
 func TestHostsWorkbenchUpdatePreviewKeepsAutoSavedNotice(t *testing.T) {
 	model := newTestHostsWorkbench(demo.NewHostsService())
 	loadAndSelect(t, model, "conflict")
@@ -992,7 +1067,7 @@ func TestHostsWorkbenchGoToFirstProblemPrefersErrorDiagnostic(t *testing.T) {
 }
 
 func TestHostsWorkbenchPermissionLabelsSeparateCancelFromFailure(t *testing.T) {
-	canceled := app.UIError{Kind: app.ErrorPermission, Message: "Administrator authorization was canceled; the system hosts was not changed"}
+	canceled := app.UIError{Kind: app.ErrorPermission, Message: "Administrator authorization was canceled; the system hosts was not changed", Cause: fmt.Errorf("wrapped: %w", elevate.ErrCanceled)}
 	if got := hostsErrorLabel(canceled); got != "Notice: " {
 		t.Fatalf("canceled label = %q", got)
 	}
