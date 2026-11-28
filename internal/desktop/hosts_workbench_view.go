@@ -146,7 +146,12 @@ func (m *HostsWorkbenchModel) importResultsPanel(c *ui.Context) {
 	}
 	theme := c.Theme()
 	ui.Column(c).Gap(4).Padding(8).BorderWidth(1).BorderColor(theme.Border).Children(func() {
-		ui.Text(c, fmt.Sprintf("Import results (%d)", len(m.ImportResults))).FontSize(12).Bold()
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, fmt.Sprintf("Import results (%d)", len(m.ImportResults))).FontSize(12).Bold().Grow(1)
+			if ui.Button(c, "Dismiss").Clicked() {
+				m.ImportResults = nil
+			}
+		})
 		ui.Scroll(c).MaxHeight(160).FillWidth().Children(func() {
 			for _, result := range m.ImportResults {
 				ui.Text(c, importResultText(result)).FontSize(12).TextColor(theme.TextMuted)

@@ -279,7 +279,7 @@ func (m *HostsWorkbenchModel) Save() {
 	m.Phase = HostsPhaseApplying
 	m.BusyLabel = "Saving profile…"
 	m.Problem = nil
-	m.saveCurrentDraft(id, ctx, func() {
+	m.saveCurrentDraft(id, ctx, "save", func() {
 		m.refreshProfiles(id, ctx)
 	})
 }
@@ -287,7 +287,10 @@ func (m *HostsWorkbenchModel) Save() {
 // saveCurrentDraft 保存当前草稿，成功后交给 after 继续后续流程（导出、
 // 预览等）；保存失败则中止后续流程并展示错误。三条"先存后做"的路径
 // 共用这一份保存逻辑，避免各自复制后走偏（#36 review）。
-func (m *HostsWorkbenchModel) saveCurrentDraft(id uint64, ctx context.Context, after func()) {
+//
+// op 是保存失败时的操作标识：失败横幅的 Retry 按它决定重试什么——
+// "保存并导出"的保存阶段失败后，重试要接着导出，而不是只保存一半。
+func (m *HostsWorkbenchModel) saveCurrentDraft(id uint64, ctx context.Context, op string, after func()) {
 	draft := m.currentDraft()
 	if draft == nil {
 		return
@@ -298,7 +301,7 @@ func (m *HostsWorkbenchModel) saveCurrentDraft(id uint64, ctx context.Context, a
 	m.runAsync(func() {
 		detail, err := m.Service.SaveProfile(ctx, profileID, content, revision)
 		if err != nil {
-			m.dispatchError(id, "save", err)
+			m.dispatchError(id, op, err)
 			return
 		}
 		m.dispatch(func() {
@@ -350,7 +353,7 @@ func (m *HostsWorkbenchModel) saveDraftThenPreviewApply() {
 	profileID := m.SelectedID
 	profile := m.selectedProfile()
 	ensureEnabled := profile != nil && !profile.Enabled
-	m.saveCurrentDraft(id, ctx, func() {
+	m.saveCurrentDraft(id, ctx, "save", func() {
 		m.refreshProfilesThenPreview(id, ctx, profileID, true, ensureEnabled)
 	})
 }
@@ -678,6 +681,12 @@ func (m *HostsWorkbenchModel) retryAction() func() {
 	case "save":
 		if m.Modified() {
 			return m.Save
+		}
+	case "save_and_export":
+		// "保存并导出"的保存阶段失败后，重试要接着走完导出——
+		// 用户点的是"保存并导出"，不该只完成前半步。
+		if m.Modified() && m.Admin != nil && m.Picker != nil && m.SelectedID != "" {
+			return m.saveDraftThenExport
 		}
 	case "save_all":
 		if m.hasUnsavedDrafts() {

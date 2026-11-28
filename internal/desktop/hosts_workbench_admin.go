@@ -361,7 +361,7 @@ func (m *HostsWorkbenchModel) saveDraftThenExport() {
 	m.BusyLabel = "Saving profile…"
 	m.Problem = nil
 	profileID := m.SelectedID
-	m.saveCurrentDraft(id, ctx, func() {
+	m.saveCurrentDraft(id, ctx, "save_and_export", func() {
 		// 列表里的规则数与修订号跟着这次保存一起刷新，别让侧栏留着旧值。
 		m.refreshProfilesAfterSave(id, ctx)
 		m.exportSelectedWith(id, ctx, profileID, true)

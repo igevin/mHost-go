@@ -535,3 +535,34 @@ func TestExportRetryDoesNotSaveTheDraft(t *testing.T) {
 		t.Fatalf("exported content = %q, the retry must not include the unsaved draft", data)
 	}
 }
+
+// #36："保存并导出"的保存阶段失败后，横幅的 Retry 要接着走完导出，
+// 而不是只完成保存那半步。
+func TestExportRetryAfterSaveFailureContinuesToExport(t *testing.T) {
+	svc, _ := newRealHostsService(t, "127.0.0.1 a.com\n")
+	exportDir := t.TempDir()
+	model := newAdminWorkbench(t, svc)
+	model.Load()
+	model.SelectProfile(model.Profiles[0].ID)
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("10.0.0.9 draft.local\n")
+	model.SyncFromEditor()
+	model.Picker = fakePicker{dir: exportDir}
+
+	// 保存阶段失败用的操作标识是这条链自己的，重试要能接上导出。
+	model.Problem = &app.UIError{Kind: app.ErrorValidation, Message: "save failed", Operation: "save_and_export", Retryable: true}
+	if !model.canRetryProblem() {
+		t.Fatal("a failed save-and-export should offer a retry")
+	}
+	model.RetryProblem()
+	if model.Problem != nil {
+		t.Fatalf("retry problem = %+v", model.Problem)
+	}
+	entries, err := os.ReadDir(exportDir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("exports = %v, the retry must save and then export", entries)
+	}
+}

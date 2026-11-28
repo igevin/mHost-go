@@ -2,6 +2,7 @@ package hostssvc
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -210,26 +211,27 @@ func TestExportProfileLeavesNoTemporaryFiles(t *testing.T) {
 
 func TestExportProfileFailureKeepsExistingFile(t *testing.T) {
 	profile := testProfile("11111111-1111-4111-8111-111111111111", "office", "127.0.0.1 a.com\n")
-	root := t.TempDir()
-	hostsPath := filepath.Join(t.TempDir(), "hosts")
-	if err := os.WriteFile(hostsPath, []byte("127.0.0.1 keep.me\n"), 0o644); err != nil {
-		t.Fatalf("write hosts: %v", err)
-	}
+	env := newTestEnv(t, "127.0.0.1 keep.me\n", profile)
 	// 只有导出目标（.hosts）写入失败，profile JSON 不受影响。
 	volume := storage.NewFaultyVolume(storage.NewOSVolume(), storage.Faults{
 		FailAtomicWrite: func(path string) bool {
 			return strings.HasSuffix(path, ".hosts")
 		},
 	})
-	svc := New(root, hostsPath, filepath.Join(t.TempDir(), "backups"), volume)
+	svc := New(env.root, env.hostsPath, env.backupDir, volume)
 	dir := t.TempDir()
 	target := filepath.Join(dir, "office.hosts")
 	if err := os.WriteFile(target, []byte("old content\n"), 0o644); err != nil {
 		t.Fatalf("seed target: %v", err)
 	}
 
-	if _, err := svc.ExportProfile(context.Background(), profile.ID, dir); err == nil {
+	_, err := svc.ExportProfile(context.Background(), profile.ID, dir)
+	if err == nil {
 		t.Fatal("export must fail when the write fails")
+	}
+	var uiErr *app.UIError
+	if !errors.As(err, &uiErr) || uiErr.Kind != app.ErrorWrite {
+		t.Fatalf("err = %v, want the write to be the failing step", err)
 	}
 	data, err := os.ReadFile(target)
 	if err != nil {
@@ -314,5 +316,34 @@ func TestExportProfileKeepsExistingFilePermissions(t *testing.T) {
 	}
 	if got := stat.Mode().Perm(); got != 0o600 {
 		t.Fatalf("mode = %o, want 0600 preserved", got)
+	}
+}
+
+// #36：导出写失败必须可重试，否则失败横幅上不会出现 Retry 按钮，
+// 重试路径等于空转。
+func TestExportProfileWriteFailureIsRetryable(t *testing.T) {
+	profile := testProfile("11111111-1111-4111-8111-111111111111", "office", "127.0.0.1 a.com\n")
+	env := newTestEnv(t, "127.0.0.1 keep.me\n", profile)
+	// 只有导出目标（.hosts）写入失败，profile JSON 不受影响。
+	volume := storage.NewFaultyVolume(storage.NewOSVolume(), storage.Faults{
+		FailAtomicWrite: func(path string) bool {
+			return strings.HasSuffix(path, ".hosts")
+		},
+	})
+	svc := New(env.root, env.hostsPath, env.backupDir, volume)
+
+	_, err := svc.ExportProfile(context.Background(), profile.ID, t.TempDir())
+	if err == nil {
+		t.Fatal("export must fail when the write fails")
+	}
+	var uiErr *app.UIError
+	if !errors.As(err, &uiErr) {
+		t.Fatalf("err = %v, want a UIError", err)
+	}
+	if uiErr.Kind != app.ErrorWrite {
+		t.Fatalf("kind = %q, want a write failure", uiErr.Kind)
+	}
+	if !uiErr.Retryable {
+		t.Fatal("a failed export write must be retryable")
 	}
 }

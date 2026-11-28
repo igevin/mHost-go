@@ -62,7 +62,8 @@ func (s *Service) ExportProfile(ctx context.Context, profileID, dir string) (str
 		perm = stat.Mode().Perm()
 	}
 	if err := s.volume.WriteAtomic(path, []byte(detail.Content), perm); err != nil {
-		return "", &app.UIError{Kind: app.ErrorWrite, Message: "Export failed", Path: path, Detail: err.Error(), Cause: err}
+		// 写失败是可重试的（磁盘满、权限临时变化等），重试按钮要能出现。
+		return "", &app.UIError{Kind: app.ErrorWrite, Message: "Export failed", Path: path, Detail: err.Error(), Retryable: true, Cause: err}
 	}
 	return path, nil
 }
