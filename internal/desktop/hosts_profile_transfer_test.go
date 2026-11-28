@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -334,5 +335,30 @@ func TestImportUnreadableFileFailsWithoutBlockingOthers(t *testing.T) {
 	}
 	if len(model.Profiles) != 2 {
 		t.Fatalf("profiles = %+v, the valid file must still be imported", model.Profiles)
+	}
+}
+
+// #36：文件很多时导入预览不能撑破窗口——清单要能滚动。
+func TestImportPreviewStaysInsideWindowWithManyFiles(t *testing.T) {
+	svc, _ := newRealHostsService(t, "127.0.0.1 a.com\n")
+	importDir := t.TempDir()
+	for i := 0; i < 40; i++ {
+		writeHostsFile(t, importDir, fmt.Sprintf("profile-%02d.hosts", i), "10.0.0.1 host.local\n")
+	}
+	model := newAdminWorkbench(t, svc)
+	model.Picker = fakePicker{dir: importDir}
+	model.Load()
+	model.ImportFromDirectory()
+
+	const width, height = 1120, 760
+	tester := ui.NewTester(model.View, width, height)
+	tester.Frame()
+	label := "Import 40 file(s)"
+	rect, ok := tester.Find(label)
+	if !ok {
+		t.Fatalf("%q not found: %q", label, tester.Texts())
+	}
+	if rect.X < 0 || rect.Y < 0 || rect.X+rect.W > width || rect.Y+rect.H > height {
+		t.Fatalf("%q is outside the window: %+v", label, rect)
 	}
 }
