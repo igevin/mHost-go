@@ -38,6 +38,7 @@
 - [ ] 复制/启停/删除可从 `Profile actions` 菜单发现；Delete 位于危险区域并需二次确认
 - [ ] 删除后列表与选中态正确
 - [ ] **删除确认弹窗在 Alpha 壳内正确覆盖整个窗口**（壳嵌套了 workbench 的 AlertDialog，需真机确认覆盖层行为）
+- [ ] **New/Rename 命名对话框在 Alpha 壳内正确覆盖整个窗口**，并在确认、取消、点击遮罩后回到正确状态
 - [ ] 停用 Profile 的主按钮显示 `Enable and Preview…`；有未保存草稿时先保存，再启用并进入预览
 - [ ] 停用当前 Active Profile 后提示：系统 Hosts 仍会使用它，直到 Apply 其他 Profile 或 Rollback
 - [ ] 启停后再编辑保存不报错（草稿修订号同步）

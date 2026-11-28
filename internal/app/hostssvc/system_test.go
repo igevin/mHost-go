@@ -105,6 +105,25 @@ func TestImportProfileFileUsesExplicitSuffixForDuplicateName(t *testing.T) {
 	}
 }
 
+func TestImportProfileFileComparesExistingSuffixesCaseInsensitively(t *testing.T) {
+	base := testProfile("11111111-1111-4111-8111-111111111111", "office", "127.0.0.1 existing.local\n")
+	existingSuffix := testProfile("22222222-2222-4222-8222-222222222222", "Office (imported)", "127.0.0.1 existing-import.local\n")
+	env := newTestEnv(t, "127.0.0.1 keep.me\n", base, existingSuffix)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "office.hosts")
+	if err := os.WriteFile(path, []byte("10.0.0.1 imported.local\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	detail, err := env.service.ImportProfileFile(context.Background(), path)
+	if err != nil {
+		t.Fatalf("import duplicate with case-only suffix conflict: %v", err)
+	}
+	if detail.Name != "office (imported 2)" {
+		t.Fatalf("imported name = %q", detail.Name)
+	}
+}
+
 func TestExportProfileKeepsUnicodeName(t *testing.T) {
 	profile := testProfile("11111111-1111-4111-8111-111111111111", "默认", "127.0.0.1 a.com\n")
 	env := newTestEnv(t, "127.0.0.1 keep.me\n", profile)

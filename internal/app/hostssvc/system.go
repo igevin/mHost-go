@@ -102,12 +102,14 @@ func (s *Service) ImportProfileFile(ctx context.Context, path string) (app.Hosts
 }
 
 func uniqueImportedProfileName(base string, all []storage.Profile) string {
+	// 与 CreateProfile 的 EqualFold 重名判断保持一致，避免仅大小写不同
+	// 导致回退后的候选名再次冲突。
 	taken := map[string]bool{}
 	for _, profile := range all {
-		taken[profile.Name] = true
+		taken[strings.ToLower(profile.Name)] = true
 	}
 	candidate := base + " (imported)"
-	for i := 2; taken[candidate]; i++ {
+	for i := 2; taken[strings.ToLower(candidate)]; i++ {
 		candidate = fmt.Sprintf("%s (imported %d)", base, i)
 	}
 	return candidate

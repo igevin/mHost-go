@@ -220,7 +220,7 @@ func (m *HostsWorkbenchModel) hostsEmptyView(c *ui.Context) {
 			ui.Text(c, "No profiles").FontSize(24).Bold()
 			ui.Text(c, "Create one with ＋ New in the sidebar.").TextColor(theme.TextMuted)
 			if m.Admin != nil && ui.PrimaryButton(c, "＋ New Profile").Disabled(m.busy()).Clicked() {
-				m.CreateNewProfile()
+				m.RequestCreateProfile()
 			}
 		}
 	})
