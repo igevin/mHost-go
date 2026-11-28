@@ -591,6 +591,55 @@ func TestHostsWorkbenchSidebarRendersSelectedProfileOnce(t *testing.T) {
 	}
 }
 
+func TestHostsWorkbenchSidebarMarksActiveProfile(t *testing.T) {
+	model := newTestHostsWorkbench(demo.NewHostsService())
+	loadAndSelect(t, model, "dev")
+	tester := ui.NewTester(model.View, 1120, 760)
+	tester.Frame()
+
+	// The demo boots with "protected"（内置系统）applied while "dev" is
+	// selected: the marker must sit on the applied profile, not the selection.
+	icon, ok := tester.Find("Active profile")
+	if !ok {
+		t.Fatalf("active profile marker missing: %q", tester.Texts())
+	}
+	occurrences := 0
+	for _, text := range tester.Texts() {
+		if text == "Active profile" {
+			occurrences++
+		}
+	}
+	if occurrences != 1 {
+		t.Fatalf("active profile marker rendered %d times, want 1: %q", occurrences, tester.Texts())
+	}
+	row, ok := tester.Find("内置系统")
+	if !ok {
+		t.Fatalf("applied profile row missing: %q", tester.Texts())
+	}
+	if icon.X >= row.X || icon.Y+icon.H <= row.Y || icon.Y >= row.Y+row.H {
+		t.Fatalf("active marker %v not at the start of the applied row %v", icon, row)
+	}
+	if icon.X+icon.W > 230 {
+		t.Fatalf("active marker %v escaped the sidebar", icon)
+	}
+}
+
+func TestHostsWorkbenchSidebarMarksActiveProfileWhenDrifted(t *testing.T) {
+	service := demo.NewHostsService()
+	model := newTestHostsWorkbench(service)
+	loadAndSelect(t, model, "dev")
+	service.SetDrift(true)
+	model.ReloadApplied()
+	if !model.Applied.Drifted {
+		t.Fatalf("drift not reflected: %+v", model.Applied)
+	}
+	tester := ui.NewTester(model.View, 1120, 760)
+	tester.Frame()
+	if _, ok := tester.Find("Active profile"); !ok {
+		t.Fatalf("drifted active profile lost its marker: %q", tester.Texts())
+	}
+}
+
 func TestHostsWorkbenchProblemsPanelWithManyDiagnostics(t *testing.T) {
 	model := newTestHostsWorkbench(demo.NewHostsService())
 	loadAndSelect(t, model, "dev")
