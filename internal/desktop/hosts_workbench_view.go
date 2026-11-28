@@ -13,6 +13,11 @@ import (
 	"github.com/igevin/mHost-go/internal/elevate"
 )
 
+// activeProfileIcon 是侧栏激活（Applied）profile 的状态点（#44）。
+// 颜色跟随语义：Success=与系统 hosts 一致，Warning=外部改动（Drift）。
+var activeProfileIcon = ui.MustParseSVG([]byte(
+	`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>`))
+
 func (m *HostsWorkbenchModel) View(c *ui.Context) {
 	theme := c.Theme()
 	m.Editor.RenderFindBar = func(c *ui.Context, bar ui.Element, find *editor.FindBar) {
@@ -354,6 +359,7 @@ func (m *HostsWorkbenchModel) profileSidebar(c *ui.Context) {
 func (m *HostsWorkbenchModel) profileListRow(c *ui.Context, profile app.HostsProfile) {
 	theme := c.Theme()
 	selected := profile.ID == m.SelectedID
+	active := profile.ID != "" && profile.ID == m.Applied.ProfileID
 	item := ui.ButtonBase(c).FillWidth().Padding(8, 10).Radius(theme.Radius).Tooltip(profile.Name)
 	if selected {
 		item.Background(theme.Accent.Alpha(0.16))
@@ -363,6 +369,15 @@ func (m *HostsWorkbenchModel) profileListRow(c *ui.Context, profile app.HostsPro
 	}
 	item.Children(func() {
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			if active {
+				// #44：激活的 profile 在列表里只有一个状态点来区分，
+				// 选中态背景说明的是"正在编辑"，不是"已应用到系统"。
+				dotColor := theme.Success
+				if m.Applied.Drifted {
+					dotColor = theme.Warning
+				}
+				ui.Icon(c, activeProfileIcon).FontSize(9).TextColor(dotColor).Label("Active profile")
+			}
 			name := ui.Text(c, profile.Name).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 			if selected {
 				name.Bold()

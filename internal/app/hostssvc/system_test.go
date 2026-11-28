@@ -290,3 +290,29 @@ func TestImportProfileFileFailureReasonCarriesCause(t *testing.T) {
 		t.Fatalf("reason = %q, want the underlying cause appended", result.Reason)
 	}
 }
+
+// #36：覆盖导出已有文件时沿用原权限——原子写会换 inode，权限被重置
+// 成 0644 就把用户特意收紧的 0600 放宽了。
+func TestExportProfileKeepsExistingFilePermissions(t *testing.T) {
+	profile := testProfile("11111111-1111-4111-8111-111111111111", "office", "127.0.0.1 a.com\n")
+	env := newTestEnv(t, "127.0.0.1 keep.me\n", profile)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "office.hosts")
+	if err := os.WriteFile(target, []byte("old\n"), 0o600); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+	if err := os.Chmod(target, 0o600); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	if _, err := env.service.ExportProfile(context.Background(), profile.ID, dir); err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	stat, err := os.Stat(target)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if got := stat.Mode().Perm(); got != 0o600 {
+		t.Fatalf("mode = %o, want 0600 preserved", got)
+	}
+}

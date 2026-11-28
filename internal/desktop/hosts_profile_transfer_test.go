@@ -465,8 +465,9 @@ func TestImportResultsShowEvenWithoutAnyProfile(t *testing.T) {
 }
 
 // #36：保存后不该还显示"未保存"。服务返回的是它自己的规范化文本
-// （一行多主机会被拆成多行），拿它跟编辑器文本比会让 Profile 永远
-// 停在"未保存"状态——退出时还会误报有草稿要丢。
+// （一行多主机会被拆成多行），保存时必须把草稿基线一并同步成规范化
+// 结果——否则 Profile 永远停在"未保存"状态，退出时还会误报有草稿要丢，
+// "保存后导出"也会被守卫拦住。
 func TestSaveClearsTheUnsavedFlag(t *testing.T) {
 	svc, _ := newRealHostsService(t, "127.0.0.1 a.com\n")
 	model := newAdminWorkbench(t, svc)
@@ -489,5 +490,43 @@ func TestSaveClearsTheUnsavedFlag(t *testing.T) {
 	}
 	if model.hasUnsavedDrafts() {
 		t.Fatal("no draft should be reported as unsaved after save")
+	}
+}
+
+// #36：失败横幅的 Retry 重试的是"导出这一步"，不该顺手把当前草稿
+// 也存了——用户点的是"重试导出"，不是"保存并导出"。
+func TestExportRetryDoesNotSaveTheDraft(t *testing.T) {
+	svc, _ := newRealHostsService(t, "127.0.0.1 a.com\n")
+	exportDir := t.TempDir()
+	model := newAdminWorkbench(t, svc)
+	model.Load()
+	model.SelectProfile(model.Profiles[0].ID)
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("10.0.0.9 draft.local\n")
+	model.SyncFromEditor()
+	model.Picker = fakePicker{dir: exportDir}
+
+	// 模拟一次失败的导出：草稿仍未保存。
+	model.Problem = &app.UIError{Kind: app.ErrorWrite, Message: "Export failed", Operation: "export_profile", Retryable: true}
+	if !model.canRetryProblem() {
+		t.Fatal("export failure should offer a retry")
+	}
+	model.RetryProblem()
+	if !model.Modified() {
+		t.Fatal("retrying an export must not save the draft")
+	}
+	entries, err := os.ReadDir(exportDir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("exports = %v, want the retry to write the file", entries)
+	}
+	data, err := os.ReadFile(filepath.Join(exportDir, entries[0].Name()))
+	if err != nil {
+		t.Fatalf("read export: %v", err)
+	}
+	if strings.Contains(string(data), "draft.local") {
+		t.Fatalf("exported content = %q, the retry must not include the unsaved draft", data)
 	}
 }

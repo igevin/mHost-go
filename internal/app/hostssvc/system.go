@@ -55,7 +55,13 @@ func (s *Service) ExportProfile(ctx context.Context, profileID, dir string) (str
 		name = "profile"
 	}
 	path := filepath.Join(dir, name+".hosts")
-	if err := s.volume.WriteAtomic(path, []byte(detail.Content), 0o644); err != nil {
+	// 原子写是"换 inode"，目标已存在时会把它的权限重置掉。覆盖已有文件
+	// 时沿用原权限，别把用户特意收紧的 0600 放宽成 0644。
+	perm := os.FileMode(0o644)
+	if stat, statErr := os.Stat(path); statErr == nil && stat.Mode().IsRegular() {
+		perm = stat.Mode().Perm()
+	}
+	if err := s.volume.WriteAtomic(path, []byte(detail.Content), perm); err != nil {
 		return "", &app.UIError{Kind: app.ErrorWrite, Message: "Export failed", Path: path, Detail: err.Error(), Cause: err}
 	}
 	return path, nil

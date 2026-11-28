@@ -194,6 +194,30 @@ func (m *HostsWorkbenchModel) switchToProfile(profileID string) {
 	})
 }
 
+// applySavedDetail 用服务端返回的规范化内容更新草稿基线：真实服务
+// SaveProfile 返回重新渲染后的文本（多域名行拆行、空行丢弃等），
+// content/savedContent 必须一并同步，否则脏判定恒真——Save 后仍显示
+// 未保存、Apply… 保存后预览被守卫拦截、Save All 对同一 Profile 无限
+// 循环（review 必修复项）。该草稿正呈现在编辑器中时同步刷新缓冲区。
+func (m *HostsWorkbenchModel) applySavedDetail(profileID string, draft *hostsDraft, detail app.HostsProfileDetail) {
+	draft.content = detail.Content
+	draft.savedContent = detail.Content
+	draft.revision = detail.Revision
+	if m.SelectedID != profileID {
+		return
+	}
+	pos := m.Editor.CursorPos()
+	m.Editor.Buffer.Reset(detail.Content)
+	if pos.Line >= m.Editor.Buffer.LineCount() {
+		pos.Line = m.Editor.Buffer.LineCount() - 1
+		if pos.Line < 0 {
+			pos.Line = 0
+		}
+	}
+	m.Editor.GoTo(pos)
+	m.diagnosticVersion = 0
+}
+
 func (m *HostsWorkbenchModel) presentDraft(profileID string, draft *hostsDraft) {
 	m.SelectedID = profileID
 	m.Staged = nil
@@ -281,11 +305,7 @@ func (m *HostsWorkbenchModel) saveCurrentDraft(id uint64, ctx context.Context, a
 			if !m.current(id) {
 				return
 			}
-			// savedContent 记的是"上次保存的编辑器文本"，不是服务返回的
-			// 规范化文本：服务把规则重新渲染过（如一行多主机拆成多行），
-			// 拿渲染结果跟编辑器文本比会让 Profile 永远停在"未保存"。
-			draft.savedContent = content
-			draft.revision = detail.Revision
+			m.applySavedDetail(profileID, draft, detail)
 			if m.Staged != nil {
 				// 分栏预览下 Save 是修复流程的自然一步：保留计划与冲突
 				// 选择，只标记待更新，避免用户丢失已完成的预览上下文。
@@ -695,7 +715,9 @@ func (m *HostsWorkbenchModel) retryAction() func() {
 		}
 	case "export_profile":
 		if m.Admin != nil && m.Picker != nil && m.SelectedID != "" {
-			return m.ExportSelected
+			// 重试的是"导出这一步"，不该顺手把当前草稿也存了——用户
+			// 点的是"重试导出"，不是"保存并导出"。
+			return m.ExportSavedVersion
 		}
 	case "import_profiles":
 		if m.Admin != nil && m.Picker != nil {
@@ -844,10 +866,12 @@ func (m *HostsWorkbenchModel) saveNextDraft(id uint64, ctx context.Context) {
 				if !m.current(id) {
 					return
 				}
-				draft.savedContent = detail.Content
-				draft.revision = detail.Revision
+				// 基线更新与下一次保存都排在 UI 线程：递归前草稿已判定
+				// 干净，避免 worker 抢先重扫导致重复保存（ErrStaleOperation）
+				// 或数据竞争（review 必修复项）。
+				m.applySavedDetail(profileID, draft, detail)
+				m.saveNextDraft(id, ctx)
 			})
-			m.saveNextDraft(id, ctx)
 		})
 		return
 	}
