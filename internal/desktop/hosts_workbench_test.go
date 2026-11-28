@@ -825,3 +825,35 @@ func TestWorkbenchSaveAllAndQuitTerminates(t *testing.T) {
 		t.Fatal("Save All should complete and quit")
 	}
 }
+
+// TestWorkbenchSaveAllAndQuitAsyncDispatch 用异步 Dispatch 模拟生产
+// 线程模型：保存链的下一步必须等基线更新（UI 线程）后再继续，否则
+// 刚保存的草稿仍被判脏 → 重复保存 → ErrStaleOperation，Save All
+// 永不完成（review 必修复项；同步 dispatch 的测试掩盖了该时序）。
+func TestWorkbenchSaveAllAndQuitAsyncDispatch(t *testing.T) {
+	svc, _ := newRealHostsService(t, "192.168.1.10 api.dev.local db.dev.local\n")
+	model := newAdminWorkbench(t, svc)
+	model.Load()
+	model.SelectProfile(model.Profiles[0].ID)
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("1.1.1.1 joined.a joined.b\n")
+	model.SyncFromEditor()
+
+	var queue []func()
+	model.Dispatch = func(fn func()) { queue = append(queue, fn) }
+
+	quit := false
+	model.SetOnSafeToQuit(func() { quit = true })
+	model.SaveAllAndQuit()
+	for len(queue) > 0 {
+		fn := queue[0]
+		queue = queue[1:]
+		fn()
+	}
+	if model.Problem != nil {
+		t.Fatalf("save-all problem = %+v", model.Problem)
+	}
+	if !quit {
+		t.Fatal("Save All should complete and quit with async dispatch")
+	}
+}

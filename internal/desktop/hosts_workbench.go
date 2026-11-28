@@ -631,9 +631,12 @@ func (m *HostsWorkbenchModel) saveNextDraft(id uint64, ctx context.Context) {
 				if !m.current(id) {
 					return
 				}
+				// 基线更新与下一次保存都排在 UI 线程：递归前草稿已判定
+				// 干净，避免 worker 抢先重扫导致重复保存（ErrStaleOperation）
+				// 或数据竞争（review 必修复项）。
 				m.applySavedDetail(profileID, draft, detail)
+				m.saveNextDraft(id, ctx)
 			})
-			m.saveNextDraft(id, ctx)
 		})
 		return
 	}
