@@ -205,7 +205,7 @@ func TestHostsWorkbenchViewUsesProductStatusLabels(t *testing.T) {
 	model.Load()
 	tester := ui.NewTester(model.View, 1120, 760)
 	tester.Frame()
-	for _, text := range []string{"Saved", "Profile actions", "New", "Import…", "No active profile"} {
+	for _, text := range []string{"Saved", "Profile actions", "New", "Import Folder…", "No active profile"} {
 		if !tester.HasText(text) {
 			t.Fatalf("%q missing: %q", text, tester.Texts())
 		}
@@ -518,6 +518,14 @@ func TestWorkbenchExportAndImportRoundTrip(t *testing.T) {
 	if model.Problem != nil {
 		t.Fatalf("import problem = %+v", model.Problem)
 	}
+	// #36：导入前先确认文件清单，确认后才真正导入。
+	if len(model.PendingImportFiles) != 1 {
+		t.Fatalf("pending files = %v", model.PendingImportFiles)
+	}
+	if len(model.Profiles) != 1 {
+		t.Fatalf("profiles = %+v, import must wait for confirmation", model.Profiles)
+	}
+	model.ConfirmImport()
 	if len(model.Profiles) != 2 {
 		t.Fatalf("profiles = %+v", model.Profiles)
 	}

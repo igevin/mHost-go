@@ -323,19 +323,63 @@ func uniqueProfileName(base string, existing []string) string {
 }
 
 // ExportSelected 把当前 profile 导出到用户选择的目录（.hosts 文本）。
+// 草稿有未保存修改时先保存再导出，保证导出内容与用户看到的编辑器
+// 内容一致（#36）；否则导出的是已保存版本。
 func (m *HostsWorkbenchModel) ExportSelected() {
 	if m.busy() || m.Admin == nil || m.Picker == nil || m.SelectedID == "" {
 		return
 	}
+	if m.Modified() {
+		m.saveDraftThenExport()
+		return
+	}
 	id, ctx := m.beginOperation()
 	m.Phase = HostsPhaseApplying
+	m.BusyLabel = "Exporting…"
+	m.Problem = nil
+	m.exportSelectedWith(id, ctx, m.SelectedID, false)
+}
+
+// saveDraftThenExport 先保存当前草稿再导出；保存失败时中止导出，
+// 避免导出"已保存版本"却让用户以为导出的是编辑器内容。
+func (m *HostsWorkbenchModel) saveDraftThenExport() {
+	draft := m.currentDraft()
+	if m.busy() || draft == nil || !m.Modified() {
+		return
+	}
+	id, ctx := m.beginOperation()
+	m.Phase = HostsPhaseApplying
+	m.BusyLabel = "Saving profile…"
 	m.Problem = nil
 	profileID := m.SelectedID
+	content := draft.content
+	revision := draft.revision
+	m.runAsync(func() {
+		detail, err := m.Service.SaveProfile(ctx, profileID, content, revision)
+		if err != nil {
+			m.dispatchError(id, "save", err)
+			return
+		}
+		m.dispatch(func() {
+			if !m.current(id) {
+				return
+			}
+			draft.savedContent = detail.Content
+			draft.revision = detail.Revision
+			m.BusyLabel = "Exporting…"
+		})
+		m.exportSelectedWith(id, ctx, profileID, true)
+	})
+}
+
+// exportSelectedWith 弹目录选择器并写出 .hosts 文件。savedDraft 表示
+// 导出前刚保存过草稿——提示语要区分导出的到底是哪个版本。
+func (m *HostsWorkbenchModel) exportSelectedWith(id uint64, ctx context.Context, profileID string, savedDraft bool) {
 	m.runAsync(func() {
 		dir, err := m.Picker.PickDirectory(ctx, app.DirectoryOptions{
 			Title:       "Export Profile",
 			ButtonLabel: "Export Here",
-			Message:     "Choose the directory for the .hosts file",
+			Message:     "Choose the folder to write the .hosts file into",
 		})
 		if err != nil {
 			if errors.Is(err, app.ErrPickerCancelled) {
@@ -359,26 +403,49 @@ func (m *HostsWorkbenchModel) ExportSelected() {
 			if !m.current(id) {
 				return
 			}
-			m.Info = "Exported to " + path
+			if savedDraft {
+				m.Info = "Draft saved · exported to " + path
+			} else {
+				m.Info = "Exported the saved profile to " + path
+			}
 			m.Phase = HostsPhaseIdle
 			m.finishOperation()
 		})
 	})
 }
 
-// ImportFromDirectory 让用户选目录，导入其中全部 .hosts 文件。
+// ExportMenuTitle 返回导出菜单项的标题。有未保存修改时明确说清会先
+// 保存，避免"导出的是哪个版本"只能靠猜（#36）。
+func (m *HostsWorkbenchModel) ExportMenuTitle() string {
+	if m.Modified() {
+		return "Save and Export…"
+	}
+	return "Export…"
+}
+
+// ExportMenuSubtitle 说明这一项导出的到底是哪个版本的内容。
+func (m *HostsWorkbenchModel) ExportMenuSubtitle() string {
+	if m.Modified() {
+		return "Saves the current draft, then writes it to the chosen folder"
+	}
+	return "Writes the saved profile into the chosen folder"
+}
+
+// ImportFromDirectory 让用户选目录，列出其中的 .hosts 文件交给用户
+// 确认；确认后才真正导入（#36）。
 func (m *HostsWorkbenchModel) ImportFromDirectory() {
 	if m.busy() || m.Admin == nil || m.Picker == nil {
 		return
 	}
 	id, ctx := m.beginOperation()
 	m.Phase = HostsPhaseApplying
+	m.BusyLabel = "Scanning folder…"
 	m.Problem = nil
 	m.runAsync(func() {
 		dir, err := m.Picker.PickDirectory(ctx, app.DirectoryOptions{
 			Title:       "Import Profiles",
-			ButtonLabel: "Import from Here",
-			Message:     "Choose the directory that contains .hosts files",
+			ButtonLabel: "Choose Folder",
+			Message:     "Choose the folder that contains .hosts files",
 		})
 		if err != nil {
 			if errors.Is(err, app.ErrPickerCancelled) {
@@ -398,41 +465,90 @@ func (m *HostsWorkbenchModel) ImportFromDirectory() {
 			m.dispatchError(id, "import_profiles", err)
 			return
 		}
-		if len(files) == 0 {
-			m.dispatch(func() {
-				if m.current(id) {
-					m.Info = "No .hosts files found in " + dir
-					m.Phase = HostsPhaseIdle
-					m.finishOperation()
-				}
-			})
-			return
-		}
-		imported := 0
-		var lastErr error
-		for _, path := range files {
-			if _, err := m.Admin.ImportProfileFile(ctx, path); err != nil {
-				lastErr = err
-				continue
+		m.dispatch(func() {
+			if !m.current(id) {
+				return
 			}
-			imported++
+			m.Phase = HostsPhaseIdle
+			m.finishOperation()
+			if len(files) == 0 {
+				// 空目录给明确空态，不弹确认框也不导入任何东西。
+				m.ImportResults = nil
+				m.Info = "No .hosts files found in " + dir
+				return
+			}
+			m.PendingImportDir = dir
+			m.PendingImportFiles = files
+		})
+	})
+}
+
+// CancelImport 放弃本次导入预览；不导入任何文件。
+func (m *HostsWorkbenchModel) CancelImport() {
+	m.PendingImportDir = ""
+	m.PendingImportFiles = nil
+}
+
+// ConfirmImport 按确认的清单导入，并逐项记录成功、跳过与失败原因。
+func (m *HostsWorkbenchModel) ConfirmImport() {
+	dir, files := m.PendingImportDir, m.PendingImportFiles
+	if m.busy() || m.Admin == nil || len(files) == 0 {
+		return
+	}
+	m.CancelImport()
+	id, ctx := m.beginOperation()
+	m.Phase = HostsPhaseApplying
+	m.BusyLabel = "Importing profiles…"
+	m.Problem = nil
+	m.runAsync(func() {
+		results := make([]app.ProfileImportResult, 0, len(files))
+		for _, path := range files {
+			result, err := m.Admin.ImportProfileFile(ctx, path)
+			if err != nil && result.Status == "" {
+				// 服务层没有给出状态时按失败处理，理由取错误本身。
+				result = app.ProfileImportResult{
+					Path:   path,
+					Status: app.ProfileImportFailed,
+					Reason: err.Error(),
+				}
+			}
+			results = append(results, result)
 		}
 		m.dispatch(func() {
 			if !m.current(id) {
 				return
 			}
-			if lastErr != nil && imported == 0 {
-				m.setError("import_profiles", lastErr)
-				return
-			}
-			m.Info = fmt.Sprintf("Imported %d profile(s) from %s", imported, dir)
-			if failed := len(files) - imported; failed > 0 {
-				m.Info += fmt.Sprintf(" · %d failed (invalid content or unreadable)", failed)
-			}
+			m.ImportResults = results
+			m.Info = importSummary(results, dir)
 		})
-		// 列表刷新留在 worker 侧（service I/O 不进 Dispatch）。
+		// 列表刷新留在 worker 侧（service I/O 不进 Dispatch）；相位与
+		// 收尾由刷新一并完成——这里提前 finishOperation 会取消 ctx，
+		// 让随后的 ListProfiles 直接失败。
 		m.refreshProfiles(id, ctx)
 	})
+}
+
+// importSummary 汇总一批导入结果：总数、成功、跳过与失败。
+func importSummary(results []app.ProfileImportResult, dir string) string {
+	imported, skipped, failed := 0, 0, 0
+	for _, result := range results {
+		switch result.Status {
+		case app.ProfileImportImported:
+			imported++
+		case app.ProfileImportSkipped:
+			skipped++
+		default:
+			failed++
+		}
+	}
+	parts := []string{fmt.Sprintf("Imported %d of %d profile(s) from %s", imported, len(results), dir)}
+	if skipped > 0 {
+		parts = append(parts, fmt.Sprintf("%d skipped", skipped))
+	}
+	if failed > 0 {
+		parts = append(parts, fmt.Sprintf("%d failed", failed))
+	}
+	return strings.Join(parts, " · ")
 }
 
 // hostsFilesInDir 列出目录下全部 .hosts 文件（排序，绝对路径）。

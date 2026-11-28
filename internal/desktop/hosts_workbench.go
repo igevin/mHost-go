@@ -65,6 +65,13 @@ type HostsWorkbenchModel struct {
 	Info          string // 一次性操作提示（导出/导入结果）
 	OnSafeToQuit  func()
 
+	// PendingImportDir/PendingImportFiles 是 #36 的导入预览：用户选完
+	// 目录后先看到实际会被导入的文件清单，确认后才真正导入。
+	PendingImportDir   string
+	PendingImportFiles []string
+	// ImportResults 是上一批导入的逐项结果（成功/跳过/失败 + 原因）。
+	ImportResults []app.ProfileImportResult
+
 	// ProblemsSplit is the editor's share (percent) of the vertical split
 	// between the editor and the problems panel; the user drags the divider
 	// to resize, and the value persists across frames and profile switches.
