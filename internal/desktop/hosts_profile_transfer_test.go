@@ -362,3 +362,30 @@ func TestImportPreviewStaysInsideWindowWithManyFiles(t *testing.T) {
 		t.Fatalf("%q is outside the window: %+v", label, rect)
 	}
 }
+
+// #36：没有任何 Profile 时也必须能导入——空态页面没有侧栏，导入入口
+// 只挂在侧栏上就等于这条流程在全新安装时够不着。
+func TestImportIsReachableFromTheEmptyView(t *testing.T) {
+	svc, _ := newRealHostsService(t)
+	importDir := t.TempDir()
+	writeHostsFile(t, importDir, "one.hosts", "10.0.0.1 one.local\n")
+	model := newAdminWorkbench(t, svc)
+	model.Picker = fakePicker{dir: importDir}
+	model.Load()
+	if len(model.Profiles) != 0 {
+		t.Fatalf("profiles = %+v, want none", model.Profiles)
+	}
+
+	tester := ui.NewTester(model.View, 1120, 760)
+	tester.Frame()
+	if !tester.HasText("Import Folder…") {
+		t.Fatalf("import entry missing from the empty view: %q", tester.Texts())
+	}
+	if err := tester.Click("Import Folder…"); err != nil {
+		t.Fatalf("click import: %v", err)
+	}
+	tester.Frame()
+	if len(model.PendingImportFiles) != 1 {
+		t.Fatalf("pending files = %v, want the import preview to open", model.PendingImportFiles)
+	}
+}

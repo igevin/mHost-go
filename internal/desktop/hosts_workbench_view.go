@@ -305,10 +305,17 @@ func (m *HostsWorkbenchModel) hostsEmptyView(c *ui.Context) {
 			}
 		} else {
 			ui.Text(c, "No profiles").FontSize(24).Bold()
-			ui.Text(c, "Create one with ＋ New in the sidebar.").TextColor(theme.TextMuted)
-			if m.Admin != nil && ui.PrimaryButton(c, "＋ New Profile").Disabled(m.busy()).Clicked() {
-				m.RequestCreateProfile()
-			}
+			// 空态没有侧栏，导入入口必须在这里也露出来——否则全新
+			// 安装时唯一的批量入口够不着（#36）。
+			ui.Text(c, "Create a profile, or import .hosts files from a folder.").FontSize(12).TextColor(theme.TextMuted)
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				if m.Admin != nil && ui.PrimaryButton(c, "＋ New Profile").Disabled(m.busy()).Clicked() {
+					m.RequestCreateProfile()
+				}
+				if m.Admin != nil && m.Picker != nil && ui.Button(c, "Import Folder…").Disabled(m.busy()).Clicked() {
+					m.ImportFromDirectory()
+				}
+			})
 		}
 	})
 }
