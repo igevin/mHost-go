@@ -800,3 +800,28 @@ func TestAlphaDataPageRendersPathsAndCount(t *testing.T) {
 		}
 	}
 }
+
+// TestAlphaQuitDialogRendersOnAuxPages 验证 #37 review 建议：非 Hosts
+// 页（History/System Hosts/Data）按 Cmd-Q 被退出门禁拦截时，退出选择
+// 框仍由壳层渲染，而不是无反应、无提示。
+func TestAlphaQuitDialogRendersOnAuxPages(t *testing.T) {
+	svc, _ := newRealHostsService(t, "127.0.0.1 a.com\n")
+	model := newSyncAlphaModel(t, svc)
+	model.Hosts.Load()
+	model.Hosts.SelectProfile(model.Hosts.Profiles[0].ID)
+	model.Hosts.Editor.Select(0, 0)
+	model.Hosts.Editor.Insert("# dirty\n")
+	model.Hosts.SyncFromEditor()
+
+	if model.RequestQuit() {
+		t.Fatal("quit must be blocked while an unsaved draft exists")
+	}
+	tester := ui.NewTester(model.View, 1120, 760)
+	model.SelectedNav = 1 // History 页（非 Hosts）
+	tester.Frame()
+	for _, want := range []string{"Unsaved changes", "Save All", "Quit Without Saving"} {
+		if !tester.HasText(want) {
+			t.Fatalf("text %q missing on aux page: %q", want, tester.Texts())
+		}
+	}
+}
