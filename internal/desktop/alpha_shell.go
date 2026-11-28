@@ -595,8 +595,11 @@ func (m *AlphaModel) dataView(c *ui.Context) {
 			m.dataPathRow(c, "System hosts", m.Boot.HostsPath)
 		}
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			// 失败不把旧计数伪装成最新：计数不可用时不再展示数字。
 			label := fmt.Sprintf("Apply backups: %d", m.backupCount)
-			if m.backupCountLoading && !m.backupCountLoaded {
+			if m.backupCountErr != nil {
+				label = "Apply backups: unavailable"
+			} else if m.backupCountLoading && !m.backupCountLoaded {
 				label = "Apply backups: loading…"
 			}
 			ui.Text(c, label).SingleLine().Grow(1)
