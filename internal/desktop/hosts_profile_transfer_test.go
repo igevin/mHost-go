@@ -173,6 +173,11 @@ func TestExportSavesUnsavedDraftBeforeExporting(t *testing.T) {
 	if !strings.Contains(string(data), "draft.local") {
 		t.Fatalf("exported content = %q, want the current editor content", data)
 	}
+	// 保存后编辑器被同步成规范化文本，导出的文件必须与编辑器逐字一致——
+	// 用户拿文件跟编辑器一对，不该觉得"内容被改了"。
+	if editor := model.Editor.Buffer.String(); editor != string(data) {
+		t.Fatalf("exported content = %q, editor = %q", data, editor)
+	}
 }
 
 // #36：没有未保存修改时导出的是已保存版本，提示要说清楚导出了什么。
