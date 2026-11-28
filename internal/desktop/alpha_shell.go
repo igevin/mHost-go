@@ -361,11 +361,15 @@ func (m *AlphaModel) historyView(c *ui.Context) {
 }
 
 // historyRow 渲染一条备份记录：时间、Profile、结果、可恢复性、恢复入口。
+// 安全备份（#35 review）带明确标记，避免与 Apply 备份的归属展示混淆。
 func (m *AlphaModel) historyRow(c *ui.Context, backup *app.ApplyBackupRef) {
 	theme := c.Theme()
 	ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, backup.CreatedAt.Format("2006-01-02 15:04")).SingleLine()
 		ui.Text(c, historyProfileLabel(*backup)).SingleLine().Grow(1)
+		if backup.Kind == app.BackupKindSafety {
+			ui.Text(c, "Safety backup").FontSize(12).TextColor(theme.TextMuted)
+		}
 		ui.Text(c, backupResultLabel(backup.Result)).FontSize(12).TextColor(theme.TextMuted)
 		if !backup.Available {
 			ui.Text(c, "backup file missing").FontSize(12).TextColor(theme.TextMuted)

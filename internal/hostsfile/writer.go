@@ -73,6 +73,9 @@ type BackupRecord struct {
 	// Result 由服务层在写入完成后补标（applied/failed/canceled），
 	// 供历史页展示该次操作结果；空值表示未知（旧记录或写入中断）。
 	Result string `json:"result,omitempty"`
+	// Kind 区分备份来源："" = Apply 备份；"safety" = 恢复写前安全备份
+	// （#35 review：History 明确展示，避免归属误判）。
+	Kind string `json:"kind,omitempty"`
 }
 
 // SystemWriter 安全写入系统 hosts 文件：符号链接拒绝、写前备份、
@@ -147,7 +150,7 @@ func (w *SystemWriter) Apply(rules []ResolvedRule, backupRequired bool, meta Bac
 
 	var backup *BackupRecord
 	if backupRequired {
-		backup, err = w.createBackup(current, meta)
+		backup, err = w.createBackup(current, meta, "")
 		if err != nil {
 			return nil, current, fmt.Errorf("%w: %v", ErrBackup, err)
 		}
@@ -233,7 +236,14 @@ func (w *SystemWriter) ListBackups() ([]BackupRecord, error) {
 // CreateBackupForProfile 写前备份并登记 profile 信息（Apply 内部使用
 // 裸 createBackup，service 层补齐元数据时用本方法）。
 func (w *SystemWriter) CreateBackupForProfile(content []byte, meta BackupRecord) (*BackupRecord, error) {
-	return w.createBackup(content, meta)
+	return w.createBackup(content, meta, "")
+}
+
+// CreateSafetyBackupForProfile 恢复流程的写前安全备份：与
+// CreateBackupForProfile 相同，但本次裁剪跳过 protectID 指向的记录
+// （恢复目标），避免目标被自己触发的新备份裁剪掉（#35 review 必修复项）。
+func (w *SystemWriter) CreateSafetyBackupForProfile(content []byte, meta BackupRecord, protectID string) (*BackupRecord, error) {
+	return w.createBackup(content, meta, protectID)
 }
 
 // MarkBackupResult 给索引中的备份记录补标操作结果（#35 历史页）。
@@ -326,8 +336,10 @@ func (w *SystemWriter) atomicWrite(content []byte) error {
 
 const backupIndexFile = "index.json"
 
-// createBackup 备份全量内容（0600）并更新索引、裁剪旧备份。
-func (w *SystemWriter) createBackup(content []byte, meta BackupRecord) (*BackupRecord, error) {
+// createBackup 备份全量内容（0600）并更新索引、裁剪旧备份。protectID
+// 指向的记录不参与本次裁剪（#35 review：恢复目标不得被安全备份挤掉；
+// 允许索引暂时超配，下一次普通备份的裁剪恢复上限）。
+func (w *SystemWriter) createBackup(content []byte, meta BackupRecord, protectID string) (*BackupRecord, error) {
 	if err := w.volume.MkdirAll(w.backupDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -342,6 +354,7 @@ func (w *SystemWriter) createBackup(content []byte, meta BackupRecord) (*BackupR
 		CreatedAt:       w.now(),
 		OperationID:     meta.OperationID,
 		ContentSHA256:   sha256Hex(content),
+		Kind:            meta.Kind,
 	}
 	if err := w.volume.WriteAtomic(filepath.Join(w.backupDir, record.File), content, 0o600); err != nil {
 		return nil, err
@@ -349,7 +362,7 @@ func (w *SystemWriter) createBackup(content []byte, meta BackupRecord) (*BackupR
 	if err := w.appendIndex(record); err != nil {
 		return nil, err
 	}
-	if err := w.pruneBackups(); err != nil {
+	if err := w.pruneBackups(protectID); err != nil {
 		return nil, err
 	}
 	return &record, nil
@@ -409,8 +422,10 @@ func (w *SystemWriter) appendIndex(record BackupRecord) error {
 }
 
 // pruneBackups 按创建时间保留最近 maxBackups 份（源项目 MAX_BACKUPS=10，
-// 按 mtime；这里用索引里的 CreatedAt，确定性更好）。
-func (w *SystemWriter) pruneBackups() error {
+// 按 mtime；这里用索引里的 CreatedAt，确定性更好）。protectID 指向的
+// 记录不参与本次裁剪：恢复流程的安全备份不得把恢复目标挤掉（#35
+// review 必修复项）；被跳过时索引可暂时超配，下一次普通备份恢复上限。
+func (w *SystemWriter) pruneBackups(protectID string) error {
 	index, err := w.readIndex()
 	if err != nil {
 		return err
@@ -419,8 +434,20 @@ func (w *SystemWriter) pruneBackups() error {
 		return nil
 	}
 	sort.Slice(index, func(i, j int) bool { return index[i].CreatedAt.Before(index[j].CreatedAt) })
-	drop := index[:len(index)-w.maxBackups]
-	keep := index[len(index)-w.maxBackups:]
+	overflow := len(index) - w.maxBackups
+	var drop, keep []BackupRecord
+	for _, record := range index {
+		if record.ID == protectID {
+			keep = append(keep, record)
+			continue
+		}
+		if overflow > 0 {
+			drop = append(drop, record)
+			overflow--
+			continue
+		}
+		keep = append(keep, record)
+	}
 	for _, record := range drop {
 		if err := w.volume.Remove(filepath.Join(w.backupDir, record.File)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("prune backup %s: %w", record.ID, err)

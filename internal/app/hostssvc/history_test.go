@@ -283,3 +283,85 @@ func TestListApplyBackupsVisibleAfterRestart(t *testing.T) {
 		t.Fatalf("state after restart-restore = %+v", state)
 	}
 }
+
+// #35 review 修复：安全备份触发裁剪时不得挤掉恢复目标；安全备份
+// 带 Kind 标记，History 明确展示其为恢复安全备份。
+
+// TestRollbackOldestBackupSurvivesSafetyBackupPrune 复现 review 必修复项：
+// 备份配额打满时恢复最旧备份，安全备份触发的裁剪不得删除恢复目标
+// （否则 RollbackTo 报 not found，恢复失败且备份从历史消失）。
+func TestRollbackOldestBackupSurvivesSafetyBackupPrune(t *testing.T) {
+	profileA := cleanProfile()
+	profileB := conflictProfile()
+	env := newTestEnv(t, "127.0.0.1 keep.me\n", profileA, profileB)
+
+	writer := hostsfile.NewSystemWriter(env.hostsPath, env.backupDir, env.volume, hostsfile.WithWriterMaxBackups(2))
+	svc := New(env.root, env.hostsPath, env.backupDir, env.volume, WithWriter(writer))
+
+	planA, _ := svc.PreviewApply(context.Background(), profileA.ID, nil)
+	receiptA, err := svc.Apply(context.Background(), planA.ID, nil)
+	if err != nil {
+		t.Fatalf("apply A: %v", err)
+	}
+	planB, _ := svc.PreviewApply(context.Background(), profileB.ID, nil)
+	if _, err := svc.Apply(context.Background(), planB.ID, map[string]string{"api.demo.test": "192.168.1.1"}); err != nil {
+		t.Fatalf("apply B: %v", err)
+	}
+
+	// 索引已满（A、B = 配额 2）。恢复最旧的 A：安全备份触发裁剪，
+	// 目标 A 必须存活，恢复成功。
+	if _, err := svc.Rollback(context.Background(), receiptA.RollbackRef.ID); err != nil {
+		t.Fatalf("restore oldest backup at quota: %v", err)
+	}
+	backups, err := svc.ListApplyBackups(context.Background())
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	found := false
+	for _, backup := range backups {
+		if backup.ID == receiptA.RollbackRef.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("restore target pruned by safety backup: %+v", backups)
+	}
+	// 系统恢复到 A 应用之前
+	if got := readHosts(t, env); strings.Contains(got, "mHost start") {
+		t.Fatalf("hosts still managed after restore: %q", got)
+	}
+}
+
+// TestRollbackSafetyBackupCarriesKind 验证安全备份带 Kind 标记，
+// 普通 Apply 备份不带，History 可明确区分展示。
+func TestRollbackSafetyBackupCarriesKind(t *testing.T) {
+	env := newTestEnv(t, "127.0.0.1 keep.me\n", cleanProfile())
+
+	plan, err := env.service.PreviewApply(context.Background(), cleanProfile().ID, nil)
+	if err != nil {
+		t.Fatalf("preview: %v", err)
+	}
+	receipt, err := env.service.Apply(context.Background(), plan.ID, nil)
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+
+	backups, err := env.service.ListApplyBackups(context.Background())
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("backups = %v err=%v", backups, err)
+	}
+	if backups[0].Kind != "" {
+		t.Fatalf("apply backup kind = %q, want empty", backups[0].Kind)
+	}
+
+	if _, err := env.service.Rollback(context.Background(), receipt.RollbackRef.ID); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	backups, err = env.service.ListApplyBackups(context.Background())
+	if err != nil || len(backups) != 2 {
+		t.Fatalf("backups = %v err=%v", backups, err)
+	}
+	if backups[0].Kind != app.BackupKindSafety {
+		t.Fatalf("safety backup kind = %q, want %q", backups[0].Kind, app.BackupKindSafety)
+	}
+}

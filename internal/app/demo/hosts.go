@@ -302,6 +302,7 @@ func (s *HostsService) Rollback(ctx context.Context, backupID string) (app.Apply
 				BlockContent: s.block,
 				Available:    true,
 				Result:       app.BackupResultApplied,
+				Kind:         app.BackupKindSafety,
 			},
 			prevProfileID:   s.appliedID,
 			prevProfileName: s.appliedNm,

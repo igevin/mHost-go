@@ -286,14 +286,16 @@ func (s *Service) Rollback(ctx context.Context, backupID string) (app.ApplyRecei
 	}
 	prevState, _ := s.readAppliedState()
 
-	// 写前安全备份：恢复失败或后悔时系统状态可寻回。
-	safety, serr := s.writer.CreateBackupForProfile(current, hostsfile.BackupRecord{
+	// 写前安全备份：恢复失败或后悔时系统状态可寻回。裁剪时保护恢复
+	// 目标（protectID），避免目标被本次新增备份挤掉（#35 review）。
+	safety, serr := s.writer.CreateSafetyBackupForProfile(current, hostsfile.BackupRecord{
 		ProfileID:       record.PrevProfileID,
 		ProfileName:     record.PrevProfileName,
 		PrevProfileID:   prevState.ProfileID,
 		PrevProfileName: prevState.ProfileName,
 		OperationID:     operationID,
-	})
+		Kind:            app.BackupKindSafety,
+	}, backupID)
 	if serr != nil {
 		return app.ApplyReceipt{}, &app.UIError{Kind: app.ErrorBackup, Message: "Backup failed; nothing was restored", Detail: serr.Error(), Retryable: true, Cause: serr}
 	}
@@ -643,6 +645,7 @@ func (s *Service) backupRef(record *hostsfile.BackupRecord, prevContent []byte, 
 		BlockContent: block,
 		Result:       record.Result,
 		Available:    available,
+		Kind:         record.Kind,
 	}
 }
 

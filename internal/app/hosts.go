@@ -82,6 +82,10 @@ const (
 	BackupResultCanceled = "canceled"
 )
 
+// BackupKindSafety 标记恢复流程的写前安全备份（#35 review：History
+// 据此明确区分"恢复安全备份"与普通 Apply 备份）。空值 = Apply 备份。
+const BackupKindSafety = "safety"
+
 type ApplyBackupRef struct {
 	ID           string
 	ProfileID    string
@@ -95,6 +99,9 @@ type ApplyBackupRef struct {
 	// Available 报告备份文件当前是否可读；false 时 BlockContent
 	// 为空且该备份不可恢复。
 	Available bool
+	// Kind 区分备份来源；BackupKindSafety = 恢复写前安全备份，
+	// 空值 = Apply 备份。
+	Kind string
 }
 
 type ApplyReceipt struct {
