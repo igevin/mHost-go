@@ -344,7 +344,7 @@ func (m *HostsWorkbenchModel) ExportSelected() {
 // 避免导出"已保存版本"却让用户以为导出的是编辑器内容。
 func (m *HostsWorkbenchModel) saveDraftThenExport() {
 	draft := m.currentDraft()
-	if m.busy() || draft == nil || !m.Modified() {
+	if m.busy() || m.Service == nil || draft == nil || !m.Modified() {
 		return
 	}
 	id, ctx := m.beginOperation()
