@@ -282,7 +282,7 @@ func (s *Service) Rollback(ctx context.Context, backupID string) (app.ApplyRecei
 	}
 	current, err := s.writer.CurrentContent()
 	if err != nil {
-		return app.ApplyReceipt{}, &app.UIError{Kind: app.ErrorPermission, Message: "Cannot read the system hosts file before restoring", Detail: err.Error(), Cause: err}
+		return app.ApplyReceipt{}, &app.UIError{Kind: app.ErrorPermission, Message: "Cannot read the system hosts file before restoring", Detail: err.Error(), Retryable: true, Cause: err}
 	}
 	prevState, _ := s.readAppliedState()
 
@@ -414,7 +414,7 @@ func (s *Service) AppliedState(ctx context.Context) (app.AppliedState, error) {
 	}
 	content, err := s.writer.CurrentContent()
 	if err != nil {
-		return app.AppliedState{}, &app.UIError{Kind: app.ErrorPermission, Message: "Cannot read system hosts file", Detail: err.Error(), Cause: err}
+		return app.AppliedState{}, &app.UIError{Kind: app.ErrorPermission, Message: "Cannot read system hosts file", Detail: err.Error(), Retryable: true, Cause: err}
 	}
 	block, hasBlock := managedBlockText(string(content))
 	if !hasBlock {

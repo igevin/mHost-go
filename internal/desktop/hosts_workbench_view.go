@@ -1,12 +1,15 @@
 package desktop
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	app "github.com/igevin/mHost-go/internal/app"
+	"github.com/igevin/mHost-go/internal/elevate"
 )
 
 func (m *HostsWorkbenchModel) View(c *ui.Context) {
@@ -25,10 +28,24 @@ func (m *HostsWorkbenchModel) View(c *ui.Context) {
 		}
 
 		if m.Problem != nil {
-			ui.Row(c).Gap(10).Padding(10, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
-				ui.Text(c, hostsErrorLabel(m.Problem.Kind)+m.Problem.Message).Bold()
-				if m.Problem.Detail != "" {
-					ui.Text(c, m.Problem.Detail).FontSize(11).TextColor(theme.TextMuted)
+			problem := *m.Problem // 动作回调可能清空 Problem；当前帧使用快照渲染。
+			ui.Column(c).Gap(4).Padding(10, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
+				ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, hostsErrorLabel(problem)+problem.Message).Bold().Grow(1).MinWidth(0)
+					if problem.Retryable && m.canRetryProblem() && ui.Button(c, "Retry").Disabled(m.busy()).Clicked() {
+						m.RetryProblem()
+					}
+					if problem.Detail != "" && ui.Button(c, "Copy Details").Clicked() {
+						mygo.Clipboard.WriteText(problem.Detail)
+					}
+					if ui.Button(c, "Dismiss").Clicked() {
+						m.DismissProblem()
+					}
+				})
+				if problem.Detail != "" {
+					ui.Collapsible(c, "Technical details", &m.ProblemDetailsOpen, func() {
+						ui.Text(c, problem.Detail).FontSize(11).TextColor(theme.TextMuted)
+					})
 				}
 			})
 		}
@@ -362,7 +379,9 @@ func (m *HostsWorkbenchModel) toolbar(c *ui.Context) {
 		if ui.Button(c, "Save").Disabled(m.busy() || !m.Modified()).Clicked() {
 			m.Save()
 		}
-		if !m.Modified() {
+		if m.busy() {
+			ui.Text(c, m.busyStatusText()).FontSize(11).TextColor(theme.TextMuted)
+		} else if !m.Modified() {
 			ui.Text(c, "Draft matches the stored profile").FontSize(11).TextColor(theme.TextMuted)
 		} else {
 			ui.Text(c, "Unsaved changes · Apply will save this profile first").FontSize(11).TextColor(theme.TextMuted)
@@ -380,25 +399,44 @@ func (m *HostsWorkbenchModel) toolbar(c *ui.Context) {
 				ui.Text(c, "This profile is disabled · enabling allows applying it").FontSize(11).TextColor(theme.TextMuted)
 			}
 		} else {
-			if ui.Button(c, "Cancel Preview").Disabled(m.busy()).Clicked() {
-				m.CancelStaged()
-			}
+			// 预览态的 Cancel/Apply/Update 统一放在预览面板，工具栏只保留
+			// 状态说明，避免同一动作两套文案并行出现。
 			if reason := m.ApplyBlockedReason(); reason != "" {
 				ui.Text(c, reason).FontSize(11).TextColor(theme.TextMuted)
-			}
-			if ui.PrimaryButton(c, "Apply Changes").Disabled(m.ApplyBlockedReason() != "").Clicked() {
-				m.Apply()
+			} else {
+				ui.Text(c, "Preview ready · review the staged diff").FontSize(11).TextColor(theme.TextMuted)
 			}
 		}
 	})
 }
 
-func (m *HostsWorkbenchModel) editorOrPreview(c *ui.Context) {
-	if m.Staged != nil {
-		m.stagedPreview(c)
-	} else {
-		m.editorSurface(c)
+func (m *HostsWorkbenchModel) busyStatusText() string {
+	if m.BusyLabel != "" {
+		return m.BusyLabel
 	}
+	switch m.Phase {
+	case HostsPhaseLoading:
+		return "Loading…"
+	case HostsPhasePreviewing:
+		return "Preparing preview…"
+	case HostsPhaseApplying:
+		return "Working…"
+	default:
+		return "Working…"
+	}
+}
+
+func (m *HostsWorkbenchModel) editorOrPreview(c *ui.Context) {
+	if m.Staged == nil {
+		m.editorSurface(c)
+		return
+	}
+	// 预览与编辑同屏：发现问题可直接在左侧修复，再统一更新预览。
+	ui.SplitPercent(c, &m.PreviewSplit, func() {
+		m.editorSurface(c)
+	}, func() {
+		m.stagedPreview(c)
+	}).Grow(1).FillWidth()
 }
 
 func (m *HostsWorkbenchModel) editorSurface(c *ui.Context) {
@@ -417,16 +455,38 @@ func (m *HostsWorkbenchModel) stagedPreview(c *ui.Context) {
 	theme := c.Theme()
 	plan := m.Staged
 	ui.Column(c).Grow(1).FillWidth().Gap(8).Padding(10).BorderWidth(1).BorderColor(theme.Border).Children(func() {
-		ui.Text(c, "Apply preview · replaces the mHost managed block in /etc/hosts (simulated)").Bold()
-		ui.Text(c, fmt.Sprintf("From %d lines to %d lines. A backup of the current block is created before writing.", lineCount(plan.CurrentBlock), lineCount(plan.MergedBlock))).FontSize(12).TextColor(theme.TextMuted)
-		if m.PlanStale {
-			ui.Text(c, "Stale · the draft changed after this preview").Bold()
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "Apply preview").FontSize(16).Bold().Grow(1)
+			if m.PlanStale || m.PreviewNeedsUpdate {
+				ui.Badge(c, "Update needed")
+			}
+		})
+		ui.Text(c, m.previewTargetText()).FontSize(12).TextColor(theme.TextMuted)
+		ui.Text(c, fmt.Sprintf("From %d lines to %d lines · a backup is created before writing.", lineCount(plan.CurrentBlock), lineCount(plan.MergedBlock))).FontSize(12).TextColor(theme.TextMuted)
+		if m.PlanStale || m.PreviewNeedsUpdate {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "The staged diff no longer matches the editor or conflict choices.").FontSize(12).TextColor(theme.TextMuted).Grow(1)
+				if ui.Button(c, "Update Preview").Disabled(m.busy()).Clicked() {
+					m.UpdatePreview()
+				}
+			})
 		}
-		for _, blocker := range plan.Blockers {
-			ui.Text(c, blocker.Message).TextColor(theme.TextMuted)
+		if len(plan.Blockers) != 0 {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, fmt.Sprintf("%d parse error(s) must be fixed before applying.", len(plan.Blockers))).FontSize(12).TextColor(theme.TextMuted).Grow(1)
+				if ui.Button(c, "Go to Problem").Clicked() {
+					m.GoToFirstProblem()
+				}
+			})
+			for _, blocker := range plan.Blockers {
+				ui.Text(c, blocker.Message).FontSize(12).TextColor(theme.TextMuted)
+			}
 		}
-		for _, conflict := range plan.Conflicts {
-			m.conflictRow(c, conflict)
+		if len(plan.Conflicts) != 0 {
+			ui.Text(c, "Choose one IP to keep for each domain, then update the preview.").FontSize(12).TextColor(theme.TextMuted)
+			for _, conflict := range plan.Conflicts {
+				m.conflictRow(c, conflict)
+			}
 		}
 		diff := editor.DiffState{
 			Old:          editor.NewBuffer(plan.CurrentBlock),
@@ -434,10 +494,12 @@ func (m *HostsWorkbenchModel) stagedPreview(c *ui.Context) {
 			ContextLines: 3,
 		}
 		editor.DiffView(c, &diff).Grow(1).FillWidth()
+		if reason := m.ApplyBlockedReason(); reason != "" && !m.PlanStale && !m.PreviewNeedsUpdate {
+			ui.Text(c, reason).FontSize(11).TextColor(theme.TextMuted)
+		}
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "Cancel keeps the current block unchanged.").FontSize(11).TextColor(theme.TextMuted)
-			ui.Spacer(c)
-			if ui.Button(c, "Cancel").Clicked() {
+			ui.Text(c, "Back to Editing keeps the current system block unchanged.").FontSize(11).TextColor(theme.TextMuted).Grow(1)
+			if ui.Button(c, "Back to Editing").Disabled(m.busy()).Clicked() {
 				m.CancelStaged()
 			}
 			if ui.PrimaryButton(c, "Apply Changes").Disabled(m.ApplyBlockedReason() != "").Clicked() {
@@ -447,9 +509,16 @@ func (m *HostsWorkbenchModel) stagedPreview(c *ui.Context) {
 	})
 }
 
+func (m *HostsWorkbenchModel) previewTargetText() string {
+	if m.DemoMode {
+		return "Preview target: simulated /etc/hosts"
+	}
+	return "System target: /etc/hosts"
+}
+
 func (m *HostsWorkbenchModel) conflictRow(c *ui.Context, conflict app.Conflict) {
 	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, fmt.Sprintf("%s on lines %v maps to different IPs", conflict.Domain, conflict.Lines)).FontSize(12)
+		ui.Text(c, fmt.Sprintf("%s · lines %v", conflict.Domain, conflict.Lines)).FontSize(12).Grow(1).MinWidth(0).SingleLine()
 		for _, ip := range conflict.IPs {
 			label := "Keep " + ip
 			if m.Resolutions[conflict.Domain] == ip {
@@ -485,16 +554,46 @@ func (m *HostsWorkbenchModel) receiptArea(c *ui.Context) {
 	}
 	theme := c.Theme()
 	ui.Column(c).Gap(4).Padding(8).BorderWidth(1, 0, 0, 0).BorderColor(theme.Border).Children(func() {
-		ui.Text(c, applyReceiptSummary(*receipt)).Bold()
-		ui.Row(c).Gap(16).Children(func() {
-			for _, result := range receipt.Results {
-				ui.Text(c, fmt.Sprintf("%s: %s (readback %v)", result.Entity, result.Status, result.ReadbackVerified)).FontSize(12).TextColor(theme.TextMuted)
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, applyReceiptSummary(*receipt)).Bold().Grow(1)
+			if receipt.RollbackRef != nil && ui.Button(c, "Undo This Apply").Disabled(m.busy()).Clicked() {
+				m.Rollback(receipt.RollbackRef.ID)
 			}
 		})
-		if receipt.RollbackRef != nil && ui.Button(c, "Undo This Apply").Disabled(m.busy()).Clicked() {
-			m.Rollback(receipt.RollbackRef.ID)
-		}
+		ui.Collapsible(c, "Details", &m.ReceiptDetailsOpen, func() {
+			for _, result := range receipt.Results {
+				ui.Text(c, receiptResultText(result)).FontSize(12).TextColor(theme.TextMuted)
+			}
+		})
 	})
+}
+
+func receiptResultText(result app.ApplyResult) string {
+	entity := map[string]string{
+		"backup":        "Backup",
+		"managed_block": "System Hosts",
+		"verification":  "Read-back verification",
+	}[result.Entity]
+	if entity == "" {
+		entity = result.Entity
+	}
+	status := map[app.WriteStatus]string{
+		app.WriteWritten:   "written",
+		app.WriteUnchanged: "unchanged",
+		app.WriteSkipped:   "skipped",
+		app.WriteFailed:    "failed",
+	}[result.Status]
+	if status == "" {
+		status = string(result.Status)
+	}
+	parts := []string{entity, status}
+	if result.ReadbackVerified {
+		parts = append(parts, "verified")
+	}
+	if result.Issue != nil && result.Issue.Message != "" {
+		parts = append(parts, result.Issue.Message)
+	}
+	return strings.Join(parts, " · ")
 }
 
 func (m *HostsWorkbenchModel) updateHostsDiagnostics() {
@@ -534,8 +633,8 @@ func lineCount(text string) int {
 	return count
 }
 
-func hostsErrorLabel(kind app.UIErrorKind) string {
-	switch kind {
+func hostsErrorLabel(problem app.UIError) string {
+	switch problem.Kind {
 	case app.ErrorWrite:
 		return "Write error: "
 	case app.ErrorReadback:
@@ -544,6 +643,21 @@ func hostsErrorLabel(kind app.UIErrorKind) string {
 		return "Validation error: "
 	case app.ErrorStale:
 		return "Stale operation: "
+	case app.ErrorPermission:
+		message := strings.ToLower(problem.Message)
+		if errors.Is(problem.Cause, elevate.ErrCanceled) || (!problem.Retryable && strings.Contains(message, "authorization was canceled")) {
+			return "Notice: "
+		}
+		if strings.Contains(message, "authorization") {
+			return "Authorization: "
+		}
+		return "Permission error: "
+	case app.ErrorBackup:
+		return "Backup/restore error: "
+	case app.ErrorInternal:
+		return "Internal error: "
+	case app.ErrorCanceled:
+		return "Notice: "
 	default:
 		return "Error: "
 	}
@@ -552,6 +666,7 @@ func hostsErrorLabel(kind app.UIErrorKind) string {
 func applyReceiptSummary(receipt app.ApplyReceipt) string {
 	failed := 0
 	verified := 0
+	issues := map[string]bool{}
 	for _, result := range receipt.Results {
 		if result.Status == app.WriteFailed {
 			failed++
@@ -559,15 +674,26 @@ func applyReceiptSummary(receipt app.ApplyReceipt) string {
 		if result.ReadbackVerified {
 			verified++
 		}
+		if result.Issue != nil {
+			issues[result.Issue.Code] = true
+		}
 	}
 	switch {
-	case failed > 0 && receipt.RollbackRef != nil:
-		return fmt.Sprintf("Apply incomplete · %d failed · backup %s available", failed, receipt.RollbackRef.ID)
+	case issues["authorization_canceled"]:
+		return "Apply canceled · System hosts unchanged"
+	case issues["authorization_failed"]:
+		return "Authorization failed · System hosts unchanged"
+	case issues["readback_mismatch"]:
+		// 读回失败后的恢复结果取决于 writer 的具体分支；摘要不替服务断言。
+		return "Apply failed · Verification did not pass"
 	case failed > 0:
-		return fmt.Sprintf("Apply incomplete · %d failed · no backup available", failed)
+		// Apply 写失败/备份失败都会保留原块；具体步骤放 Details。
+		return "Apply failed · System hosts unchanged"
 	case verified > 0:
-		return fmt.Sprintf("Apply verified · %d checked", verified)
+		return "Applied successfully · Verified"
+	case len(receipt.Results) > 0:
+		return "Apply finished · verification not completed"
 	default:
-		return "Apply finished without verification"
+		return "Apply finished"
 	}
 }

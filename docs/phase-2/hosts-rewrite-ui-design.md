@@ -12,7 +12,7 @@ Hosts Rewrite Workbench 是 #16 的交互验证台：证明新设计的 hosts �
 - 诊断落到行：解析错误与不同 IP 冲突在编辑器 gutter 行内标注，并在问题面板中与行双向联动。
 - 阻断类问题必有可见原因和解决路径，不得只禁用按钮。
 - Save（存草稿）与 Apply（改写管理块）仍然显式区分；有未保存草稿时 Apply… 先自动保存，再进入预览和最终确认，顺序及失败原因可见。
-- staged 内嵌预览替代模态弹窗：diff、冲突与保留选择、备份说明在同一面板内。
+- staged 内嵌预览替代模态弹窗：diff、冲突与保留选择、备份说明在同一面板内，并与编辑器左右分栏，修复问题不必退出预览。
 - Apply 回执常驻；失败时 Rollback 是回执区的持久动作，不依赖弹窗存续。
 - 存储态（Saved/Unsaved）与应用态（Active/Changed outside mHost）分离展示。
 
@@ -52,22 +52,26 @@ Hosts Rewrite Workbench 是 #16 的交互验证台：证明新设计的 hosts �
 │  冲突样本     │ └────────────────────────────────────────────────────┘ │
 │  解析错误样本 │ Ln/Col · 行数 · 诊断数                                │
 │  [Read only] │ Problems (n) · 点击跳行                               │
-│              │ 常驻回执区（含 Rollback to Backup）                      │
+│              │ 常驻回执区（含 Undo This Apply 与 Details）               │
 ├──────────────┴───────────────────────────────────────────────────────┤
 │ Active: 当前系统 Profile · changed outside mHost 状态                  │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-staged 预览状态替换编辑器区域：
+staged 预览状态与编辑器左右分栏：
 
 ```text
-┌─ Apply preview · replaces the mHost managed block (simulated) ─────────┐
-│ From n lines to m lines · backup created before writing                │
-│ [blocker 文案]                                                         │
-│ api.demo.test on lines [1 2]:  [Keep 10.0.0.1] [Keep 192.168.1.1]      │
-│ ┌─ DiffView：CurrentBlock → MergedBlock ────────────────────────────┐ │
-│ └────────────────────────────────────────────────────────────────────┘ │
-│ Cancel keeps the current block unchanged.        [Cancel] [Apply Changes]│
+┌─ 编辑器（可继续修复问题）───────┬─ Apply preview ────────────────────────┐
+│ gutter 诊断 · Cmd-F · 行号     │ System/Demo target 说明                │
+│                               │ blocker 区：原因 + [Go to Problem]      │
+│                               │ api.demo.test · lines [1 2]            │
+│                               │   [Keep 10.0.0.1] [Keep 192.168.1.1]   │
+│                               │ DiffView：CurrentBlock → MergedBlock   │
+│                               │ [Update needed] [Update Preview]       │
+│                               │ Back keeps system unchanged.           │
+│                               │        [Back to Editing] [Apply Changes]│
+├───────────────────────────────┴────────────────────────────────────────┤
+│ Ln/Col · 行数 · 诊断数                                                  │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -95,19 +99,20 @@ staged 预览状态替换编辑器区域：
 ### 4.4 改写（Apply）
 
 1. `Apply…` 生成计划（Plan ID + Base Revision）。当前草稿已修改时，入口先执行 Save；保存失败留在编辑态并显示原因，保存成功后继续生成计划。
-2. staged 预览面板展示：管理块前后行数、DiffView（CurrentBlock → MergedBlock）、blocker 文案、冲突保留选择、备份说明。
-3. 存在 blocker（解析错误）时 `Apply Changes` 禁用，原因："Fix n parse error(s) in the editor first"。
-4. 存在冲突时必须为每个冲突域选择保留 IP，否则禁用，原因："Choose which IP to keep for ..."。选择只影响改写结果，不改编辑器内容；用户也可以回编辑器修改后重新预览。
-5. 草稿在预览后被编辑 → 计划标记 Stale，必须重新预览（本地标记 + 服务侧 Base Revision 校验双保险）。
-6. `Cancel` 默认操作，关闭预览不改写系统 Hosts；若刚才由 Apply… 自动保存了草稿，回执区明确说明“Profile 已保存，系统 Hosts 未修改”。
-7. Apply 执行期间进入 `applying`：不可取消，Cmd-Q/Tray Quit 延迟到安全边界；失败则取消延迟退出并展示回执。
+2. staged 预览面板展示：真实系统目标或 Demo 目标、管理块前后行数、DiffView（CurrentBlock → MergedBlock）、blocker 文案、冲突保留选择、备份说明。
+3. 预览与编辑器同屏。存在 blocker（解析错误）时 `Apply Changes` 禁用，提供 `Go to Problem` 跳到编辑器诊断；用户可直接修复并 `Update Preview`。
+4. 存在冲突时必须为每个冲突域选择保留 IP，否则禁用。选择先批量记录并标记 `Update needed`；点击 `Update Preview` 后 Diff 才按选择重渲染，最终 Apply 仍由服务重新校验全部选择。
+5. 草稿在预览后被编辑 → 计划标记 Stale，必须更新预览（本地标记 + 服务侧 Base Revision 校验双保险）。
+6. `Back to Editing` 默认操作，关闭预览不改写系统 Hosts；若刚才由 Apply… 自动保存了草稿，回执区明确说明“Profile 已保存，系统 Hosts 未修改”。
+7. Apply 执行期间进入 `applying`：不可取消，界面显示保存/预览/等待管理员授权等具体阶段；Cmd-Q/Tray Quit 延迟到安全边界；失败则取消延迟退出并展示回执。
 
 ### 4.5 回执与回滚
 
-1. Apply 回执常驻工作区：逐项显示 backup / managed_block / verification 的 written/failed/skipped 与 readback 状态。
-2. 全部成功且读回验证通过显示 "Apply verified"；有失败显示 "Apply incomplete · n failed · backup ... available"。
-3. 只要回执带 RollbackRef，回执区提供 `Rollback to Backup`；回滚结果同样有逐项读回回执。
-4. 回执保留到下一次操作。
+1. Apply 回执常驻工作区：默认摘要回答“系统是否改变/是否验证成功”，如 `Applied successfully · Verified`、`Apply failed · System hosts unchanged`、`Apply canceled · System hosts unchanged`。
+2. backup / managed_block / verification 等内部步骤放入可展开 Details，使用 Backup / System Hosts / Read-back verification 等产品化标签，不直接暴露 raw entity 名。
+3. 只要回执带 RollbackRef，回执区提供 `Undo This Apply`；回滚结果同样有逐项读回回执。
+4. 可重试错误在错误横幅提供 Retry；授权取消用中性 Notice，不引导重复提权；技术 Detail 可展开/复制。
+5. 回执保留到下一次操作。
 
 ### 4.6 存储态与应用态
 
@@ -148,7 +153,7 @@ type HostsService interface {
 调用约束：
 
 - `SaveProfile` 的 `baseRevision` 必须与 Load 时一致，否则 `ErrStaleOperation`。
-- `PreviewApply` 与 `Apply` 都接受 `resolutions`（domain → 保留的 IP）。预览按待选选择渲染 MergedBlock，未解决的冲突按保留首个 IP 渲染；用户每做一次保留选择，UI 重新预览，使 staged diff 与最终写入一致。
+- `PreviewApply` 与 `Apply` 都接受 `resolutions`（domain → 保留的 IP）。预览按待选选择渲染 MergedBlock，未解决的冲突按保留首个 IP 渲染；UI 可批量记录多个保留选择，再显式重新预览，使 staged diff 与最终写入一致。
 - `PreviewApply` 返回的计划携带 `BaseRevision`；Profile Revision 变化后旧 Plan ID 必须返回 `ErrStaleOperation`。
 - `Apply` 要求 `resolutions` 覆盖全部冲突域，缺失或非法返回 `ErrorValidation`；存在 blocker 时同样拒绝。
 - `Apply`/`Rollback` 即使返回 error 也返回非零回执，表达已完成的原子步骤；调用方不得只凭 error 推断状态。

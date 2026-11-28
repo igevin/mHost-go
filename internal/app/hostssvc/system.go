@@ -20,7 +20,7 @@ func (s *Service) SystemHostsContent(ctx context.Context) (string, error) {
 	}
 	content, err := s.writer.CurrentContent()
 	if err != nil {
-		return "", &app.UIError{Kind: app.ErrorPermission, Message: "Cannot read system hosts file", Detail: err.Error(), Cause: err}
+		return "", &app.UIError{Kind: app.ErrorPermission, Message: "Cannot read system hosts file", Detail: err.Error(), Retryable: true, Cause: err}
 	}
 	return string(content), nil
 }

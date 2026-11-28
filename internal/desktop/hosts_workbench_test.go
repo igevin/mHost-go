@@ -10,9 +10,10 @@ import (
 	"github.com/egoist/mygo/ui"
 	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/app/demo"
+	"github.com/igevin/mHost-go/internal/elevate"
 )
 
-func newTestHostsWorkbench(service *demo.HostsService) *HostsWorkbenchModel {
+func newTestHostsWorkbench(service app.HostsService) *HostsWorkbenchModel {
 	model := NewHostsWorkbenchModel(service)
 	model.Async = func(fn func()) { fn() }
 	model.Dispatch = func(fn func()) { fn() }
@@ -258,6 +259,10 @@ func TestHostsWorkbenchConflictsBlockApplyUntilResolved(t *testing.T) {
 		t.Fatal("unresolved conflicts should block apply with a reason")
 	}
 	model.ChooseResolution("api.demo.test", "192.168.1.1")
+	if !model.PreviewNeedsUpdate {
+		t.Fatal("resolution choice should wait for an explicit preview update")
+	}
+	model.UpdatePreview()
 	if model.Staged == nil || !strings.Contains(model.Staged.MergedBlock, "192.168.1.1 api.demo.test") {
 		t.Fatalf("staged preview did not re-render with the chosen IP: %+v", model.Staged)
 	}
@@ -677,6 +682,113 @@ func TestHostsWorkbenchViewShowsInlineDiagnosticsAndProblemsPanel(t *testing.T) 
 	}
 }
 
+func TestHostsWorkbenchStagedPreviewKeepsEditorVisible(t *testing.T) {
+	model := newTestHostsWorkbench(demo.NewHostsService())
+	loadAndSelect(t, model, "conflict")
+	model.PreviewApply()
+	if model.Staged == nil {
+		t.Fatal("no staged plan")
+	}
+	tester := ui.NewTester(model.View, 1120, 760)
+	tester.Frame()
+	for _, text := range []string{"Apply preview", "Cmd-F find · edits invalidate a staged preview", "Back to Editing"} {
+		if !tester.HasText(text) {
+			t.Fatalf("%q missing in split preview: %q", text, tester.Texts())
+		}
+	}
+	if tester.HasText("Cancel Preview") {
+		t.Fatalf("toolbar duplicates the preview-panel cancel action: %q", tester.Texts())
+	}
+	applyChangesCount := 0
+	for _, text := range tester.Texts() {
+		if text == "Apply Changes" {
+			applyChangesCount++
+		}
+	}
+	if applyChangesCount != 1 {
+		t.Fatalf("Apply Changes should exist only in the preview panel, got %d: %q", applyChangesCount, tester.Texts())
+	}
+	if err := tester.Click("Back to Editing"); err != nil {
+		t.Fatalf("click back to editing: %v (texts %q)", err, tester.Texts())
+	}
+	if model.Staged != nil {
+		t.Fatalf("staged plan still active after Back to Editing: %+v", model.Staged)
+	}
+	if !tester.HasText("Cmd-F find · edits invalidate a staged preview") {
+		t.Fatalf("editor not restored: %q", tester.Texts())
+	}
+}
+
+func TestHostsWorkbenchRealPreviewNamesSystemTarget(t *testing.T) {
+	svc, _ := newRealHostsService(t, "127.0.0.1 one.test\n")
+	model := newAdminWorkbench(t, svc)
+	model.Load()
+	model.PreviewApply()
+	if model.Staged == nil || model.Problem != nil {
+		t.Fatalf("staged/problem = %+v/%+v", model.Staged, model.Problem)
+	}
+	tester := ui.NewTester(model.View, 1120, 760)
+	tester.Frame()
+	if !tester.HasText("System target: /etc/hosts") {
+		t.Fatalf("system target missing: %q", tester.Texts())
+	}
+	if tester.HasText("(simulated)") {
+		t.Fatalf("real preview must not be labeled simulated: %q", tester.Texts())
+	}
+}
+
+func TestHostsWorkbenchConflictChoicesBatchUntilUpdate(t *testing.T) {
+	model := newTestHostsWorkbench(demo.NewHostsService())
+	loadAndSelect(t, model, "conflict")
+	model.PreviewApply()
+	before := model.Staged.MergedBlock
+
+	model.ChooseResolution("api.demo.test", "192.168.1.1")
+	if model.Resolutions["api.demo.test"] != "192.168.1.1" {
+		t.Fatalf("resolution not recorded: %+v", model.Resolutions)
+	}
+	if !model.PreviewNeedsUpdate {
+		t.Fatal("resolution change should mark preview update needed")
+	}
+	if model.Staged.MergedBlock != before {
+		t.Fatal("staged diff changed before the user asked to update the preview")
+	}
+	if reason := model.ApplyBlockedReason(); reason == "" {
+		t.Fatal("apply should stay blocked until the updated preview is generated")
+	}
+
+	model.UpdatePreview()
+	if model.Problem != nil || model.Staged == nil {
+		t.Fatalf("updated preview state/problem = %+v/%+v", model.Staged, model.Problem)
+	}
+	if model.PreviewNeedsUpdate {
+		t.Fatal("preview update flag not cleared")
+	}
+	if !strings.Contains(model.Staged.MergedBlock, "192.168.1.1 api.demo.test") {
+		t.Fatalf("updated diff missing chosen IP: %q", model.Staged.MergedBlock)
+	}
+	if reason := model.ApplyBlockedReason(); reason != "" {
+		t.Fatalf("apply still blocked after updated preview: %q", reason)
+	}
+}
+
+func TestHostsWorkbenchBlockerPreviewOffersGoToProblem(t *testing.T) {
+	model := newTestHostsWorkbench(demo.NewHostsService())
+	loadAndSelect(t, model, "broken")
+	model.PreviewApply()
+	tester := ui.NewTester(model.View, 1120, 760)
+	tester.Frame()
+	if !tester.HasText("Go to Problem") {
+		t.Fatalf("go-to-problem action missing: %q", tester.Texts())
+	}
+	if err := tester.Click("Go to Problem"); err != nil {
+		t.Fatalf("click go to problem: %v (texts %q)", err, tester.Texts())
+	}
+	if pos := model.Editor.CursorPos(); pos.Line != 0 {
+		t.Fatalf("cursor line = %d, want first problem", pos.Line)
+	}
+}
+
 func TestHostsWorkbenchStagedPreviewConflictsAndResolution(t *testing.T) {
 	model := newTestHostsWorkbench(demo.NewHostsService())
 	loadAndSelect(t, model, "conflict")
@@ -696,6 +808,10 @@ func TestHostsWorkbenchStagedPreviewConflictsAndResolution(t *testing.T) {
 	}
 	if err := tester.Click("Keep 10.0.0.1"); err != nil {
 		t.Fatalf("click resolution: %v (texts %q)", err, tester.Texts())
+	}
+	tester.Frame()
+	if err := tester.Click("Update Preview"); err != nil {
+		t.Fatalf("click update preview: %v (texts %q)", err, tester.Texts())
 	}
 	tester.Frame()
 	if err := tester.Click("Apply Changes"); err != nil {
@@ -718,7 +834,7 @@ func TestHostsWorkbenchFailureReceiptOffersRollback(t *testing.T) {
 	model.Apply()
 	tester := ui.NewTester(model.View, 1120, 760)
 	tester.Frame()
-	if !tester.HasText("Apply incomplete") {
+	if !tester.HasText("Apply failed · System hosts unchanged") {
 		t.Fatalf("failure summary missing: %q", tester.Texts())
 	}
 	if !tester.HasText("Write error") {
@@ -731,8 +847,255 @@ func TestHostsWorkbenchFailureReceiptOffersRollback(t *testing.T) {
 		t.Fatalf("rollback problem/applied = %+v/%+v", model.Problem, model.Applied)
 	}
 	tester.Frame()
-	if !tester.HasText("Apply verified") {
+	if !tester.HasText("Applied successfully · Verified") {
 		t.Fatalf("rollback receipt missing: %q", tester.Texts())
+	}
+}
+
+func TestHostsWorkbenchReceiptUsesPlainSummaryAndFoldableDetails(t *testing.T) {
+	model := newTestHostsWorkbench(demo.NewHostsService())
+	loadAndSelect(t, model, "dev")
+	model.PreviewApply()
+	model.Apply()
+	if model.Receipt == nil {
+		t.Fatal("receipt missing")
+	}
+	tester := ui.NewTester(model.View, 1120, 760)
+	tester.Frame()
+	if !tester.HasText("Applied successfully · Verified") {
+		t.Fatalf("plain receipt summary missing: %q", tester.Texts())
+	}
+	if tester.HasText("readback true") || tester.HasText("managed_block:") {
+		t.Fatalf("raw technical receipt leaked into summary: %q", tester.Texts())
+	}
+	model.ReceiptDetailsOpen = true
+	tester.Frame()
+	for _, text := range []string{"System Hosts", "Read-back verification"} {
+		if !tester.HasText(text) {
+			t.Fatalf("%q missing from receipt details: %q", text, tester.Texts())
+		}
+	}
+	if tester.HasText("managed_block:") {
+		t.Fatalf("raw entity names leaked into receipt details: %q", tester.Texts())
+	}
+}
+
+func TestApplyReceiptSummaryClassifiesNonWriteFailures(t *testing.T) {
+	canceled := app.ApplyReceipt{Results: []app.ApplyResult{{
+		Entity: "managed_block", Status: app.WriteSkipped,
+		Issue: &app.StorageIssue{Code: "authorization_canceled"},
+	}}}
+	if got := applyReceiptSummary(canceled); got != "Apply canceled · System hosts unchanged" {
+		t.Fatalf("canceled summary = %q", got)
+	}
+
+	authFailed := app.ApplyReceipt{Results: []app.ApplyResult{{
+		Entity: "managed_block", Status: app.WriteSkipped,
+		Issue: &app.StorageIssue{Code: "authorization_failed"},
+	}}}
+	if got := applyReceiptSummary(authFailed); got != "Authorization failed · System hosts unchanged" {
+		t.Fatalf("auth failed summary = %q", got)
+	}
+
+	readback := app.ApplyReceipt{Results: []app.ApplyResult{{
+		Entity: "managed_block", Status: app.WriteWritten,
+	}, {
+		Entity: "verification", Status: app.WriteWritten,
+		Issue: &app.StorageIssue{Code: "readback_mismatch"},
+	}}}
+	if got := applyReceiptSummary(readback); got != "Apply failed · Verification did not pass" {
+		t.Fatalf("readback summary = %q", got)
+	}
+}
+
+func TestHostsWorkbenchDemoReadbackFailureUsesRealIssueCode(t *testing.T) {
+	service := demo.NewHostsService()
+	model := newTestHostsWorkbench(service)
+	loadAndSelect(t, model, "dev")
+	service.FailNextReadback()
+	model.PreviewApply()
+	model.Apply()
+	if model.Receipt == nil {
+		t.Fatal("receipt missing for injected readback failure")
+	}
+	if got := applyReceiptSummary(*model.Receipt); got != "Apply failed · Verification did not pass" {
+		t.Fatalf("demo readback summary = %q", got)
+	}
+}
+
+func TestHostsWorkbenchRetryableErrorOffersRetry(t *testing.T) {
+	service := demo.NewHostsService()
+	model := newTestHostsWorkbench(service)
+	loadAndSelect(t, model, "dev")
+	service.FailNextApply()
+	model.PreviewApply()
+	model.Apply()
+	if model.Problem == nil || !model.Problem.Retryable {
+		t.Fatalf("retryable problem missing: %+v", model.Problem)
+	}
+	tester := ui.NewTester(model.View, 1120, 760)
+	tester.Frame()
+	if !tester.HasText("Retry") {
+		t.Fatalf("retry action missing: %q", tester.Texts())
+	}
+	if err := tester.Click("Retry"); err != nil {
+		t.Fatalf("click retry: %v (texts %q)", err, tester.Texts())
+	}
+	if model.Staged == nil || model.Problem != nil {
+		t.Fatalf("retry should rebuild a preview: staged=%+v problem=%+v", model.Staged, model.Problem)
+	}
+}
+
+type failPreviewAfterSaveService struct {
+	app.HostsService
+	failPreview bool
+}
+
+func (s *failPreviewAfterSaveService) SaveProfile(ctx context.Context, profileID, content string, baseRevision uint64) (app.HostsProfileDetail, error) {
+	s.failPreview = true
+	return s.HostsService.SaveProfile(ctx, profileID, content, baseRevision)
+}
+
+func (s *failPreviewAfterSaveService) PreviewApply(ctx context.Context, profileID string, resolutions map[string]string) (app.ApplyPlan, error) {
+	if s.failPreview {
+		return app.ApplyPlan{}, fmt.Errorf("preview unavailable after save")
+	}
+	return s.HostsService.PreviewApply(ctx, profileID, resolutions)
+}
+
+func TestHostsWorkbenchPreviewFailureAfterAutoSaveExplainsSavedState(t *testing.T) {
+	service := &failPreviewAfterSaveService{HostsService: demo.NewHostsService()}
+	model := newTestHostsWorkbench(service)
+	loadAndSelect(t, model, "dev")
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("# save before preview failure\n")
+	model.SyncFromEditor()
+
+	model.StartApply()
+	if model.Problem == nil {
+		t.Fatal("expected preview failure after successful save")
+	}
+	if !model.savedForPreview {
+		t.Fatal("preview failure should keep the auto-save marker for retry/cancel")
+	}
+	if model.Info == "" || !strings.Contains(model.Info, "Profile saved") || !strings.Contains(model.Info, "system hosts unchanged") {
+		t.Fatalf("saved-but-unchanged notice missing after preview failure: %q", model.Info)
+	}
+}
+
+func TestHostsWorkbenchSavePreservesStagedPreviewContext(t *testing.T) {
+	model := newTestHostsWorkbench(demo.NewHostsService())
+	loadAndSelect(t, model, "conflict")
+	model.PreviewApply()
+	model.ChooseResolution("api.demo.test", "192.168.1.1")
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("# fix during preview\n")
+	model.SyncFromEditor()
+
+	model.Save()
+	if model.Staged == nil {
+		t.Fatal("Save dropped the staged preview")
+	}
+	if !model.PlanStale || !model.PreviewNeedsUpdate {
+		t.Fatalf("Save should mark the staged preview for update: stale=%v update=%v", model.PlanStale, model.PreviewNeedsUpdate)
+	}
+	if model.Resolutions["api.demo.test"] != "192.168.1.1" {
+		t.Fatalf("Save dropped conflict choices: %+v", model.Resolutions)
+	}
+	model.UpdatePreview()
+	if !strings.Contains(model.Staged.MergedBlock, "192.168.1.1 api.demo.test") {
+		t.Fatalf("updated preview lost conflict choice: %q", model.Staged.MergedBlock)
+	}
+}
+
+func TestHostsWorkbenchUpdatePreviewKeepsAutoSavedNotice(t *testing.T) {
+	model := newTestHostsWorkbench(demo.NewHostsService())
+	loadAndSelect(t, model, "conflict")
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("# auto-save note\n")
+	model.SyncFromEditor()
+	model.StartApply()
+	if !model.savedForPreview || model.Staged == nil {
+		t.Fatalf("auto-save preview state: saved=%v staged=%+v", model.savedForPreview, model.Staged)
+	}
+	model.ChooseResolution("api.demo.test", "192.168.1.1")
+	model.UpdatePreview()
+	if !model.savedForPreview {
+		t.Fatal("Update Preview lost the auto-save marker")
+	}
+	model.CancelStaged()
+	if model.Info == "" || !strings.Contains(model.Info, "Profile saved") || !strings.Contains(model.Info, "system hosts unchanged") {
+		t.Fatalf("auto-saved notice missing after update/cancel: %q", model.Info)
+	}
+}
+
+func TestHostsWorkbenchRetryMappingIsOperationSpecific(t *testing.T) {
+	model := newTestHostsWorkbench(demo.NewHostsService())
+	loadAndSelect(t, model, "dev")
+
+	model.Problem = &app.UIError{Kind: app.ErrorInternal, Operation: "refresh_profiles", Message: "List failed", Retryable: true}
+	if !model.canRetryProblem() {
+		t.Fatal("refresh_profiles should offer a list-refresh retry")
+	}
+	model.RetryProblem()
+	if model.Problem != nil || model.Staged != nil || len(model.Profiles) == 0 {
+		t.Fatalf("refresh retry should reload list without starting Apply: problem=%+v staged=%+v profiles=%d", model.Problem, model.Staged, len(model.Profiles))
+	}
+
+	model.Problem = &app.UIError{Kind: app.ErrorInternal, Operation: "unknown_future_operation", Message: "No mapped action", Retryable: true}
+	if model.canRetryProblem() {
+		t.Fatal("unmapped operation must not advertise Retry")
+	}
+	model.RetryProblem()
+	if model.Problem == nil {
+		t.Fatal("unmapped retry must not silently clear the error")
+	}
+}
+
+func TestHostsWorkbenchGoToFirstProblemPrefersErrorDiagnostic(t *testing.T) {
+	model := newTestHostsWorkbench(demo.NewHostsService())
+	loadAndSelect(t, model, "broken")
+	// 在真实错误前制造同 IP 重复 warning；跳转到阻断错误而不是第一条 warning。
+	model.Editor.Buffer.Reset("127.0.0.1 same.test\n127.0.0.1 same.test\nnot-an-ip broken.test\n")
+	model.PreviewApply()
+	tester := ui.NewTester(model.View, 1120, 760)
+	tester.Frame()
+	model.GoToFirstProblem()
+	if pos := model.Editor.CursorPos(); pos.Line != 2 {
+		t.Fatalf("cursor line = %d, want first error at line 3", pos.Line+1)
+	}
+}
+
+func TestHostsWorkbenchPermissionLabelsSeparateCancelFromFailure(t *testing.T) {
+	canceled := app.UIError{Kind: app.ErrorPermission, Message: "Administrator authorization was canceled; the system hosts was not changed", Cause: fmt.Errorf("wrapped: %w", elevate.ErrCanceled)}
+	if got := hostsErrorLabel(canceled); got != "Notice: " {
+		t.Fatalf("canceled label = %q", got)
+	}
+	readFailure := app.UIError{Kind: app.ErrorPermission, Message: "Cannot read the system hosts file before restoring", Retryable: true}
+	if got := hostsErrorLabel(readFailure); got != "Permission error: " {
+		t.Fatalf("permission failure label = %q", got)
+	}
+}
+
+func TestHostsWorkbenchRollbackRetryUsesLastBackup(t *testing.T) {
+	model := newTestHostsWorkbench(demo.NewHostsService())
+	loadAndSelect(t, model, "dev")
+	model.PreviewApply()
+	model.Apply()
+	backupID := model.Receipt.RollbackRef.ID
+	model.Rollback(backupID)
+	if model.LastRollbackID != backupID {
+		t.Fatalf("last rollback = %q, want %q", model.LastRollbackID, backupID)
+	}
+
+	model.Receipt = nil // 强制 Retry 使用 LastRollbackID，而不是回执里的 RollbackRef。
+	model.Problem = &app.UIError{Kind: app.ErrorBackup, Operation: "rollback", Message: "Rollback failed", Retryable: true}
+	model.RetryProblem()
+	if model.Problem != nil {
+		t.Fatalf("rollback retry problem = %+v", model.Problem)
+	}
+	if model.Applied.ProfileID != "protected" {
+		t.Fatalf("rollback retry did not use the last backup target: %+v", model.Applied)
 	}
 }
 

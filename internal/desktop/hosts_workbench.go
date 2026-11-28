@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 
 	"github.com/egoist/mygo/ui/editor"
@@ -39,12 +40,17 @@ type HostsWorkbenchModel struct {
 	SelectedID string
 	Editor     *editor.State
 
-	Phase       HostsPhase
-	Staged      *app.ApplyPlan
-	PlanStale   bool
-	Resolutions map[string]string
-	Receipt     *app.ApplyReceipt
-	Problem     *app.UIError
+	Phase              HostsPhase
+	Staged             *app.ApplyPlan
+	PlanStale          bool
+	PreviewNeedsUpdate bool
+	Resolutions        map[string]string
+	Receipt            *app.ApplyReceipt
+	ReceiptDetailsOpen bool
+	Problem            *app.UIError
+	ProblemDetailsOpen bool
+	BusyLabel          string
+	LastRollbackID     string
 
 	PendingDelete string
 	PendingQuit   bool
@@ -63,6 +69,10 @@ type HostsWorkbenchModel struct {
 	// between the editor and the problems panel; the user drags the divider
 	// to resize, and the value persists across frames and profile switches.
 	ProblemsSplit float32
+	// PreviewSplit is the editor's share (percent) when a staged preview is
+	// shown beside the editor, so a problem can be fixed without leaving the
+	// preview context.
+	PreviewSplit float32
 
 	drafts            map[string]*hostsDraft
 	operation         uint64
@@ -94,6 +104,7 @@ func NewHostsWorkbenchModel(service app.HostsService) *HostsWorkbenchModel {
 		drafts:        map[string]*hostsDraft{},
 		Resolutions:   map[string]string{},
 		ProblemsSplit: 70,
+		PreviewSplit:  55,
 	}
 }
 
@@ -112,6 +123,7 @@ func (m *HostsWorkbenchModel) Load() {
 	}
 	id, ctx := m.beginOperation()
 	m.Phase = HostsPhaseLoading
+	m.BusyLabel = "Loading profiles…"
 	m.Problem = nil
 	m.runAsync(func() {
 		profiles, err := m.Service.ListProfiles(ctx)
@@ -154,6 +166,7 @@ func (m *HostsWorkbenchModel) switchToProfile(profileID string) {
 	}
 	id, ctx := m.beginOperation()
 	m.Phase = HostsPhaseLoading
+	m.BusyLabel = "Loading profile…"
 	m.Problem = nil
 	m.runAsync(func() {
 		detail, err := m.Service.LoadProfile(ctx, profileID)
@@ -178,8 +191,10 @@ func (m *HostsWorkbenchModel) presentDraft(profileID string, draft *hostsDraft) 
 	m.SelectedID = profileID
 	m.Staged = nil
 	m.PlanStale = false
+	m.PreviewNeedsUpdate = false
 	m.Resolutions = map[string]string{}
 	m.savedForPreview = false
+	m.BusyLabel = ""
 	m.Editor.ReadOnly = m.profileProtected(profileID)
 	m.Editor.Buffer.Reset(draft.content)
 	m.diagnosticVersion = 0
@@ -231,6 +246,7 @@ func (m *HostsWorkbenchModel) Save() {
 	}
 	id, ctx := m.beginOperation()
 	m.Phase = HostsPhaseApplying
+	m.BusyLabel = "Saving profile…"
 	m.Problem = nil
 	profileID := m.SelectedID
 	content := draft.content
@@ -247,8 +263,12 @@ func (m *HostsWorkbenchModel) Save() {
 			}
 			draft.savedContent = detail.Content
 			draft.revision = detail.Revision
-			m.Staged = nil
-			m.PlanStale = false
+			if m.Staged != nil {
+				// 分栏预览下 Save 是修复流程的自然一步：保留计划与冲突
+				// 选择，只标记待更新，避免用户丢失已完成的预览上下文。
+				m.PlanStale = true
+				m.PreviewNeedsUpdate = true
+			}
 		})
 		m.refreshProfiles(id, ctx)
 	})
@@ -282,6 +302,7 @@ func (m *HostsWorkbenchModel) saveDraftThenPreviewApply() {
 	}
 	id, ctx := m.beginOperation()
 	m.Phase = HostsPhaseApplying
+	m.BusyLabel = "Saving profile…"
 	m.Problem = nil
 	profileID := m.SelectedID
 	profile := m.selectedProfile()
@@ -314,6 +335,7 @@ func (m *HostsWorkbenchModel) enableThenPreview(savedForPreview bool) {
 	profileID := m.SelectedID
 	id, ctx := m.beginOperation()
 	m.Phase = HostsPhaseApplying
+	m.BusyLabel = "Enabling profile…"
 	m.Problem = nil
 	m.runAsync(func() {
 		detail, err := m.Admin.SetProfileEnabled(ctx, profileID, true)
@@ -369,6 +391,7 @@ func (m *HostsWorkbenchModel) previewApply(savedForPreview bool) {
 	}
 	id, ctx := m.beginOperation()
 	m.Phase = HostsPhasePreviewing
+	m.BusyLabel = "Preparing preview…"
 	m.Problem = nil
 	profileID := m.SelectedID
 	resolutions := map[string]string{}
@@ -382,12 +405,18 @@ func (m *HostsWorkbenchModel) previewApply(savedForPreview bool) {
 				return
 			}
 			if err != nil {
-				m.savedForPreview = false
+				if savedForPreview {
+					m.Info = "Profile saved · system hosts unchanged"
+				}
+				// 保留 savedForPreview：用户随后重试预览并返回编辑时，
+				// 仍应知道刚才自动保存没有改写系统 Hosts。
+				m.savedForPreview = savedForPreview
 				m.setError("preview_apply", err)
 				return
 			}
 			m.Staged = &plan
 			m.PlanStale = false
+			m.PreviewNeedsUpdate = false
 			m.savedForPreview = savedForPreview
 			// Keep choices made while this preview was in flight: only fill
 			// domains the user has not chosen since.
@@ -411,6 +440,7 @@ func (m *HostsWorkbenchModel) CancelStaged() {
 	}
 	m.Staged = nil
 	m.PlanStale = false
+	m.PreviewNeedsUpdate = false
 	m.Resolutions = map[string]string{}
 	m.savedForPreview = false
 }
@@ -420,12 +450,24 @@ func (m *HostsWorkbenchModel) ChooseResolution(domain, ip string) {
 		return
 	}
 	m.Resolutions[domain] = ip
-	// Re-render the preview so the staged diff matches what Apply will write.
-	// Keep the auto-save marker: canceling after a resolution choice must still
-	// explain that the profile was saved while system hosts stayed unchanged.
-	if !m.busy() && !m.Modified() {
-		m.previewApply(m.savedForPreview)
+	// 批量处理多个冲突：先记录选择，预览面板提供明确的 Update Preview，
+	// 避免每次点击都触发服务往返并打断用户。
+	m.PreviewNeedsUpdate = true
+}
+
+// UpdatePreview 在草稿或冲突选择变化后重建计划；服务层仍会在 Apply 前
+// 重新校验修订号、blocker 与全部冲突选择。
+func (m *HostsWorkbenchModel) UpdatePreview() {
+	if m.busy() {
+		return
 	}
+	if m.Modified() {
+		m.StartApply()
+		return
+	}
+	// 保留自动保存标记：用户在自动保存后更新预览再返回编辑，
+	// 仍应看到“Profile 已保存，系统 Hosts 未修改”的说明。
+	m.previewApply(m.savedForPreview)
 }
 
 // ApplyBlockedReason returns why Apply is disabled, or "" when it is allowed.
@@ -437,7 +479,10 @@ func (m *HostsWorkbenchModel) ApplyBlockedReason() string {
 		return "Preview the rewrite first"
 	}
 	if m.PlanStale {
-		return "The draft changed after this preview · preview again"
+		return "The draft changed after this preview · update the preview"
+	}
+	if m.PreviewNeedsUpdate {
+		return "Update the preview to apply these choices"
 	}
 	if len(m.Staged.Blockers) != 0 {
 		return fmt.Sprintf("Fix %d parse error(s) in the editor first", len(m.Staged.Blockers))
@@ -461,10 +506,12 @@ func (m *HostsWorkbenchModel) Apply() {
 	}
 	m.Staged = nil
 	m.PlanStale = false
+	m.PreviewNeedsUpdate = false
 	m.Resolutions = map[string]string{}
 	m.savedForPreview = false
 	id, ctx := m.beginOperation()
 	m.Phase = HostsPhaseApplying
+	m.BusyLabel = "Applying changes · waiting for administrator authorization…"
 	m.Problem = nil
 	m.runAsync(func() {
 		receipt, err := m.Service.Apply(ctx, planID, resolutions)
@@ -472,6 +519,7 @@ func (m *HostsWorkbenchModel) Apply() {
 			m.dispatch(func() {
 				if m.current(id) {
 					m.Receipt = &receipt
+					m.ReceiptDetailsOpen = false
 				}
 			})
 		}
@@ -494,8 +542,10 @@ func (m *HostsWorkbenchModel) Rollback(backupID string) {
 	if m.busy() || backupID == "" {
 		return
 	}
+	m.LastRollbackID = backupID
 	id, ctx := m.beginOperation()
 	m.Phase = HostsPhaseApplying
+	m.BusyLabel = "Restoring backup · waiting for administrator authorization…"
 	m.Problem = nil
 	m.runAsync(func() {
 		receipt, err := m.Service.Rollback(ctx, backupID)
@@ -503,6 +553,7 @@ func (m *HostsWorkbenchModel) Rollback(backupID string) {
 			m.dispatch(func() {
 				if m.current(id) {
 					m.Receipt = &receipt
+					m.ReceiptDetailsOpen = false
 				}
 			})
 		}
@@ -569,6 +620,127 @@ func (m *HostsWorkbenchModel) refreshApplied(id uint64, ctx context.Context) {
 	m.refreshProfiles(id, ctx)
 }
 
+// RetryProblem 只处理服务明确标记 Retryable 且有明确重试动作的错误；
+// 授权取消等中性提示不提供 Retry，避免把“未改动”误导向重复提权。
+func (m *HostsWorkbenchModel) RetryProblem() {
+	if m.Problem == nil || !m.Problem.Retryable || m.busy() {
+		return
+	}
+	action := m.retryAction()
+	if action == nil {
+		return
+	}
+	m.Problem = nil
+	m.ProblemDetailsOpen = false
+	action()
+}
+
+func (m *HostsWorkbenchModel) canRetryProblem() bool {
+	return m.retryAction() != nil
+}
+
+// retryAction 按 operation 精确映射。没有安全、明确的重试路径时返回
+// nil，UI 不展示 Retry，避免按钮可点但只清错不做任何事。
+func (m *HostsWorkbenchModel) retryAction() func() {
+	if m.Problem == nil {
+		return nil
+	}
+	switch m.Problem.Operation {
+	case "save":
+		if m.Modified() {
+			return m.Save
+		}
+	case "save_all":
+		if m.hasUnsavedDrafts() {
+			return m.SaveAll
+		}
+	case "apply", "enable_profile":
+		if m.SelectedID != "" {
+			// 失败会消费 Plan ID；Retry 重建预览，最终改写仍需用户再次确认。
+			return m.StartApply
+		}
+	case "preview_apply":
+		if m.SelectedID != "" {
+			return func() { m.previewApply(m.savedForPreview) }
+		}
+	case "refresh_profiles", "load":
+		if m.Service != nil {
+			return m.Load
+		}
+	case "load_profile":
+		if m.Service != nil && m.SelectedID != "" {
+			profileID := m.SelectedID
+			return func() { m.switchToProfile(profileID) }
+		}
+	case "refresh_applied":
+		if m.Service != nil {
+			return m.ReloadApplied
+		}
+	case "rollback":
+		rollbackID := m.LastRollbackID
+		if rollbackID == "" && m.Receipt != nil && m.Receipt.RollbackRef != nil {
+			rollbackID = m.Receipt.RollbackRef.ID
+		}
+		if rollbackID != "" {
+			return func() { m.Rollback(rollbackID) }
+		}
+	case "export_profile":
+		if m.Admin != nil && m.Picker != nil && m.SelectedID != "" {
+			return m.ExportSelected
+		}
+	case "import_profiles":
+		if m.Admin != nil && m.Picker != nil {
+			return m.ImportFromDirectory
+		}
+	case "create_profile":
+		if m.Admin != nil && strings.TrimSpace(m.createName) != "" {
+			return func() { m.PendingCreate = true }
+		}
+	case "rename_profile":
+		if m.Admin != nil && m.SelectedID != "" && strings.TrimSpace(m.renameName) != "" {
+			profileID := m.SelectedID
+			return func() { m.PendingRename = profileID }
+		}
+	case "duplicate_profile":
+		if m.Admin != nil && m.SelectedID != "" {
+			return m.DuplicateSelected
+		}
+	case "delete_profile":
+		if m.Admin != nil && m.SelectedID != "" {
+			profileID := m.SelectedID
+			return func() { m.RequestDelete(profileID) }
+		}
+	case "set_enabled":
+		if m.Admin != nil && m.SelectedID != "" {
+			return m.ToggleSelectedEnabled
+		}
+	}
+	return nil
+}
+
+func (m *HostsWorkbenchModel) DismissProblem() {
+	m.Problem = nil
+	m.ProblemDetailsOpen = false
+}
+
+// GoToFirstProblem 从预览阻断区跳到第一条 Error 级诊断；只有 warning
+// 时才退回第一条诊断，避免用户跳到非阻断位置后仍无法 Apply。
+func (m *HostsWorkbenchModel) GoToFirstProblem() {
+	diagnostics := m.Editor.Diagnostics()
+	if len(diagnostics) == 0 {
+		return
+	}
+	target := diagnostics[0]
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Severity == editor.SeverityError {
+			target = diagnostic
+			break
+		}
+	}
+	pos := m.Editor.Buffer.Pos(target.Start)
+	m.Editor.GoTo(editor.Pos{Line: pos.Line})
+}
+
 // RequestQuit 在真正可能丢失草稿时改为展示选择框。写入中的 Apply 仍按
 // 原安全门禁等待；写入完成后若仍有未保存草稿，再展示选择而不是自动退出。
 func (m *HostsWorkbenchModel) RequestQuit() bool {
@@ -621,6 +793,12 @@ func (m *HostsWorkbenchModel) SaveAllAndQuit() {
 	m.saveAllDrafts()
 }
 
+// SaveAll 保存全部草稿但留在应用中（错误横幅 Retry 使用）。
+func (m *HostsWorkbenchModel) SaveAll() {
+	m.quitAfterSaveAll = false
+	m.saveAllDrafts()
+}
+
 func (m *HostsWorkbenchModel) saveAllDrafts() {
 	if m.busy() || m.Service == nil {
 		m.quitAfterSaveAll = false
@@ -628,6 +806,7 @@ func (m *HostsWorkbenchModel) saveAllDrafts() {
 	}
 	id, ctx := m.beginOperation()
 	m.Phase = HostsPhaseApplying
+	m.BusyLabel = "Saving all profiles…"
 	m.Problem = nil
 	m.saveNextDraft(id, ctx)
 }
@@ -770,6 +949,7 @@ func (m *HostsWorkbenchModel) setError(operation string, err error) {
 }
 
 func (m *HostsWorkbenchModel) finishOperation() {
+	m.BusyLabel = ""
 	if m.cancel != nil {
 		m.cancel()
 		m.cancel = nil
