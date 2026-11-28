@@ -27,15 +27,24 @@
 - [ ] Apply/Rollback 弹出系统管理员密码框；输入密码后 `/etc/hosts` 管理块写入成功，回执三项齐全且 verification readback 为 true
 - [ ] 在密码框点取消：hosts 不变，回执显示"授权已取消"（非可重试错误）
 - [ ] 回滚后 `/etc/hosts` 恢复为应用前内容，Header 应用态跟随变化
-- [ ] 外部改动管理块后，Header 显示 Drifted
+- [ ] 外部改动管理块后，Header 显示 Changed outside mHost
 
 ## Profile 管理
 
-- [ ] 新建/复制/启停/删除（受保护 profile 删除被拒绝并说明原因）
-- [ ] 删除需二次确认；删除后列表与选中态正确
+- [ ] 新建：弹出命名对话框，输入名称后创建并选中；空名称不能提交
+- [ ] 新建/重命名时重名被拒绝并说明原因；导入同名 `.hosts` 文件时生成 `(imported)` 后缀而不是覆盖
+- [ ] Rename 修改已有 Profile 名称；规则内容不变；Active Profile 重命名后全局 Active 展示同步
+- [ ] 受保护 Profile 不能删除或重命名，并显示原因
+- [ ] 复制/启停/删除可从 `Profile actions` 菜单发现；Delete 位于危险区域并需二次确认
+- [ ] 删除后列表与选中态正确
 - [ ] **删除确认弹窗在 Alpha 壳内正确覆盖整个窗口**（壳嵌套了 workbench 的 AlertDialog，需真机确认覆盖层行为）
+- [ ] **New/Rename 命名对话框在 Alpha 壳内正确覆盖整个窗口**，并在确认、取消、点击遮罩后回到正确状态
+- [ ] 停用 Profile 的主按钮显示 `Enable and Preview…`；有未保存草稿时先保存，再启用并进入预览
+- [ ] 停用当前 Active Profile 后提示：系统 Hosts 仍会使用它，直到 Apply 其他 Profile 或 Rollback
 - [ ] 启停后再编辑保存不报错（草稿修订号同步）
 - [ ] 搜索过滤生效
+- [ ] 界面使用 Saved/Unsaved、Active、Changed outside mHost；不再显示 Stored/Modified/Managed block 等内部文案
+- [ ] 长 Profile 名称与 900×620 窗口下，Profile actions、Save、Apply… 仍可达
 - [ ] 带未保存修改切换 profile 不弹确认，侧栏保留草稿标记，切回后内容仍在
 - [ ] 有未保存草稿时 Cmd+Q/托盘退出：显示 Save All、Quit Without Saving、Cancel；Save All 成功后退出，取消后草稿仍在
 

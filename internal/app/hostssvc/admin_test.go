@@ -35,6 +35,103 @@ func TestCreateProfile(t *testing.T) {
 	}
 }
 
+func TestCreateProfileRejectsDuplicateName(t *testing.T) {
+	profile := testProfile("11111111-1111-4111-8111-111111111111", "Env", "127.0.0.1 a.com\n")
+	env := newTestEnv(t, "127.0.0.1 keep.me\n", profile)
+
+	_, err := env.service.CreateProfile(context.Background(), " env ", "127.0.0.1 b.com\n")
+	var uiErr *app.UIError
+	if !errors.As(err, &uiErr) || uiErr.Kind != app.ErrorValidation {
+		t.Fatalf("expected validation error, got %v", err)
+	}
+	if !strings.Contains(uiErr.Message, "already used") {
+		t.Fatalf("duplicate reason = %q", uiErr.Message)
+	}
+	profiles, _ := env.service.ListProfiles(context.Background())
+	if len(profiles) != 1 {
+		t.Fatalf("profiles = %+v", profiles)
+	}
+}
+
+func TestRenameProfile(t *testing.T) {
+	profile := testProfile("11111111-1111-4111-8111-111111111111", "开发环境", "127.0.0.1 a.com\n")
+	env := newTestEnv(t, "127.0.0.1 keep.me\n", profile)
+
+	renamed, err := env.service.RenameProfile(context.Background(), profile.ID, " 办公网络 ")
+	if err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	if renamed.Name != "办公网络" || renamed.Revision <= uint64(profile.UpdatedAt.UnixNano()) {
+		t.Fatalf("renamed = %+v", renamed)
+	}
+	profiles, _ := env.service.ListProfiles(context.Background())
+	if len(profiles) != 1 || profiles[0].Name != "办公网络" {
+		t.Fatalf("profiles = %+v", profiles)
+	}
+
+	// 同一名称（去空白后）是幂等 no-op，不制造无意义修订。
+	again, err := env.service.RenameProfile(context.Background(), profile.ID, "办公网络")
+	if err != nil {
+		t.Fatalf("same-name rename: %v", err)
+	}
+	if again.Revision != renamed.Revision {
+		t.Fatalf("same-name rename bumped revision: %d -> %d", renamed.Revision, again.Revision)
+	}
+}
+
+func TestRenameAppliedProfileUpdatesAppliedState(t *testing.T) {
+	profile := testProfile("11111111-1111-4111-8111-111111111111", "env", "127.0.0.1 a.com\n")
+	env := newTestEnv(t, "127.0.0.1 keep.me\n", profile)
+	plan, err := env.service.PreviewApply(context.Background(), profile.ID, nil)
+	if err != nil {
+		t.Fatalf("preview: %v", err)
+	}
+	if _, err := env.service.Apply(context.Background(), plan.ID, nil); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+
+	if _, err := env.service.RenameProfile(context.Background(), profile.ID, "active-env"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	state, err := env.service.AppliedState(context.Background())
+	if err != nil {
+		t.Fatalf("applied state: %v", err)
+	}
+	if state.ProfileID != profile.ID || state.ProfileName != "active-env" {
+		t.Fatalf("applied state = %+v", state)
+	}
+}
+
+func TestRenameProfileValidation(t *testing.T) {
+	profile := testProfile("11111111-1111-4111-8111-111111111111", "env", "127.0.0.1 a.com\n")
+	other := testProfile("22222222-2222-4222-8222-222222222222", "other", "127.0.0.1 b.com\n")
+	protected := testProfile("33333333-3333-4333-8333-333333333333", "内置", "127.0.0.1 c.com\n")
+	protected.Protected = true
+	env := newTestEnv(t, "127.0.0.1 keep.me\n", profile, other, protected)
+
+	for _, tc := range []struct {
+		name      string
+		profileID string
+		newName   string
+	}{
+		{name: "empty", profileID: profile.ID, newName: "   "},
+		{name: "duplicate", profileID: profile.ID, newName: "OTHER"},
+		{name: "protected", profileID: protected.ID, newName: "new-name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := env.service.RenameProfile(context.Background(), tc.profileID, tc.newName)
+			var uiErr *app.UIError
+			if !errors.As(err, &uiErr) || uiErr.Kind != app.ErrorValidation {
+				t.Fatalf("expected validation error, got %v", err)
+			}
+		})
+	}
+
+	if _, err := env.service.RenameProfile(context.Background(), "99999999-9999-4999-8999-999999999999", "new-name"); err == nil {
+		t.Fatal("missing profile should fail")
+	}
+}
+
 func TestDuplicateProfile(t *testing.T) {
 	profile := testProfile("11111111-1111-4111-8111-111111111111", "开发环境", "127.0.0.1 a.com\n")
 	env := newTestEnv(t, "127.0.0.1 keep.me\n", profile)

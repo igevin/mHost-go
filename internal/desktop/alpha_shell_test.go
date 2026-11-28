@@ -91,6 +91,163 @@ func findProfile(profiles []app.HostsProfile, name string) *app.HostsProfile {
 	return nil
 }
 
+func TestWorkbenchRequestCreateProfileUsesEnteredName(t *testing.T) {
+	svc, _ := newRealHostsService(t, "127.0.0.1 a.com\n")
+	model := newAdminWorkbench(t, svc)
+	model.Load()
+
+	model.RequestCreateProfile()
+	if !model.PendingCreate {
+		t.Fatal("create dialog did not open")
+	}
+	tester := ui.NewTester(model.View, 1120, 760)
+	tester.Frame()
+	if !tester.HasText("New Profile") || !tester.HasText("Create") {
+		t.Fatalf("create dialog missing: %q", tester.Texts())
+	}
+	model.createName = "办公网络"
+	model.ConfirmCreateProfile()
+	if model.Problem != nil {
+		t.Fatalf("create problem = %+v", model.Problem)
+	}
+	created := findProfile(model.Profiles, "办公网络")
+	if created == nil {
+		t.Fatalf("created profile missing: %+v", model.Profiles)
+	}
+	if model.SelectedID != created.ID {
+		t.Fatalf("selected = %q, want created profile", model.SelectedID)
+	}
+	if model.PendingCreate {
+		t.Fatal("create dialog still open after confirm")
+	}
+}
+
+func TestWorkbenchRenameSelectedProfile(t *testing.T) {
+	svc, _ := newRealHostsService(t, "127.0.0.1 a.com\n")
+	model := newAdminWorkbench(t, svc)
+	model.Load()
+	profileID := model.Profiles[0].ID
+
+	model.RequestRenameProfile()
+	if model.PendingRename != profileID || model.renameName != "profile-1" {
+		t.Fatalf("rename request = %q/%q", model.PendingRename, model.renameName)
+	}
+	model.renameName = " 办公网络 "
+	model.ConfirmRenameProfile()
+	if model.Problem != nil {
+		t.Fatalf("rename problem = %+v", model.Problem)
+	}
+	renamed := findProfile(model.Profiles, "办公网络")
+	if renamed == nil || renamed.ID != profileID {
+		t.Fatalf("profiles after rename = %+v", model.Profiles)
+	}
+	detail, err := svc.LoadProfile(context.Background(), profileID)
+	if err != nil || detail.Name != "办公网络" {
+		t.Fatalf("stored profile = %+v err=%v", detail, err)
+	}
+}
+
+func TestWorkbenchDisabledProfileApplyEnablesBeforePreview(t *testing.T) {
+	svc, _ := newRealHostsService(t, "127.0.0.1 a.com\n")
+	model := newAdminWorkbench(t, svc)
+	model.Load()
+	model.ToggleSelectedEnabled()
+	if model.Problem != nil {
+		t.Fatalf("disable problem = %+v", model.Problem)
+	}
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("# disabled draft note\n")
+	model.SyncFromEditor()
+
+	model.StartApply()
+	if model.Problem != nil {
+		t.Fatalf("enable-and-preview problem = %+v", model.Problem)
+	}
+	if model.Modified() {
+		t.Fatal("modified disabled draft was not saved before enable-and-preview")
+	}
+	detail, err := svc.LoadProfile(context.Background(), model.SelectedID)
+	if err != nil || !strings.Contains(detail.Content, "# disabled draft note") {
+		t.Fatalf("stored disabled profile = %+v err=%v", detail, err)
+	}
+	profile := findProfile(model.Profiles, "profile-1")
+	if profile == nil || !profile.Enabled {
+		t.Fatalf("profile was not enabled before preview: %+v", model.Profiles)
+	}
+	if model.Staged == nil {
+		t.Fatal("preview missing after enabling disabled profile")
+	}
+}
+
+func TestWorkbenchDisableActiveProfileShowsNotice(t *testing.T) {
+	svc, _ := newRealHostsService(t, "127.0.0.1 a.com\n")
+	model := newAdminWorkbench(t, svc)
+	model.Load()
+	model.StartApply()
+	model.Apply()
+	if model.Applied.ProfileID == "" || model.Problem != nil {
+		t.Fatalf("apply state/problem = %+v/%+v", model.Applied, model.Problem)
+	}
+
+	model.ToggleSelectedEnabled()
+	if model.Problem != nil {
+		t.Fatalf("disable problem = %+v", model.Problem)
+	}
+	if model.Info == "" || !strings.Contains(model.Info, "system hosts still uses it") {
+		t.Fatalf("active-disable notice = %q", model.Info)
+	}
+}
+
+func TestHostsWorkbenchViewUsesProductStatusLabels(t *testing.T) {
+	svc, _ := newRealHostsService(t, "127.0.0.1 a.com\n")
+	model := newAdminWorkbench(t, svc)
+	model.Picker = fakePicker{dir: t.TempDir()}
+	model.Load()
+	tester := ui.NewTester(model.View, 1120, 760)
+	tester.Frame()
+	for _, text := range []string{"Saved", "Profile actions", "New", "Import…", "No active profile"} {
+		if !tester.HasText(text) {
+			t.Fatalf("%q missing: %q", text, tester.Texts())
+		}
+	}
+	for _, text := range []string{"Stored", "Modified", "Managed block:"} {
+		if tester.HasText(text) {
+			t.Fatalf("legacy status %q should not be rendered: %q", text, tester.Texts())
+		}
+	}
+}
+
+func TestHostsWorkbenchLongProfileNameKeepsPrimaryActionsReachable(t *testing.T) {
+	svc, _ := newRealHostsService(t, "127.0.0.1 a.com\n")
+	profiles, err := svc.ListProfiles(context.Background())
+	if err != nil || len(profiles) != 1 {
+		t.Fatalf("profiles = %v err=%v", profiles, err)
+	}
+	longName := "非常长的开发环境 Profile " + strings.Repeat("with-a-long-segment ", 12)
+	if _, err := svc.RenameProfile(context.Background(), profiles[0].ID, longName); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	model := newAdminWorkbench(t, svc)
+	model.Picker = fakePicker{dir: t.TempDir()}
+	model.Load()
+
+	const width, height = 900, 620
+	tester := ui.NewTester(model.View, width, height)
+	tester.Frame()
+	for _, label := range []string{"Profile actions", "Apply…"} {
+		rect, ok := tester.Find(label)
+		if !ok {
+			t.Fatalf("%q not found with long profile name: %q", label, tester.Texts())
+		}
+		if rect.X < 0 || rect.Y < 0 || rect.X+rect.W > width || rect.Y+rect.H > height {
+			t.Fatalf("%q is outside the window: %+v", label, rect)
+		}
+	}
+	if !tester.HasText("非常长的开发环境 Profile") {
+		t.Fatalf("long profile name missing: %q", tester.Texts())
+	}
+}
+
 func TestWorkbenchDuplicateAndToggleEnabled(t *testing.T) {
 	svc, _ := newRealHostsService(t, "127.0.0.1 a.com\n")
 	model := newAdminWorkbench(t, svc)

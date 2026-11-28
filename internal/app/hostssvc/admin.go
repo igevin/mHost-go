@@ -2,6 +2,7 @@ package hostssvc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,8 @@ import (
 // Profile 新建/复制/启停/删除。它们不改变 HostsService 的
 // Preview/Apply/Rollback 语义；desktop 通过 ProfileAdmin 可选接口调用。
 
+var errProfileNameInUse = errors.New("profile name in use")
+
 // ProfileAdmin 是 HostsWorkbench 对宿主服务的可选扩展要求：
 // 提供 Profile 管理操作。demo 服务不实现它（管理按钮隐藏）。
 type ProfileAdmin interface {
@@ -22,6 +25,8 @@ type ProfileAdmin interface {
 	CreateProfile(ctx context.Context, name, content string) (app.HostsProfileDetail, error)
 	// DuplicateProfile 复制现有 profile（含规则，名称加后缀）。
 	DuplicateProfile(ctx context.Context, profileID string) (app.HostsProfileDetail, error)
+	// RenameProfile 修改 profile 名称；重名、空名称与受保护 profile 拒绝。
+	RenameProfile(ctx context.Context, profileID, name string) (app.HostsProfileDetail, error)
 	// SetProfileEnabled 切换启用标记（存储态，不代表已应用）。
 	SetProfileEnabled(ctx context.Context, profileID string, enabled bool) (app.HostsProfileDetail, error)
 	// DeleteProfile 删除 profile（受保护 profile 拒绝）。
@@ -40,8 +45,16 @@ func (s *Service) CreateProfile(ctx context.Context, name, content string) (app.
 	if err := ctx.Err(); err != nil {
 		return app.HostsProfileDetail{}, err
 	}
-	if strings.TrimSpace(name) == "" {
+	name = strings.TrimSpace(name)
+	if name == "" {
 		return app.HostsProfileDetail{}, &app.UIError{Kind: app.ErrorValidation, Message: "Profile name is required"}
+	}
+	all, err := s.loadAllProfiles()
+	if err != nil {
+		return app.HostsProfileDetail{}, err
+	}
+	if profileNameInUse(name, "", all) {
+		return app.HostsProfileDetail{}, duplicateProfileNameError(name)
 	}
 	parsed := hostsfile.Parse(content)
 	if len(parsed.Errors) > 0 {
@@ -101,6 +114,67 @@ func (s *Service) DuplicateProfile(ctx context.Context, profileID string) (app.H
 		HostsProfile: s.toAppProfile(copy_),
 		Content:      profileContent(copy_),
 	}, nil
+}
+
+// RenameProfile 修改名称并同步 applied-state 里的展示名；规则内容与
+// 管理块归属不变。重名判断大小写不敏感，避免列表中出现仅靠大小写
+// 区分的两个 Profile。
+func (s *Service) RenameProfile(ctx context.Context, profileID, name string) (app.HostsProfileDetail, error) {
+	if err := ctx.Err(); err != nil {
+		return app.HostsProfileDetail{}, err
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return app.HostsProfileDetail{}, &app.UIError{Kind: app.ErrorValidation, Message: "Profile name is required"}
+	}
+	profile, err := s.loadProfile(profileID)
+	if err != nil {
+		return app.HostsProfileDetail{}, err
+	}
+	if profile.Protected {
+		return app.HostsProfileDetail{}, &app.UIError{Kind: app.ErrorValidation, Message: fmt.Sprintf("Profile %q is protected and cannot be renamed", profile.Name)}
+	}
+	if profile.Name == name {
+		return app.HostsProfileDetail{HostsProfile: s.toAppProfile(profile), Content: profileContent(profile)}, nil
+	}
+	all, err := s.loadAllProfiles()
+	if err != nil {
+		return app.HostsProfileDetail{}, err
+	}
+	if profileNameInUse(name, profile.ID, all) {
+		return app.HostsProfileDetail{}, duplicateProfileNameError(name)
+	}
+
+	profile.Name = name
+	profile.UpdatedAt = s.now().UTC()
+	if err := s.writeProfile(profile); err != nil {
+		return app.HostsProfileDetail{}, err
+	}
+	detail := app.HostsProfileDetail{HostsProfile: s.toAppProfile(profile), Content: profileContent(profile)}
+	if state, err := s.readAppliedState(); err == nil && state.ProfileID == profile.ID {
+		state.ProfileName = profile.Name
+		if err := s.writeAppliedState(state); err != nil {
+			return detail, &app.UIError{Kind: app.ErrorInternal, Message: "Renamed profile, but failed to update applied state", Detail: err.Error(), Cause: err}
+		}
+	}
+	return detail, nil
+}
+
+func profileNameInUse(name, excludeID string, all []storage.Profile) bool {
+	for _, profile := range all {
+		if profile.ID != excludeID && strings.EqualFold(profile.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func duplicateProfileNameError(name string) error {
+	return &app.UIError{Kind: app.ErrorValidation, Message: fmt.Sprintf("Profile name %q is already used", name), Cause: errProfileNameInUse}
+}
+
+func isProfileNameInUse(err error) bool {
+	return errors.Is(err, errProfileNameInUse)
 }
 
 func (s *Service) uniqueCopyName(base string, all []storage.Profile) string {
