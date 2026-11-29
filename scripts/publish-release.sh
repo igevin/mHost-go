@@ -85,7 +85,9 @@ zip_app() {
   if command -v ditto >/dev/null 2>&1; then
     ditto -c -k --sequesterRsrc --keepParent "$app" "$zip_path"
   else
-    # 非 macOS：zip 保留不了资源分支与权限位，仅供本地演练。
+    # 非 macOS：zip 保留不了资源分支、符号链接与权限位，解压出来的 .app
+    # 在 macOS 上跑不起来。这个分支只用于本地演练发布流程，不要拿它发版。
+    printf '警告：非 macOS 环境用 zip 兜底，产物丢失权限位与符号链接，仅供本地演练\n' >&2
     (cd "$output" && zip -qry "$(basename "$zip_path")" "$(basename "$app")")
   fi
 }
