@@ -56,6 +56,11 @@ DOC_SIZES = [16, 32, 64, 128, 256, 512, 1024]
 # 44 -> 36 设备像素的有采样缩放，比 32px 更经得起看。
 TRAY_SIZE = 44
 
+# Dock 图标：运行时用 setApplicationIconImage: 设置（裸可执行文件没有
+# .app bundle，Dock 无从取图标）。Dock 在 Retina 上是 128pt @2x = 256px，
+# 512 留了余量。
+DOCK_SIZE = 512
+
 
 def render(svg_path, size, out_path):
     subprocess.run(
@@ -131,6 +136,14 @@ def main():
     with open(tray_path, "wb") as f:
         f.write(tray_png)
     print("wrote", tray_path)
+
+    # Dock 图标：与应用图标同源，只是小一号的彩色版本。
+    # 运行时 setApplicationIconImage: 用它，裸可执行文件也有图标。
+    dock_png = render(app_svg, DOCK_SIZE, os.path.join(PNG_DIR, f"dock-{DOCK_SIZE}.png"))
+    dock_path = os.path.join(assets, "dock-icon.png")
+    with open(dock_path, "wb") as f:
+        f.write(dock_png)
+    print("wrote", dock_path)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"image"
 	"image/png"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -67,5 +69,63 @@ func TestTrayIconIsTemplatePNG(t *testing.T) {
 		if _, _, _, a := rgba.At(x, mid).RGBA(); a == 0 {
 			t.Errorf("ring body missing at (%d,%d): the mark has no left/right arc", x, mid)
 		}
+	}
+}
+
+// Dock 图标与应用图标同源，是彩色的；托盘图标是纯黑的 template。
+// 这两者搞混会让 Dock 与菜单栏显示不一致，所以单独断言"必须有彩色像素"。
+func TestDockIconIsColoredAppIcon(t *testing.T) {
+	raw := dockIcon()
+	img, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("dock icon is not a decodable PNG: %v", err)
+	}
+	bounds := img.Bounds()
+	// 512：Dock 在 Retina 上是 128pt @2x = 256px，512 留了余量。
+	if bounds.Dx() != 512 || bounds.Dy() != 512 {
+		t.Errorf("dock icon size = %dx%d, want 512x512", bounds.Dx(), bounds.Dy())
+	}
+
+	rgba, ok := img.(*image.NRGBA)
+	if !ok {
+		t.Fatalf("dock icon decoded as %T, want *image.NRGBA", img)
+	}
+	colored, opaque := 0, 0
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		for x := bounds.Min.X; x < bounds.Max.X; x++ {
+			r, g, b, a := rgba.At(x, y).RGBA()
+			if a == 0 {
+				continue
+			}
+			opaque++
+			if r != g || g != b {
+				colored++
+			}
+		}
+	}
+	if colored == 0 {
+		t.Error("dock icon has no colored pixel: it looks like the black template tray icon")
+	}
+	// squircle 之外是透明的，图形本身要占画面的大部分。
+	ratio := float64(opaque) / float64(bounds.Dx()*bounds.Dy())
+	if ratio < 0.4 || ratio > 0.95 {
+		t.Errorf("dock icon coverage = %.1f%%, want 40%%..95%%", ratio*100)
+	}
+}
+
+// Dock 图标必须是应用图标 512 版的同一份渲染。
+//
+// 三份图标资源（resources/icon.png、resources/AppIcon.icns、
+// assets/dock-icon.png）由 design/logo/build_assets.py 从同一个 SVG 渲染，
+// 改了设计只更新其中一份就会漂移 —— Dock、访达、菜单栏三处显示不同的图。
+// 这里拿留档的 512 版做基准逐字节比对，任何一边被单独改过都会被抓到。
+func TestDockIconMatchesAppIconAt512(t *testing.T) {
+	reference := filepath.Join("..", "..", "design", "logo", "png", "icon-512.png")
+	want, err := os.ReadFile(reference)
+	if err != nil {
+		t.Fatalf("read %s: %v", reference, err)
+	}
+	if !bytes.Equal(dockIcon(), want) {
+		t.Errorf("dock icon differs from %s: rerun python3 design/logo/build_assets.py", reference)
 	}
 }
