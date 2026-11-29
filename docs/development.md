@@ -120,6 +120,8 @@ git push origin v0.1
 
 工作流跑完，Release 处于 **draft** 状态，资产包括 `.dmg`、`mHost.app.zip`、`SHA256SUMS`、`build-metadata.txt`。产物是 ad-hoc 自签名、未公证的 Alpha，要按 [phase-3 真机验证清单](phase-3/alpha-verification.md) 在 M 系列 Mac 上验证通过，再在 GitHub 上手动发布这个 draft。
 
+已经打出去的 tag 不会因为工作流后来才加上而自动补发。这种情况用工作流的手动触发补发：在 Actions 页选 `Release` → Run workflow → 填入 tag（例如 `v0.1`）。手动触发时工作流仍按 tag 检出代码，产物与 tag 指向的提交一致。
+
 ### 三个工作流各管一段
 
 | 工作流 | 触发 | 跑在哪 | 内容 |
