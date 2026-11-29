@@ -566,3 +566,92 @@ func TestExportRetryAfterSaveFailureContinuesToExport(t *testing.T) {
 		t.Fatalf("exports = %v, the retry must save and then export", entries)
 	}
 }
+
+// #36：saveDraftThenExport 会在 worker 上调 PickDirectory/ExportProfile，
+// 缺 Admin 或 Picker 就是 worker goroutine 里的 panic——不可恢复，整个
+// 应用直接没了。入口得自己查全。
+func TestSaveDraftThenExportNeedsAdminAndPicker(t *testing.T) {
+	svc, _ := newRealHostsService(t, "127.0.0.1 a.com\n")
+	model := newAdminWorkbench(t, svc)
+	model.Load()
+	model.SelectProfile(model.Profiles[0].ID)
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("10.0.0.9 draft.local\n")
+	model.SyncFromEditor()
+
+	for _, tc := range []struct {
+		name  string
+		admin ProfileAdmin
+		pick  app.DirectoryPicker
+	}{
+		{"no admin", nil, fakePicker{dir: t.TempDir()}},
+		{"no picker", svc, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newAdminWorkbench(t, svc)
+			m.Load()
+			m.SelectProfile(m.Profiles[0].ID)
+			m.Editor.Select(0, 0)
+			m.Editor.Insert("10.0.0.9 draft.local\n")
+			m.SyncFromEditor()
+			m.Admin = tc.admin
+			m.Picker = tc.pick
+			m.saveDraftThenExport()
+			if m.busy() {
+				t.Fatal("the export must not start without its dependencies")
+			}
+			if !m.Modified() {
+				t.Fatal("the draft must not be saved when the export cannot run")
+			}
+		})
+	}
+}
+
+// #36：保存链路在没有草稿时必须把相位还回去——否则界面永久卡在忙碌
+// 态：按钮全灰、没有错误横幅，除了重启没有出路。
+func TestSaveCurrentDraftWithoutDraftRestoresPhase(t *testing.T) {
+	svc, _ := newRealHostsService(t, "127.0.0.1 a.com\n")
+	model := newAdminWorkbench(t, svc)
+	model.Load()
+	model.SelectProfile(model.Profiles[0].ID)
+	// 丢掉草稿，模拟"没有可保存的内容"。
+	delete(model.drafts, model.SelectedID)
+
+	id, ctx := model.beginOperation()
+	model.Phase = HostsPhaseApplying
+	model.saveCurrentDraft(id, ctx, "save", func() {
+		t.Fatal("after() must not run without a draft")
+	})
+	if model.busy() {
+		t.Fatal("phase must return to idle when there is no draft to save")
+	}
+}
+
+// #36：保存并导出后，侧栏里的规则数要跟着更新——保存改过规则的话，旧
+// 数字会一直挂在列表上。
+func TestExportRefreshesTheProfileList(t *testing.T) {
+	svc, _ := newRealHostsService(t, "127.0.0.1 a.com\n")
+	exportDir := t.TempDir()
+	model := newAdminWorkbench(t, svc)
+	model.Load()
+	model.SelectProfile(model.Profiles[0].ID)
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("10.0.0.9 extra.local\n")
+	model.SyncFromEditor()
+	model.Picker = fakePicker{dir: exportDir}
+
+	model.ExportSelected()
+	if model.Problem != nil {
+		t.Fatalf("export problem = %+v", model.Problem)
+	}
+	for _, profile := range model.Profiles {
+		if profile.ID != model.SelectedID {
+			continue
+		}
+		if profile.RuleCount != 2 {
+			t.Fatalf("rule count = %d, want the refreshed count 2", profile.RuleCount)
+		}
+		return
+	}
+	t.Fatal("the exported profile disappeared from the list")
+}

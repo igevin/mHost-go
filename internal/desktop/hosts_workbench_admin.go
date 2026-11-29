@@ -353,7 +353,10 @@ func (m *HostsWorkbenchModel) ExportSavedVersion() {
 // 避免导出的是另一个版本却让用户以为是刚编辑的内容。
 func (m *HostsWorkbenchModel) saveDraftThenExport() {
 	draft := m.currentDraft()
-	if m.busy() || m.Service == nil || draft == nil || !m.Modified() {
+	// Admin/Picker 也要查：这条链路会在 worker 上调 PickDirectory 和
+	// ExportProfile，缺一个就是 worker goroutine 里的 panic——那不可
+	// 恢复，整个应用直接没了。
+	if m.busy() || m.Service == nil || m.Admin == nil || m.Picker == nil || draft == nil || !m.Modified() {
 		return
 	}
 	id, ctx := m.beginOperation()
@@ -362,23 +365,7 @@ func (m *HostsWorkbenchModel) saveDraftThenExport() {
 	m.Problem = nil
 	profileID := m.SelectedID
 	m.saveCurrentDraft(id, ctx, "save_and_export", func() {
-		// 列表里的规则数与修订号跟着这次保存一起刷新，别让侧栏留着旧值。
-		m.refreshProfilesAfterSave(id, ctx)
 		m.exportSelectedWith(id, ctx, profileID, true)
-	})
-}
-
-// refreshProfilesAfterSave 在 worker 侧刷新列表，再在主线程合并；不
-// 改 Phase——后续的导出流程还要继续用同一个 operation。
-func (m *HostsWorkbenchModel) refreshProfilesAfterSave(id uint64, ctx context.Context) {
-	profiles, err := m.Service.ListProfiles(ctx)
-	if err != nil {
-		return
-	}
-	m.dispatch(func() {
-		if m.current(id) {
-			m.Profiles = profiles
-		}
 	})
 }
 
@@ -409,14 +396,27 @@ func (m *HostsWorkbenchModel) exportSelectedWith(id uint64, ctx context.Context,
 			m.dispatchError(id, "export_profile", err)
 			return
 		}
+		// 列表也顺带刷新一次（worker 侧）：保存可能改过规则数与修订号。
+		// 刷新失败不掩盖导出结果，只在提示里说明列表没跟上。
+		var profiles []app.HostsProfile
+		var listErr error
+		if m.Service != nil {
+			profiles, listErr = m.Service.ListProfiles(ctx)
+		}
 		m.dispatch(func() {
 			if !m.current(id) {
 				return
+			}
+			if listErr == nil && m.Service != nil {
+				m.Profiles = profiles
 			}
 			if savedDraft {
 				m.Info = "Changes saved · exported to " + path
 			} else {
 				m.Info = "Exported the saved profile to " + path
+			}
+			if listErr != nil {
+				m.Info += " · profile list could not be refreshed"
 			}
 			m.Phase = HostsPhaseIdle
 			m.finishOperation()

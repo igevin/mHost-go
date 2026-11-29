@@ -293,6 +293,11 @@ func (m *HostsWorkbenchModel) Save() {
 func (m *HostsWorkbenchModel) saveCurrentDraft(id uint64, ctx context.Context, op string, after func()) {
 	draft := m.currentDraft()
 	if draft == nil {
+		// 没有草稿就没有可保存的内容，但调用方已经把相位切到 Applying
+		// 了——必须把相位还回去，否则整个界面永久卡在忙碌态：按钮全灰、
+		// 没有错误横幅，除了重启没有出路。
+		m.Phase = HostsPhaseIdle
+		m.finishOperation()
 		return
 	}
 	profileID := m.SelectedID
@@ -309,6 +314,10 @@ func (m *HostsWorkbenchModel) saveCurrentDraft(id uint64, ctx context.Context, o
 				return
 			}
 			m.applySavedDetail(profileID, draft, detail)
+			if op == "save_and_export" {
+				// 保存完了，接下来是选目录 + 写文件，提示语跟着换。
+				m.BusyLabel = "Exporting…"
+			}
 			if m.Staged != nil {
 				// 分栏预览下 Save 是修复流程的自然一步：保留计划与冲突
 				// 选择，只标记待更新，避免用户丢失已完成的预览上下文。
