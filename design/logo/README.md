@@ -24,6 +24,8 @@ cd design/logo && python3 concepts.py         # 只重画 svg/*.svg
 
 `concepts.py` 里每个 `glyph_*()` 返回一段 1024 坐标系内的 SVG；
 `app_svg()` 加 macOS squircle 容器，`tray_svg()` 转成纯黑 template 图标。
+`build_assets.py` 会顺带把对比页与成品图用的预览 PNG 一起重渲染，
+保证"改设计 -> 跑一条命令 -> 页面与资源同步"。
 
 预览对比页：
 
@@ -31,6 +33,8 @@ cd design/logo && python3 concepts.py         # 只重画 svg/*.svg
 cd design/logo
 chromium --headless --disable-gpu --no-sandbox --hide-scrollbars \
   --window-size=1400,2600 --screenshot=overview.png "file://$PWD/index.html"
+python3 preview.py && chromium --headless --disable-gpu --no-sandbox --hide-scrollbars \
+  --window-size=900,780 --screenshot=final.png "file://$PWD/final.html"
 ```
 
 ## 方向清单

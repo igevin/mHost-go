@@ -56,5 +56,5 @@ figcaption{{font-size:11px;color:#71717a;margin-top:8px}}
 </div>
 </body></html>"""
 
-open(os.path.join(HERE, "_final.html"), "w").write(html)
-print(os.path.join(HERE, "_final.html"))
+open(os.path.join(HERE, "final.html"), "w").write(html)
+print(os.path.join(HERE, "final.html"))

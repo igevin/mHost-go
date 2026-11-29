@@ -66,6 +66,22 @@ def render(svg_path, size, out_path):
         return f.read()
 
 
+def render_previews(slugs):
+    """对比页用的预览渲染。
+
+    也放在这里，是为了让"改设计 -> 跑一条命令 -> 页面与资源同步"成立。
+    预览图不进成品资源，只服务于 design/logo/index.html。
+    """
+    for slug in slugs:
+        app = os.path.join(SVG_DIR, f"app-{slug}.svg")
+        base = os.path.join(SVG_DIR, f"app-{slug}")
+        render(app, 512, base + ".png")
+        render(app, 128, base + "-128.png")
+        render(app, 32, base + "-32.png")
+        tray = os.path.join(SVG_DIR, f"tray-{slug}.svg")
+        render(tray, 22, os.path.join(SVG_DIR, f"tray-{slug}.png"))
+
+
 def build_icns(png_by_size):
     body = b""
     for kind, size in ICNS_ENTRIES:
@@ -85,6 +101,7 @@ def main():
 
     # 概念稿先跑一遍，保证 svg/ 里的文件是最新的
     subprocess.run([sys.executable, os.path.join(HERE, "concepts.py")], check=True)
+    render_previews(sorted(concepts.CONCEPTS))
 
     app_svg = os.path.join(SVG_DIR, f"app-{APP_SLUG}.svg")
     tray_svg = os.path.join(SVG_DIR, f"tray-{APP_SLUG}.svg")
