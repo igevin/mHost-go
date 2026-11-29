@@ -74,7 +74,7 @@ if [ "$bundle_version" = "$expected_version" ]; then
 elif [ "$short_version" = "$expected_version" ]; then
   app_version="$short_version"
 else
-  fail "版本不符：期望 $expected_version，Info.plist 里是 CFBundleVersion=$bundle_version / CFBundleShortVersionString=$short_version"
+  fail "版本不符：期望 ${expected_version}，Info.plist 里是 CFBundleVersion=$bundle_version / CFBundleShortVersionString=$short_version"
 fi
 if [ "$bundle_version" != "$short_version" ]; then
   printf '提示：Info.plist 的 CFBundleVersion(%s) 与 CFBundleShortVersionString(%s) 不一致\n' \
@@ -102,7 +102,7 @@ if [ -z "$dmg" ]; then
   if [ "$count" -eq 1 ]; then
     dmg="$first"
   else
-    fail "有 $count 个 .dmg，没有一个的文件名带版本 $app_version，不知道该发哪个"
+    fail "有 $count 个 .dmg，没有一个的文件名带版本 ${app_version}，不知道该发哪个"
   fi
 fi
 
@@ -131,7 +131,7 @@ verify_app "$extracted_app" "DMG 里的 app"
 dmg_bundle_version=$(read_plist "$extracted_app" CFBundleVersion)
 dmg_short_version=$(read_plist "$extracted_app" CFBundleShortVersionString)
 if [ "$dmg_bundle_version" != "$app_version" ] && [ "$dmg_short_version" != "$app_version" ]; then
-  fail "DMG 里的 app 版本是 $dmg_bundle_version / $dmg_short_version，构建目录里的是 $app_version"
+  fail "DMG 里的 app 版本是 $dmg_bundle_version / ${dmg_short_version}，构建目录里的是 $app_version"
 fi
 
 # commit 取 checkout 后的 HEAD：workflow_dispatch 时 GITHUB_SHA 是触发分支的
