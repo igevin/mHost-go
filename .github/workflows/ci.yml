@@ -43,6 +43,11 @@ jobs:
       - name: Run race detector
         run: go test -race -count=1 ./...
 
+      # 打包校验里的图标检查有自己的测试：它最危险的失败模式是"该报错时没报错"，
+      # 光看 happy path 覆盖不到。plutil 在 ubuntu 上没有，测试用替身跑。
+      - name: Test the app icon verifier
+        run: bash scripts/verify-app-icon_test.sh
+
       - name: Build
         run: go build ./...
 
