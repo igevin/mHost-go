@@ -1,13 +1,20 @@
 # Alpha 真机验证清单（#27）
 
-关联 issue：#27。验证对象：GitHub Actions「Alpha packaging」产出的 `mhost-alpha-darwin-arm64` artifact（自签名 .app + DMG，仅 arm64）。
+关联 issue：#27。验证对象：GitHub Actions「Alpha packaging」产出的 `mhost-alpha-darwin-arm64` artifact（自签名 DMG，仅 arm64；artifact 里不含裸 `.app`，见下）。
 
 ## 安装前
 
-1. 从 PR / Actions 页面下载 artifact 并解压。
-2. 自签名应用首次运行需移除隔离属性：
+1. 从 PR / Actions 页面下载 artifact 并解压，里面是 `.dmg`、`SHA256SUMS` 与 `build-metadata.txt`。
+2. 挂载 DMG，把 `mHost.app` 复制到独立测试目录（artifact 不含裸 `.app`：artifact 打包不保留可执行位，解压出来的 app 跑不起来）：
    ```sh
-   xattr -dr com.apple.quarantine "/path/to/mHost.app"
+   hdiutil attach mhost-*-arm64.dmg
+   ls /Volumes                                   # 卷名默认取 mygo.json 的 name（这里是 mHost）
+   cp "/Volumes/mHost/mHost.app" /tmp/mHost.app
+   hdiutil detach "/Volumes/mHost"
+   ```
+3. 自签名应用首次运行需移除隔离属性：
+   ```sh
+   xattr -dr com.apple.quarantine "/tmp/mHost.app"
    ```
 
 ## 启动与数据兼容

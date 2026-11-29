@@ -95,11 +95,21 @@ go run ./cmd/storage-probe -root fixtures/storage/mixed-invalid
 
 ## 运行测试构建
 
-Alpha 构建产物用于 M 系列 Mac 真机验证。从 GitHub Actions 下载 `mhost-alpha-darwin-arm64` artifact 后，需要在“隐私与安全性”中显式允许打开，或仅对测试包移除 quarantine 属性：
+Alpha 构建产物用于 M 系列 Mac 真机验证。artifact 里是 `.dmg`、`SHA256SUMS` 与构建元数据（不含裸 `.app`：artifact 打包不保留可执行位，解压出来的 app 跑不起来）。先挂载 DMG 把 app 取出，再在“隐私与安全性”中显式允许打开，或仅对测试包移除 quarantine 属性：
 
 ```sh
-xattr -dr com.apple.quarantine "/path/to/mHost.app"
+# 挂载 DMG，取出 app。卷名默认取 mygo.json 的 name（这里是 mHost），挂载后用
+# ls /Volumes 确认
+hdiutil attach mhost-*-arm64.dmg
+ls /Volumes
+cp "/Volumes/mHost/mHost.app" /tmp/
+hdiutil detach "/Volumes/mHost"
+
+# 移除隔离属性
+xattr -dr com.apple.quarantine "/tmp/mHost.app"
 ```
+
+发布版本的 app 在对应 Release 的 `mHost.app.zip` 里，解压即可用。
 
 ad-hoc 签名不代表通过 Apple 公证，Gatekeeper 提示属于预期行为，不以 `spctl` 通过作为验收条件。
 

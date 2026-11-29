@@ -101,13 +101,75 @@ make build-darwin-arm64
 make package-darwin    # = build-darwin-arm64 + verify-darwin-arm64
 ```
 
-`verify-darwin-arm64.sh` 会依次校验：`.app` 与包内 proxy 均为 arm64（lipo）、ad-hoc 签名有效（`codesign --verify --strict`）、proxy 包内自检通过（`mhost-dns-proxy -check`）、DMG 存在，并生成 `build-metadata.txt` 和 `SHA256SUMS`。
+`verify-darwin-arm64.sh` 校验两份产物，缺一不可：
+
+**构建目录里的 `mHost.app`**
+
+- 主程序与包内 proxy 均为 arm64（`lipo -archs`）
+- ad-hoc 签名有效（`codesign --verify --strict`；app 另加 `--deep`，包内 proxy 是嵌套代码，不递归验的话它自己坏了也发现不了）
+- proxy 包内自检通过（`mhost-dns-proxy -check`）
+- `Info.plist` 的 `CFBundleShortVersionString` 与 `mygo.json` 的 `version` 一致——mygo 是把这份配置写进 Info.plist 的，对不上说明产物不是这份配置打出来的
+
+**`*.dmg` 镜像**（用户真正下载的东西）
+
+- 挂载 DMG，把里面的 app 取出来，**再走一遍上面那整套检查**
+- 镜像里 app 的版本要与构建目录里的一致，否则发出去的是另一个版本的包
+
+DMG 以往只查了文件在不在，里面装的是不是好包完全没验。现在镜像里的 app 架构不对、签名坏了、版本跟本次构建对不上，都会在 CI 就被拦下。
+
+挑哪个 DMG：优先挑文件名带版本的（mygo 的命名是 `<slug>-<version>-<arch>.dmg`）；但文件名是 mygo 的约定而不是本仓库的约定，所以目录里只有一个 `.dmg` 时就用它，靠挂载后比对版本确认是不是这次的产物；多个又都匹配不上版本才算歧义，直接失败。
+
+校验通过后生成 `build-metadata.txt`（commit、tag、应用版本、Go/MyGo 版本、runner 架构、产物文件名）和 `SHA256SUMS`（DMG 校验和）。下游的 `scripts/publish-release.sh` 按 metadata 里记的文件名取产物，不再各自猜路径。
+
+> `build-metadata.txt` 里的 `commit` 取 checkout 后的 `HEAD`，不是 `GITHUB_SHA`：手动触发（`workflow_dispatch`）时 `GITHUB_SHA` 是触发分支的 commit，不是 tag 指向的 commit，记下来会指错构建。
 
 macOS 首次运行时需在「系统设置 → 隐私与安全性」放行自签名应用。
 
 ### 从 CI 获取正式产物
 
-master 或 PR 的 macOS CI（`.github/workflows/phase-2.yml`）会自动产出并上传 artifact，包含 `.app`、`.dmg`、`build-metadata.txt`、`SHA256SUMS`，可作为本地构建的对照基线。
+master 或 PR 的 macOS CI（`.github/workflows/phase-2.yml`）会自动产出并上传 artifact，包含 `.dmg`、`build-metadata.txt`、`SHA256SUMS`，可作为本地构建的对照基线。
+
+artifact 里不放裸 `.app`：artifact 打包不保留符号链接与可执行位，解压出来的 `.app` 跑不起来，容易被误判成构建坏了。要拿可直接运行的 app 包，用 Release 里的 `mHost.app.zip`（`ditto` 打的，权限位与符号链接都在）。
+
+## 发布一个版本
+
+打 `v*` tag 会触发 `Release` 工作流（`.github/workflows/release.yml`）：在 macOS Apple silicon runner 上打包，产出 `.app` / `.dmg`，并挂到该 tag 的 GitHub Release 上。
+
+```sh
+git tag -a v0.1 -m "Release v0.1"
+git push origin v0.1
+```
+
+工作流跑完，Release 处于 **draft** 状态，资产包括 `.dmg`、`mHost.app.zip`、`SHA256SUMS`、`build-metadata.txt`。产物是 ad-hoc 自签名、未公证的 Alpha，要按 [phase-3 真机验证清单](phase-3/alpha-verification.md) 在 M 系列 Mac 上验证通过，再在 GitHub 上手动发布这个 draft。
+
+已经打出去的 tag 不会因为工作流后来才加上而自动补发。这种情况用工作流的手动触发补发：在 Actions 页选 `Release` → Run workflow → 填入 tag（例如 `v0.1`）。手动触发时工作流仍按 tag 检出代码，产物与 tag 指向的提交一致。
+
+### 三个工作流各管一段
+
+| 工作流 | 触发 | 跑在哪 | 内容 |
+| --- | --- | --- | --- |
+| `CI`（`ci.yml`） | push master / PR | ubuntu | 格式、vet、单测、竞态、交叉编译 |
+| `Alpha packaging`（`phase-2.yml`） | push master / PR | macOS | 打包 `.app` / DMG + 校验（含挂载 DMG 验镜像内容），上传 artifact |
+| `Release`（`release.yml`） | push `v*` tag | macOS | 打包 + 校验 + 创建 draft Release |
+
+tag 的发布路径只在 `release.yml` 里，`phase-2.yml` 不监听 tag——否则同一个 tag 会打两次包，白白吃掉 macOS 分钟。
+
+### 本地演练发布
+
+`scripts/publish-release.sh` 是发布工作流里的那两步，可以本地单独跑：
+
+```sh
+make package-darwin                              # 先在 macOS 上产出 .app + DMG
+scripts/publish-release.sh prepare v0.1          # 压缩 .app、重算 SHA256SUMS、生成说明
+scripts/publish-release.sh prepare v0.1 --dry-run
+scripts/publish-release.sh publish v0.1 --dry-run
+```
+
+`publish` 需要 `GH_TOKEN` 或 `GITHUB_TOKEN`，并且是幂等的：Release 已存在时覆盖同名 asset，不会因为重跑工作流而失败。
+
+### tag 版本与应用包版本不是一回事
+
+`mygo.json` 的 `version` 是应用包自身的版本（`CFBundleShortVersionString`），由应用自己显示；tag 是发布线的版本号。两者当前不一致（tag `v0.1` 对应应用包版本 `0.3.0-alpha`），Release 说明里两者都写清楚。调整其中一方时要同步另一方，否则下载到的文件名和 Release 标题会对不上。
 
 ## PR 会自动跑什么
 
@@ -116,7 +178,7 @@ master 或 PR 的 macOS CI（`.github/workflows/phase-2.yml`）会自动产出�
 | 工作流 | 跑在哪 | 内容 |
 | --- | --- | --- |
 | `CI`（`ci.yml`） | ubuntu | `gofmt` 格式门禁、`go vet`、单元测试 + 覆盖率、`go test -race` 竞态检测、`go build`、darwin/arm64 交叉编译 + vet |
-| `Alpha packaging`（`phase-2.yml`） | macOS | 打包 `.app` / DMG、签名、包内校验 |
+| `Alpha packaging`（`phase-2.yml`） | macOS | 打包 `.app` / DMG、签名、包内校验（DMG 镜像内容也校验） |
 | `AI Code Review`（`ai-review.yml`） | ubuntu | 以 `gevinyu` 身份在 PR 上发一条 AI 审查意见 |
 
 ### AI 审查的性质

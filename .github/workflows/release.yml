@@ -1,0 +1,90 @@
+# Release 流水线：`v*` tag push 时，在 macOS Apple silicon runner 上打包，
+# 并把产物挂到该 tag 的 GitHub Release 上。
+#
+# 职责边界：gofmt / go vet / go test 由 ci.yml 负责（ubuntu runner）；
+# phase-2.yml 负责 PR 与 master 上的 Alpha 打包演练。tag 的发布路径只在本
+# 文件里，避免同一个 tag 触发两次 macOS 打包，白白吃掉 macOS 分钟。
+#
+# 设计沿用源项目（igevin/mHost）的 release.yml：tag 触发 + macOS runner +
+# draft release。Release 建为 draft，是因为本项目的产物是 ad-hoc 自签名、
+# 未公证的 Alpha，要先在 M 系列 Mac 真机验证（docs/phase-3/alpha-verification.md）
+# 再由人手动发布。
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  # 手动补发：某个 v* tag 已经在打 tag 的当时没有触发工作流（比如工作流
+  # 是之后才加的），或者需要重跑一次发布时，用它指定 tag 重新发布。
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的 tag，例如 v0.1'
+        required: true
+        type: string
+
+# 创建 Release 与上传 asset 需要 contents: write。
+# 显式声明，覆盖仓库级的默认 token 权限设置。
+permissions:
+  contents: write
+
+# 同一个 tag 重跑时不并发：并发会导致两个 job 抢同一个 Release。
+# push 与手动触发都要落到同一个 group 上，否则同一个 tag 的两条触发路径
+# 会各跑一个 job，同时操作同一个 Release。
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release darwin/arm64
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      # push 时是触发事件的 tag，手动触发时是输入的 tag
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      # 显式按 tag 检出：手动触发时默认检出的是分支，产物就会跟 tag 对不上
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify Apple silicon runner
+        run: test "$(uname -m)" = arm64
+
+      - name: Build arm64 app and DNS proxy
+        run: ./scripts/build-darwin-arm64.sh
+
+      - name: Verify packaged app
+        run: ./scripts/verify-darwin-arm64.sh
+
+      # 先准备资产再发布：发布失败时这一步已经把产物留成 workflow artifact，
+      # 至少还能手工取回。
+      - name: Prepare release assets
+        run: ./scripts/publish-release.sh prepare "$RELEASE_TAG"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: mhost-release-${{ env.RELEASE_TAG }}-darwin-arm64
+          # 不放裸 .app：artifact 打包不保留符号链接与可执行位，解压出来的
+          # .app 跑不起来，容易被误判成构建坏了。可用的副本由 mHost.app.zip
+          # 提供（ditto 打的，权限位与符号链接都在）。
+          path: |
+            build/darwin-arm64/*.app.zip
+            build/darwin-arm64/*.dmg
+            build/darwin-arm64/build-metadata.txt
+            build/darwin-arm64/SHA256SUMS
+            build/darwin-arm64/RELEASE_NOTES.md
+          if-no-files-found: error
+
+      - name: Publish draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/publish-release.sh publish "$RELEASE_TAG"

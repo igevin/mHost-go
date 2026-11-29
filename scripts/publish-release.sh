@@ -1,0 +1,330 @@
+#!/usr/bin/env bash
+# 发布 mHost 的 GitHub Release。
+#
+# CI（.github/workflows/release.yml）在 `v*` tag push 时分两步调用本脚本：
+#   prepare  把 build/darwin-arm64 的产物整理成可上传的 asset 集合，
+#            并生成 RELEASE_NOTES.md；
+#   publish  读取 RELEASE_NOTES.md，创建或更新该 tag 的 draft Release。
+# 拆成两步，是为了让 workflow 在发布失败时仍然能上传 workflow artifact，
+# 至少留下可手工取回的构建产物。
+#
+# Release 建为 draft：本项目的产物是 ad-hoc 自签名、未公证的 Alpha，
+# 按 docs/phase-3/alpha-verification.md 的流程要先在 M 系列 Mac 真机验证，
+# 再由人手动发布。源项目（igevin/mHost）的 release.yml 同样用 draft。
+#
+# 幂等：Release 已存在时覆盖同名 asset，不会因为重跑 workflow 而失败。
+#
+# 用法：
+#   scripts/publish-release.sh prepare v0.1
+#   scripts/publish-release.sh publish v0.1
+#   scripts/publish-release.sh prepare v0.1 --dry-run   # 只本地演练，不碰 GitHub
+
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+
+output="$root/build/darwin-arm64"
+notes_file="$output/RELEASE_NOTES.md"
+
+die() {
+  printf 'publish-release: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat >&2 <<'EOF'
+用法:
+  scripts/publish-release.sh prepare <tag> [--dry-run]
+  scripts/publish-release.sh publish <tag> [--dry-run]
+
+  prepare  整理产物：压缩 .app、重算 SHA256SUMS、生成 RELEASE_NOTES.md
+  publish  创建或更新该 tag 的 draft Release，并上传 asset
+EOF
+  exit 2
+}
+
+# 读取 build-metadata.txt 里的一个字段
+read_meta() {
+  sed -n "s/^$1=//p" "$output/build-metadata.txt" 2>/dev/null | head -n 1 || true
+}
+
+# 定位本次构建的产物路径。找不到就输出空并正常返回，由调用处的 die 报错——
+# 这里返回非 0 的话，set -e 会让脚本带着裸 exit 1 结束，die 的提示打不出来。
+#
+# build-metadata.txt 里记的是 verify 脚本实际校验过的文件名，比在目录里
+# find 任意一个同名文件可靠。
+resolve_artifact() {
+  local kind="$1" name
+  case "$kind" in
+    app)
+      name=$(read_meta app)
+      if [ -n "$name" ] && [ -d "$output/$name" ]; then
+        printf '%s' "$output/$name"
+      elif [ -d "$output/mHost.app" ]; then
+        printf '%s' "$output/mHost.app"
+      fi
+      ;;
+    dmg)
+      name=$(read_meta dmg)
+      if [ -n "$name" ] && [ -f "$output/$name" ]; then
+        printf '%s' "$output/$name"
+      else
+        find "$output" -maxdepth 1 -name '*.dmg' -type f -print -quit
+      fi
+      ;;
+  esac
+  return 0
+}
+
+# 计算 SHA-256：macOS 自带 shasum，Linux 只有 sha256sum，两者输出格式一致
+sha256_of() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$@"
+  else
+    sha256sum "$@"
+  fi
+}
+
+# 把 .app 打成 zip：Release 的 asset 必须是单个文件，而 .app 是目录包。
+# ditto 是 macOS 上唯一能正确保留符号链接与权限位的打包方式。
+zip_app() {
+  local app="$1" zip_path="$2"
+  rm -f "$zip_path"
+  if command -v ditto >/dev/null 2>&1; then
+    ditto -c -k --sequesterRsrc --keepParent "$app" "$zip_path"
+  else
+    # 非 macOS：zip 保留不了资源分支、符号链接与权限位，解压出来的 .app
+    # 在 macOS 上跑不起来。这个分支只用于本地演练发布流程，不要拿它发版。
+    printf '警告：非 macOS 环境用 zip 兜底，产物丢失权限位与符号链接，仅供本地演练\n' >&2
+    (cd "$output" && zip -qry "$(basename "$zip_path")" "$(basename "$app")")
+  fi
+}
+
+cmd_prepare() {
+  local tag="$1" dry_run="$2"
+
+  [ -d "$output" ] || die "找不到构建目录 ${output}，请先运行 scripts/build-darwin-arm64.sh"
+  [ -f "$output/build-metadata.txt" ] ||
+    die "缺少 build-metadata.txt，请先运行 scripts/verify-darwin-arm64.sh"
+
+  local app
+  app=$(resolve_artifact app)
+  [ -n "$app" ] && [ -d "$app" ] || die "缺少应用包 mHost.app"
+
+  local dmg
+  dmg=$(resolve_artifact dmg)
+  [ -n "$dmg" ] && [ -f "$dmg" ] || die "找不到 .dmg 安装镜像"
+
+  local zip_path="$output/mHost.app.zip"
+  zip_app "$app" "$zip_path"
+  [ -f "$zip_path" ] || die "压缩 $zip_path 失败"
+
+  # 校验和覆盖本次要上传的全部二进制产物（verify 脚本原本只覆盖 DMG）
+  (
+    cd "$output"
+    sha256_of "$(basename "$dmg")" "$(basename "$zip_path")" >SHA256SUMS
+  )
+
+  local commit runner_arch go_version mygo_version
+  commit=$(read_meta commit)
+  runner_arch=$(read_meta runner_arch)
+  go_version=$(read_meta go_version)
+  mygo_version=$(read_meta mygo_version)
+
+  # 应用包自身的版本由 verify 脚本校验过，记在 build-metadata.txt 里，
+  # 直接取，不用再解一遍 mygo.json。它与 tag 的发布线不一定相同，Release
+  # 说明里两者都写清楚。
+  local app_version
+  app_version=$(read_meta app_version)
+  [ -n "$app_version" ] || app_version="未知"
+
+  cat >"$notes_file" <<EOF
+## mHost ${tag}（darwin/arm64）
+
+由 tag \`$tag\` 触发，在 macOS Apple silicon runner 上构建。
+
+### 产物
+
+| 文件 | 说明 |
+| --- | --- |
+| \`$(basename "$dmg")\` | 安装镜像，Apple silicon（arm64） |
+| \`mHost.app.zip\` | 应用包，免挂载 DMG 直接解压 |
+| \`SHA256SUMS\` | 上面两个二进制的 SHA-256 校验和 |
+| \`build-metadata.txt\` | 构建元数据（commit、Go/MyGo 版本、runner 架构） |
+
+### 安装
+
+1. 下载 \`$(basename "$dmg")\`。
+2. 双击挂载，把 \`mHost.app\` 拖到 \`Applications\`。
+3. 首次启动：应用是 ad-hoc 自签名、未经过 Apple 公证，Gatekeeper 会拦截。
+   选「右键 → 打开」，或执行：
+
+   \`\`\`bash
+   xattr -dr com.apple.quarantine /Applications/mHost.app
+   \`\`\`
+
+### 校验
+
+\`\`\`bash
+shasum -a 256 -c SHA256SUMS
+\`\`\`
+
+### 构建信息
+
+- tag：\`$tag\`
+- commit：\`${commit:-未知}\`
+- 应用包版本（mygo.json）：\`$app_version\`
+- runner 架构：\`${runner_arch:-未知}\`
+- Go：\`${go_version:-未知}\`
+- MyGo：\`${mygo_version:-未知}\`
+
+> 本 Release 为 draft：产物尚未公证，需先在 M 系列 Mac 真机验证再发布。
+EOF
+
+  if [ "$dry_run" = true ]; then
+    printf 'DRY RUN: 将准备以下 asset（不访问 GitHub）\n'
+    printf '  %s\n' "$(basename "$dmg")" "mHost.app.zip" "SHA256SUMS" "build-metadata.txt"
+    printf '\n--- %s ---\n' "$notes_file"
+    cat "$notes_file"
+  else
+    printf '已准备 release 资产与说明：%s\n' "$notes_file"
+  fi
+}
+
+# 按 release id 上传 asset。同名的先删后传，等价于 gh release upload --clobber。
+upload_assets() {
+  local release_id="$1" asset name existing_id upload_url
+  shift
+
+  # asset 要传到 uploads.github.com：api.github.com 上的同名接口对未发布的
+  # Release 直接 404。upload_url 末尾带 {?name,label} 模板，要去掉。
+  upload_url=$(gh api "repos/{owner}/{repo}/releases/$release_id" --jq '.upload_url')
+  upload_url=${upload_url%%\{*}
+  [ -n "$upload_url" ] || die "拿不到 release $release_id 的 upload_url"
+
+  for asset in "$@"; do
+    name=$(basename "$asset")
+    # 名字要进 query string，只放 URL 安全的字符
+    case "$name" in
+      *[!A-Za-z0-9._-]*) die "asset 名含 URL 不安全字符：$name" ;;
+    esac
+
+    existing_id=$(gh api "repos/{owner}/{repo}/releases/$release_id/assets" --paginate \
+      --jq ".[] | select(.name == \"$name\") | .id" | head -n 1)
+    if [ -n "$existing_id" ]; then
+      gh api --method DELETE "repos/{owner}/{repo}/releases/assets/$existing_id" >/dev/null
+    fi
+    gh api --method POST "$upload_url?name=$name" \
+      -H "Content-Type: application/octet-stream" \
+      --input "$asset" >/dev/null
+  done
+}
+
+cmd_publish() {
+  local tag="$1" dry_run="$2"
+
+  [ -f "$notes_file" ] || die "缺少 ${notes_file}，请先运行 scripts/publish-release.sh prepare $tag"
+  [ -f "$output/build-metadata.txt" ] ||
+    die "缺少 build-metadata.txt，请先运行 scripts/verify-darwin-arm64.sh"
+
+  # Release 说明是 prepare 生成的，标题里的 tag 必须跟这次要发布的 tag 一致。
+  # 不一致说明 prepare 和 publish 说的不是同一个版本，发出去会是个标题写 v0.2、
+  # 正文与资产却是 v0.1 的 Release。
+  expected_head="## mHost ${tag}（darwin/arm64）"
+  actual_head=$(head -n 1 "$notes_file")
+  [ "$actual_head" = "$expected_head" ] ||
+    die "Release 说明的标题是 '$actual_head'，跟要发布的 tag '$tag' 对不上，请先用 $tag 重新 prepare"
+
+  # 构建时的 tag 也要对得上。metadata 里没有 tag（本地演练时可能没有）就不强求。
+  built_tag=$(read_meta tag)
+  if [ -n "$built_tag" ] && [ "$built_tag" != "$tag" ]; then
+    die "构建的 tag 是 ${built_tag}，要发布的是 ${tag}，产物不是这次要发的"
+  fi
+
+  local dmg
+  dmg=$(resolve_artifact dmg)
+  [ -n "$dmg" ] && [ -f "$dmg" ] || die "找不到 .dmg 安装镜像"
+
+  local assets=("$dmg" "$output/mHost.app.zip" "$output/SHA256SUMS" "$output/build-metadata.txt")
+  for asset in "${assets[@]}"; do
+    [ -f "$asset" ] || die "缺少 asset $asset"
+  done
+
+  local title="mHost $tag"
+
+  if [ "$dry_run" = true ]; then
+    printf 'DRY RUN: 将创建 draft Release %s\n' "$tag"
+    printf '  title: %s\n' "$title"
+    printf '  assets:\n'
+    printf '    %s\n' "${assets[@]}"
+    exit 0
+  fi
+
+  command -v gh >/dev/null 2>&1 || die "找不到 gh 命令"
+  if [ -z "${GH_TOKEN:-}" ] && [ -z "${GITHUB_TOKEN:-}" ]; then
+    die "需要 GH_TOKEN 或 GITHUB_TOKEN 才能发布 Release"
+  fi
+  export GH_TOKEN="${GH_TOKEN:-$GITHUB_TOKEN}"
+
+  # draft release 无法通过 releases/tags 接口查到，所以走 releases 列表接口找。
+  local release_id
+  release_id=$(gh api "repos/{owner}/{repo}/releases" --paginate \
+    --jq ".[] | select(.tag_name == \"$tag\") | .id" | head -n 1)
+
+  if [ -n "$release_id" ]; then
+    printf 'Release %s 已存在（id=%s），覆盖 asset 并更新说明\n' "$tag" "$release_id"
+    # 按 release id 传，不按 tag 查：REST 的 releases/tags 接口取不到 draft，
+    # gh 是靠 GraphQL 的 pending tag 查询绕过去的，行为多绕一层。已经有 id
+    # 就直接用它，路径确定。
+    upload_assets "$release_id" "${assets[@]}"
+    # tag_name 必须显式带上：漏掉它，GitHub 会把 draft 的 tag_name 重置成
+    # untagged-<sha>，下次再跑就按 tag 找不到这个 Release 了。
+    # 标题字段叫 name，不是 title。
+    gh api --method PATCH "repos/{owner}/{repo}/releases/$release_id" \
+      -f tag_name="$tag" -f name="$title" -f body="$(cat "$notes_file")" >/dev/null
+  else
+    printf '创建 draft Release %s\n' "$tag"
+    gh release create "$tag" --draft --title "$title" --notes-file "$notes_file" "${assets[@]}"
+  fi
+}
+
+main() {
+  local command="" tag="" dry_run=false
+  for arg in "$@"; do
+    case "$arg" in
+      --dry-run) dry_run=true ;;
+      -*) usage ;;
+      *)
+        if [ -z "$command" ]; then
+          command="$arg"
+        elif [ -z "$tag" ]; then
+          tag="$arg"
+        else
+          usage
+        fi
+        ;;
+    esac
+  done
+
+  case "$command" in
+    prepare) ;;
+    publish) ;;
+    *) usage ;;
+  esac
+  [ -n "$tag" ] || usage
+
+  # tag 会进 jq 表达式、URL 和 Release 标题，只放安全的字符。
+  # jq 表达式是拼出来的（select(.tag_name == "$tag")），tag 里带引号或管道
+  # 会把表达式撑变形，报出难懂的解析错误。
+  case "$tag" in
+    *[!A-Za-z0-9._+-]*) die "tag 含不支持的字符：$tag" ;;
+  esac
+
+  case "$command" in
+    prepare) cmd_prepare "$tag" "$dry_run" ;;
+    publish) cmd_publish "$tag" "$dry_run" ;;
+  esac
+}
+
+main "$@"
