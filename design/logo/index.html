@@ -63,12 +63,66 @@
 <body>
 
 <h1>mHost 应用图标 · 概念方向</h1>
-<p class="lede">八个方向，全部为图形隐喻，不使用字母表意。每张卡片给出大图、常用小尺寸、托盘单色版（macOS template 图标），以及这个图形在 mHost 的功能语境里代表什么。</p>
+<p class="lede">十一个方向，全部为图形隐喻，不使用字母表意。每张卡片给出大图、常用小尺寸、托盘单色版（macOS template 图标），以及这个图形在 mHost 的功能语境里代表什么。</p>
 <div class="note">
-  <b>约束</b>：已有其他 M 开头的 App，因此放弃字母/字标路线（字母标在一组 App 里会互相稀释）。全部改用概念隐喻：宿主、映射、分岔、关口。
+  <b>约束</b>：已有其他 M 开头的 App，因此放弃字母/字标路线（字母标在一组 App 里会互相稀释）。全部改用概念隐喻：宿主、映射、分岔、关口。<br><b>本轮新增</b>：对「行 / 树 / 环」三个方向做 22px 菜单栏实测，发现原版小尺寸糊掉，故各出一版加粗改进（A2 / F2 / E2）。
 </div>
 
 <div class="grid">
+<div class="card">
+    <div class="no">Concept F2 · 加粗改进</div>
+    <h3>树-实 <span style="color:#a1a1aa;font-weight:400">Tree solid</span></h3>
+    <div class="cn">F 的加粗版：连线加粗撑住小尺寸</div>
+    <div class="hero">
+      <img class="big" src="svg/app-f2-tree-solid.png">
+      <div class="sizes">
+        <figure><img src="svg/app-f2-tree-solid-128.png" width="56"><figcaption>128</figcaption></figure>
+        <figure><img src="svg/app-f2-tree-solid-32.png" width="32"><figcaption>32</figcaption></figure>
+      </div>
+    </div>
+    <div class="tray"><img src="svg/tray-f2-tree-solid.png"><span>托盘 template（单色）</span></div>
+    <p class="why"><b>实测</b>：原 F 版在 22px 菜单栏下三个节点糊成一团，
+    加粗后结构立住了。<br>
+    <b>优点</b>：DNS 树状解析的原生语言，小尺寸也读得出结构。<br>
+    <b>风险</b>：仍偏通用 DNS 工具，不专属 mHost。</p>
+  </div>
+
+  <div class="card">
+    <div class="no">Concept A2 · 加粗改进</div>
+    <h3>行-实 <span style="color:#a1a1aa;font-weight:400">Rows solid</span></h3>
+    <div class="cn">A 的加粗版：笔画加粗，激活行做满</div>
+    <div class="hero">
+      <img class="big" src="svg/app-a2-rows-solid.png">
+      <div class="sizes">
+        <figure><img src="svg/app-a2-rows-solid-128.png" width="56"><figcaption>128</figcaption></figure>
+        <figure><img src="svg/app-a2-rows-solid-32.png" width="32"><figcaption>32</figcaption></figure>
+      </div>
+    </div>
+    <div class="tray"><img src="svg/tray-a2-rows-solid.png"><span>托盘 template（单色）</span></div>
+    <p class="why"><b>实测</b>：原 A 版在 22px 下细横线退化成模糊条纹，
+    加粗后三行清晰可辨。<br>
+    <b>优点</b>：语义最贴产品本体；和现有托盘图标（三条横线）天然同源。<br>
+    <b>风险</b>：品牌辨识度仍偏低。</p>
+  </div>
+
+  <div class="card">
+    <div class="no">Concept E2 · 改造</div>
+    <h3>环-实 <span style="color:#a1a1aa;font-weight:400">Loop solid</span></h3>
+    <div class="cn">E 的改造版：去掉箭头，改成开口向上的回路</div>
+    <div class="hero">
+      <img class="big" src="svg/app-e2-loop-solid.png">
+      <div class="sizes">
+        <figure><img src="svg/app-e2-loop-solid-128.png" width="56"><figcaption>128</figcaption></figure>
+        <figure><img src="svg/app-e2-loop-solid-32.png" width="32"><figcaption>32</figcaption></figure>
+      </div>
+    </div>
+    <div class="tray"><img src="svg/tray-e2-loop-solid.png"><span>托盘 template（单色）</span></div>
+    <p class="why"><b>实测</b>：原 E 版是标准"刷新"符号，撞脸风险确实高。
+    改成开口回路后不再是刷新图形。<br>
+    <b>优点</b>：<span class="flag">推荐</span>22px 下最易辨认，绿色中心点语义清楚。<br>
+    <b>风险</b>：回路造型仍可能被读成马蹄 / 磁铁。</p>
+  </div>
+
   <div class="card">
     <div class="no">Concept G · 新</div>
     <h3>宿主 <span style="color:#a1a1aa;font-weight:400">Host</span></h3>
@@ -209,9 +263,15 @@
 <div class="scale">
   <h2>尺寸阶梯</h2>
   <div class="row"><span class="lbl">512 / 128</span>
+    <img src="svg/app-f2-tree-solid.png" width="96"><img src="svg/app-a2-rows-solid.png" width="64"><img src="svg/app-e2-loop-solid.png" width="40"><img src="svg/app-g-keys.png" width="32"><img src="svg/app-h-fork.png" width="24"><img src="svg/app-i-port.png" width="16">
+  </div>
+  <div class="row"><span class="lbl">改进前</span>
     <img src="svg/app-g-keys.png" width="96"><img src="svg/app-h-fork.png" width="64"><img src="svg/app-i-port.png" width="40"><img src="svg/app-a-rows.png" width="32"><img src="svg/app-b-redirect.png" width="24"><img src="svg/app-f-tree.png" width="16">
   </div>
   <div class="row"><span class="lbl">32 / 16</span>
+    <img src="svg/app-f2-tree-solid-32.png" width="32"><img src="svg/app-a2-rows-solid-32.png" width="24"><img src="svg/app-e2-loop-solid-32.png" width="16">
+  </div>
+  <div class="row"><span class="lbl">改进后</span>
     <img src="svg/app-g-keys-32.png" width="32"><img src="svg/app-h-fork-32.png" width="24"><img src="svg/app-i-port-32.png" width="16"><img src="svg/app-a-rows-32.png" width="16"><img src="svg/app-b-redirect-32.png" width="16"><img src="svg/app-f-tree-32.png" width="16">
   </div>
 </div>
@@ -227,6 +287,9 @@
   <h2>我的推荐</h2>
   <table>
     <tr><th>方向</th><th>品牌辨识</th><th>小尺寸存活</th><th>语义贴合</th><th>不与 M 系冲突</th><th>判断</th></tr>
+    <tr><td>E2 环-实</td><td>中高</td><td>最高</td><td>中</td><td>是</td><td>改造后不再是"刷新"，22px 最易辨认</td></tr>
+    <tr><td>F2 树-实</td><td>中</td><td>高</td><td>高</td><td>是</td><td>加粗后小尺寸成立，DNS 语言</td></tr>
+    <tr><td>A2 行-实</td><td>中</td><td>高</td><td>最高</td><td>是</td><td>语义最贴，和现有托盘图标同源</td></tr>
     <tr><td>G 宿主</td><td>高</td><td>高</td><td>高</td><td>是</td><td>最均衡的主图标候选</td></tr>
     <tr><td>I 关口</td><td>高</td><td>高</td><td>中高</td><td>是</td><td>气质最好，适合做品牌主视觉</td></tr>
     <tr><td>H 分岔</td><td>中高</td><td>高</td><td>高</td><td>是</td><td>动感好，但代理工具联想明显</td></tr>

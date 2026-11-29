@@ -15,11 +15,14 @@ chromium --headless --disable-gpu --screenshot=overview.png "file://$PWD/index.h
 `concepts.py` 里每个 `glyph_*()` 函数返回一个 SVG 片段，定义在 1024 坐标系内。
 `app_svg()` 加 macOS squircle 容器，`tray_svg()` 转成纯黑 template 图标。
 
-## 八个方向
+## 十一个方向
 
 | 代号 | 名称 | 语义 | 判断 |
 |---|---|---|---|
-| G | 宿主 Host | 主机接出一条映射，绿点 = 生效中 | 最均衡的主图标候选 |
+| E2 | 环-实 Loop solid | 开口向上的回路 + 绿色主机 | 改造后不再是"刷新"，22px 最易辨认 |
+| F2 | 树-实 Tree solid | 域名解析到多个 IP | 加粗后小尺寸成立，DNS 语言 |
+| A2 | 行-实 Rows solid | hosts 的每一行是一组映射 | 语义最贴，和现有托盘图标同源 |
+| G | 宿主 Host | 主机接出一条映射，绿点 = 生效中 | 均衡的主图标候选 |
 | I | 关口 Gateway | 一道拱门，门里亮着光 | 气质最好，适合品牌主视觉 |
 | H | 分岔 Fork | 一条线分成两条路 | 动感好，但代理工具联想明显 |
 | A | 行 Rows | hosts 的每一行是一组映射 | 语义最贴，像通用列表图标 |
@@ -28,10 +31,31 @@ chromium --headless --disable-gpu --screenshot=overview.png "file://$PWD/index.h
 | E | 环 Loop | Apply/Rollback 是同一个循环 | 几何最干净，撞脸风险大 |
 | C | 双槽 Switch | 两个 profile 之间切换 | 命中核心动作，32px 糊 |
 
+## 22px 菜单栏实测
+
+原始版本在 macOS 菜单栏实际尺寸（22px）下扫测，结果：
+
+- **F 树**：三个节点糊成一团，细连线完全消失 → 加粗成 F2 后结构立住。
+- **A 行**：细横线退化成模糊条纹 → 加粗成 A2 后三行清晰可辨。
+- **E 环**：缺口和箭头糊住，且整体就是标准"刷新"符号 → 改造为 E2，
+  去掉箭头、改成开口向上的回路 + 绿色中心点。
+- **C 双槽**：仍然不可用（方块与箭头互相粘连）。
+
+复现：
+
+```bash
+for f in svg/tray-*.svg; do n=$(basename "$f" .svg); rsvg-convert -w 22 -h 22 "$f" -o "/tmp/$n.png"; done
+montage /tmp/tray-*.png -tile 8x1 -geometry +10+10 -background '#d4d4d8' -filter point -resize 600% /tmp/sweep.png
+```
+
 ## 落地约束
 
 - **应用图标**：mygo 从 `resources/icon.png` 自动取图标并转 `.icns`（`pngToICNS` 出 ic11/ic12/ic07/ic13/ic08/ic14/ic09/ic10）。
   源图给 1024×1024 即可，其余尺寸由 mygo 缩放。
+- **圆角要自己画**：Apple 现在推荐"方形无圆角、系统自己遮罩"，但那是 Icon Composer /
+  asset catalog 路线。mHost-go 走 mygo 的 `pngToICNS` → `.icns` 路线，系统不遮罩，
+  必须自带圆角（mygo 自己的默认图标 `cmd/mygo/init.go:296` 就是内嵌圆角画的）。
+  所以设计稿用 1024 画布 + 824 宽的 squircle 容器 + 四周 100px 留白。
 - **托盘图标**：`internal/desktop/icon.go` 现在是代码里画的 PNG，`IconIsTemplate: true`。
   macOS template 图标必须是纯黑 + alpha，系统自己反色适配明暗菜单栏。当前三条横线要换掉。
 - **尺寸**：Finder 图标最小渲染到 16px；菜单栏托盘实际只有 18pt 左右，带描边或细节的方案在小尺寸会糊成一团。

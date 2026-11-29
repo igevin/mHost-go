@@ -85,6 +85,18 @@ def arrow_right(x, y, size=52, fill=WHITE, stroke=26):
     )
 
 
+def arrow_chevron(x, y, size=52, fill=WHITE):
+    """收窄的箭羽形箭头：根部窄、尖端张开，与粗环身衔接更自然。
+
+    通用三角形箭头的根部太宽，和圆环末端拼起来会出现豁口。
+    """
+    return (
+        f'<path d="M {x - size * 1.5:.1f} {y - size * 0.95:.1f} '
+        f'L {x:.1f} {y:.1f} '
+        f'L {x - size * 1.5:.1f} {y + size * 0.95:.1f} Z" fill="{fill}"/>'
+    )
+
+
 # ---------------------------------------------------------------- 概念定义
 
 def glyph_rows():
@@ -191,6 +203,56 @@ def glyph_tree():
     return "\n  ".join(parts)
 
 
+def glyph_tree_solid():
+    """F2「树-实」：把树的连线加粗、节点做实心，撑住小尺寸。
+
+    22px 下原来的细线版本会糊成一团，这一版加粗到能在菜单栏读出结构。
+    根节点与主干留出空隙，避免连成一根钉子。
+    """
+    parts = [
+        '<path d="M 512 348 L 512 440 M 316 554 L 708 554 M 316 554 L 316 638 M 708 554 L 708 638" '
+        'stroke="%s" stroke-width="68" fill="none" stroke-linecap="round"/>' % WHITE,
+        '<circle cx="512" cy="248" r="82" fill="%s"/>' % WHITE,
+        '<circle cx="316" cy="718" r="82" fill="%s"/>' % WHITE,
+        '<circle cx="708" cy="718" r="82" fill="rgba(255,255,255,0.45)"/>',
+    ]
+    return "\n  ".join(parts)
+
+
+def glyph_rows_solid():
+    """A2「行-实」：把行加粗，激活行做满，给列表形态加辨识度。
+
+    原版细横线在 22px 下会退化成模糊条纹，这一版笔画加粗。
+    """
+    parts = []
+    rows = [(326, 632, False), (512, 800, True), (698, 560, False)]
+    for y, end, active in rows:
+        bar_fill = WHITE if active else "rgba(255,255,255,0.5)"
+        dot_fill = GREEN if active else "rgba(255,255,255,0.5)"
+        parts.append(f'<circle cx="252" cy="{y}" r="48" fill="{dot_fill}"/>')
+        parts.append(
+            f'<rect x="348" y="{y - 34}" width="{end - 348}" height="68" rx="34" fill="{bar_fill}"/>'
+        )
+    return "\n  ".join(parts)
+
+
+def glyph_loop_solid():
+    """E2「环-实」：开口朝上的回路 + 中心被管理的主机。
+
+    原来的整圆+三角箭头太像系统"刷新"符号。这一版用显式三次曲线
+    画一段开口向上的回路，不依赖 SVG 弧线标志（方向容易搞反）。
+    回路收窄以免读成马蹄，中心点用绿色标出"当前管理的那台主机"。
+    """
+    parts = [
+        '<path d="M 322 296 L 322 512 '
+        'C 322 664 404 760 512 760 '
+        'C 620 760 702 664 702 512 L 702 296" '
+        'stroke="%s" stroke-width="96" fill="none" stroke-linecap="round"/>' % WHITE,
+        '<circle cx="512" cy="506" r="84" fill="%s"/>' % GREEN,
+    ]
+    return "\n  ".join(parts)
+
+
 def glyph_host():
     """G「宿主」：一台主机接出一条映射，当前生效的那条被点亮。
 
@@ -241,10 +303,13 @@ def glyph_port():
 
 CONCEPTS = {
     "a-rows": ("A 行 / Rows", glyph_rows),
+    "a2-rows-solid": ("A2 行-实 / Rows solid", glyph_rows_solid),
     "b-redirect": ("B 指路 / Redirect", glyph_redirect),
     "c-switch": ("C 双槽 / Switch", glyph_switch),
     "e-loop": ("E 环 / Loop", glyph_loop),
+    "e2-loop-solid": ("E2 环-实 / Loop solid", glyph_loop_solid),
     "f-tree": ("F 树 / Tree", glyph_tree),
+    "f2-tree-solid": ("F2 树-实 / Tree solid", glyph_tree_solid),
     "g-keys": ("G 宿主 / Host", glyph_host),
     "h-fork": ("H 分岔 / Fork", glyph_fork),
     "i-port": ("I 端口 / Port", glyph_port),
