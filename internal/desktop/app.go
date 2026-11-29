@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"log"
 	"sync"
 	"sync/atomic"
 
@@ -126,6 +127,12 @@ func (a *App) ready() {
 	title := "mHost"
 	if titled, ok := a.Model.(TitledModel); ok {
 		title = titled.Title()
+	}
+	// Dock 图标：打包后的 .app 由 Info.plist 提供，但 `go run` 与 dlv 调试
+	// 跑的是裸可执行文件，不在 bundle 里，Dock 只能显示通用占位图。
+	// 这里显式设一次，三种启动方式的 Dock 图标就一致了。
+	if err := mygo.App.Dock.SetIcon(dockIcon()); err != nil {
+		log.Printf("mHost: 设置 Dock 图标失败: %v", err)
 	}
 	a.window = mygo.NewWindow(mygo.WindowOptions{
 		Title:   title,

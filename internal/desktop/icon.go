@@ -20,3 +20,18 @@ var trayIconPNG []byte
 func trayIcon() []byte {
 	return trayIconPNG
 }
+
+// dockIconPNG 是 mHost 的 Dock 图标：与应用图标同源的彩色版本。
+//
+// 打包后的 .app 由 Info.plist 的 CFBundleIconFile 提供图标；但 `go run`
+// 或 dlv 调试跑的是裸可执行文件，不在 bundle 里，Dock 无从取图标，
+// 只能显示通用占位图。启动时用 setApplicationIconImage: 设一次，
+// 三种启动方式（go run / dlv / 打包后的 .app）就都一致了。
+//
+//go:embed assets/dock-icon.png
+var dockIconPNG []byte
+
+// dockIcon 返回 Dock 图标的 PNG 字节。
+func dockIcon() []byte {
+	return dockIconPNG
+}

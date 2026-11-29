@@ -12,22 +12,46 @@
 |---|---|
 | `resources/icon.png` | 1024×1024 应用图标。mygo 自动识别并转 `.icns` |
 | `resources/AppIcon.icns` | 手工封装的多尺寸 icns（13 个条目），`mygo.json` 的 `macos.icon` 指向它 |
+| `internal/desktop/assets/dock-icon.png` | Dock 图标，512×512 彩色，启动时运行时设置 |
 | `internal/desktop/assets/tray-icon.png` | 菜单栏 template 图标，44×44 纯黑 + alpha |
 | `design/logo/png/` | 终选各尺寸 PNG（16/32/64/128/256/512/1024）与托盘 44px |
 
-### 两份图标资源的关系
+### 三份图标资源的关系
 
-`icon.png` 是**唯一真相**，`AppIcon.icns` 由它生成 —— `build_assets.py` 在同一次运行里
-先渲染 1024 主图，再把同一张图缩放成各尺寸打包成 icns，所以两者不会漂移。
+`icon.png` 是**唯一真相**，其余两份由它生成 —— `build_assets.py` 在同一次运行里
+先渲染主图，再把同一张图缩放成各尺寸打包成 icns、再渲染一份 512 的 Dock 图标，
+所以三者不会漂移。
 
-为什么两份都留：mygo 自己的 `pngToICNS` 只产出 8 个条目（ic11/ic12/ic07/ic13/ic08/
-ic14/ic09/ic10），**没有 16×16**（无 ic04/ic05/icp4/icp5/icp6），且缩放用的是
-自己的 box 滤波。手写的 icns 条目更全、缩放质量更好，所以 `macos.icon` 指向它；
-`icon.png` 则留给 Windows / Linux 的图标（mygo 从 `c.Icon` 取）。
+为什么三份都留：
+
+- **`AppIcon.icns`** —— mygo 自己的 `pngToICNS` 只产出 8 个条目（ic11/ic12/ic07/
+  ic13/ic08/ic14/ic09/ic10），**没有 16×16**（无 ic04/ic05/icp4/icp5/icp6），
+  且缩放用的是自己的 box 滤波。手写的 icns 条目更全、缩放质量更好，
+  所以 `macos.icon` 指向它。
+- **`icon.png`** —— 留给 Windows / Linux 的图标（mygo 从 `c.Icon` 取）。
+- **`dock-icon.png`** —— 见下。
 
 确认 `macos.icon` 生效的办法：产物 `Contents/Resources/AppIcon.icns` 与
 `resources/AppIcon.icns` 的 md5 相同即说明用的是我们这份；若走 mygo 自动路径，
 条目数会是 8 而不是 13。
+
+### Dock 图标为什么要在运行时设
+
+打包后的 `.app` 由 `Info.plist` 的 `CFBundleIconFile` 提供 Dock 图标。
+但 `make run`（`go run ./cmd/mhost`）和 `make debug-mhost`（dlv）跑的是
+**裸可执行文件**，不在 bundle 里，Dock 无从取图标，只能显示通用占位图。
+
+所以 `internal/desktop/app.go` 在应用就绪时显式设一次：
+
+```go
+mygo.App.Dock.SetIcon(dockIcon())
+```
+
+这样三种启动方式（`go run` / dlv / 打包后的 `.app`）的 Dock 图标一致。
+
+`internal/desktop/icon_test.go` 里有一条护栏：Dock 图标必须与
+`design/logo/png/icon-512.png` **逐字节一致**（两者都是同一张主图的 512 版渲染）。
+改了设计只更新其中一份，测试就会失败并提示重跑 `build_assets.py`。
 
 ### `resourcesExclude` 必须加
 
@@ -155,6 +179,9 @@ magick $(ls /tmp/tray-*.png) +append -background '#d4d4d8' -alpha remove -alpha 
   `IconIsTemplate: true`（`internal/desktop/app.go:154`）。
 - **托盘图标的尺寸**：mygo 把 NSImage 高度固定成 18pt，所以源图给 44px ——
   Retina 上是 44 → 36 设备像素的有采样缩放，比 32px 更经得起看。
+- **Dock 图标**：`.app` bundle 走 `Info.plist`，裸可执行文件走运行时的
+  `setApplicationIconImage:`。两份都得有，否则 `make run` 时 Dock 是通用占位图。
+  Dock 在 Retina 上是 128pt @2x = 256px，源图给 512px 留余量。
 - **绿色**：`#22c55e` 取自 UI 的 `theme.Success`，和「Active profile」状态点同源，语义一致。
   托盘 template 版必须全单色（`tray_svg()` 会把绿色一并转黑），彩色只用于应用图标。
 - **icns 是手写的**：本机没有 macOS 的 `iconutil` / `sips`，
