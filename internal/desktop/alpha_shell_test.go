@@ -418,7 +418,7 @@ func newRealSvcOnly(t *testing.T) *hostssvc.Service {
 func TestAlphaSnapshotsPageLoads(t *testing.T) {
 	svc, root := newRealHostsService(t, "127.0.0.1 a.com\n")
 	// alphaboot 在真实启动时会写 v2 manifest；测试补齐该前提
-	manifest := `{"version":2,"app_version":"0.3.0-alpha","updated_at":"2026-11-01T00:00:00Z","dns_enabled":false,"original_dns":{"kind":"dhcp_empty"}}`
+	manifest := `{"version":2,"app_version":"0.1.0-alpha","updated_at":"2026-11-01T00:00:00Z","dns_enabled":false,"original_dns":{"kind":"dhcp_empty"}}`
 	if err := os.WriteFile(filepath.Join(root, "manifest.json"), []byte(manifest), 0o600); err != nil {
 		t.Fatalf("write manifest: %v", err)
 	}

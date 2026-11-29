@@ -169,7 +169,9 @@ scripts/publish-release.sh publish v0.1 --dry-run
 
 ### tag 版本与应用包版本不是一回事
 
-`mygo.json` 的 `version` 是应用包自身的版本（`CFBundleShortVersionString`），由应用自己显示；tag 是发布线的版本号。两者当前不一致（tag `v0.1` 对应应用包版本 `0.3.0-alpha`），Release 说明里两者都写清楚。调整其中一方时要同步另一方，否则下载到的文件名和 Release 标题会对不上。
+应用版本只有一个来源：仓库根目录的 `mygo.json` 的 `version`。它同时决定打包出来的 `CFBundleShortVersionString`、DMG 文件名与应用运行时显示的版本；Go 侧的常量在 `internal/app/version`，并有测试盯着它跟 `mygo.json` 不漂移。
+
+发版时用同一个版本号打 tag（如 `v0.1.0-alpha` 对应应用版本 `0.1.0-alpha`），这样 Release 标题、下载到的文件名、应用显示的版本三者完全一致。改版本要同时改 `mygo.json` 和 `internal/app/version` 的常量，测试会拦住只改一处的情况。
 
 ## PR 会自动跑什么
 

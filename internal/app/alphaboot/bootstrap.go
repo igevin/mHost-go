@@ -12,6 +12,7 @@ import (
 
 	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/app/hostssvc"
+	"github.com/igevin/mHost-go/internal/app/version"
 	"github.com/igevin/mHost-go/internal/storage"
 )
 
@@ -102,7 +103,7 @@ func Prepare(ctx context.Context, opts Options) (*Result, error) {
 			// 全新安装：写出最小 v2 manifest，让存储扫描/快照页可用
 			manifest := storage.Manifest{
 				Version:     2,
-				AppVersion:  "0.3.0-alpha",
+				AppVersion:  version.Version,
 				UpdatedAt:   time.Now().UTC(),
 				DNSEnabled:  boolPtr(false),
 				OriginalDNS: &storage.OriginalDNS{Kind: storage.OriginalDNSDHCPEmpty},

@@ -2,7 +2,7 @@
   "name": "mHost",
   "slug": "mhost",
   "identifier": "com.github.igevin.mhost",
-  "version": "0.3.0-alpha",
+  "version": "0.1.0-alpha",
   "main": "./cmd/mhost",
   "out": "build",
   "macos": {

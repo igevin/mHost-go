@@ -8,6 +8,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/igevin/mHost-go/internal/app/alphaboot"
 	"github.com/igevin/mHost-go/internal/app/demo"
+	"github.com/igevin/mHost-go/internal/app/version"
 	"github.com/igevin/mHost-go/internal/desktop"
 	"github.com/igevin/mHost-go/internal/storage"
 )
@@ -20,7 +21,7 @@ import (
 //   - MHOST_DATA_DIR / MHOST_HOSTS_PATH：覆盖数据目录与系统 hosts 路径（测试/开发）
 func main() {
 	mygo.App.SetName("mHost")
-	mygo.App.SetVersion("0.3.0-alpha")
+	mygo.App.SetVersion(version.Version)
 
 	var model desktop.AppModel
 	switch os.Getenv("MHOST_WORKBENCH") {
