@@ -286,6 +286,13 @@ main() {
   esac
   [ -n "$tag" ] || usage
 
+  # tag 会进 jq 表达式、URL 和 Release 标题，只放安全的字符。
+  # jq 表达式是拼出来的（select(.tag_name == "$tag")），tag 里带引号或管道
+  # 会把表达式撑变形，报出难懂的解析错误。
+  case "$tag" in
+    *[!A-Za-z0-9._+-]*) die "tag 含不支持的字符：$tag" ;;
+  esac
+
   case "$command" in
     prepare) cmd_prepare "$tag" "$dry_run" ;;
     publish) cmd_publish "$tag" "$dry_run" ;;

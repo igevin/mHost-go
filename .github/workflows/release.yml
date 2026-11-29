@@ -30,8 +30,10 @@ permissions:
   contents: write
 
 # 同一个 tag 重跑时不并发：并发会导致两个 job 抢同一个 Release。
+# push 与手动触发都要落到同一个 group 上，否则同一个 tag 的两条触发路径
+# 会各跑一个 job，同时操作同一个 Release。
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
