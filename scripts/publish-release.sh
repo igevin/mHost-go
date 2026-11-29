@@ -219,6 +219,20 @@ cmd_publish() {
   [ -f "$output/build-metadata.txt" ] ||
     die "缺少 build-metadata.txt，请先运行 scripts/verify-darwin-arm64.sh"
 
+  # Release 说明是 prepare 生成的，标题里的 tag 必须跟这次要发布的 tag 一致。
+  # 不一致说明 prepare 和 publish 说的不是同一个版本，发出去会是个标题写 v0.2、
+  # 正文与资产却是 v0.1 的 Release。
+  expected_head="## mHost $tag（darwin/arm64）"
+  actual_head=$(head -n 1 "$notes_file")
+  [ "$actual_head" = "$expected_head" ] ||
+    die "Release 说明的标题是 '$actual_head'，跟要发布的 tag '$tag' 对不上，请先用 $tag 重新 prepare"
+
+  # 构建时的 tag 也要对得上。metadata 里没有 tag（本地演练时可能没有）就不强求。
+  built_tag=$(read_meta tag)
+  if [ -n "$built_tag" ] && [ "$built_tag" != "$tag" ]; then
+    die "构建的 tag 是 $built_tag，要发布的是 $tag，产物不是这次要发的"
+  fi
+
   local dmg
   dmg=$(resolve_artifact dmg)
   [ -n "$dmg" ] && [ -f "$dmg" ] || die "找不到 .dmg 安装镜像"
