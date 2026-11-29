@@ -83,6 +83,25 @@ resolve_artifact() {
   return 0
 }
 
+# 按 tag 找 Release 的 id。找不到输出空并正常返回。
+#
+# 走 releases 列表接口而不是 releases/tags：后者取不到 draft，
+# 而发布流程的第一步恰好就是要建一个 draft。
+find_release_id() {
+  local tag="$1"
+  gh api "repos/{owner}/{repo}/releases" --paginate \
+    --jq ".[] | select(.tag_name == \"$tag\") | .id" | head -n 1
+}
+
+# 从 Release 的 URL 里取 id：.../releases/462188303 → 462188303
+#
+# 用来解析 gh release create 的输出，不靠列表接口二次查询——刚建出来的
+# draft 在列表接口里可能还没被索引到，query 一次会查空。
+release_id_from_url() {
+  local url="$1"
+  printf '%s' "${url##*/}"
+}
+
 # 计算 SHA-256：macOS 自带 shasum，Linux 只有 sha256sum，两者输出格式一致
 sha256_of() {
   if command -v shasum >/dev/null 2>&1; then
@@ -276,32 +295,55 @@ cmd_publish() {
 
   # draft release 无法通过 releases/tags 接口查到，所以走 releases 列表接口找。
   local release_id
-  release_id=$(gh api "repos/{owner}/{repo}/releases" --paginate \
-    --jq ".[] | select(.tag_name == \"$tag\") | .id" | head -n 1)
+  release_id=$(find_release_id "$tag")
 
-  if [ -n "$release_id" ]; then
-    printf 'Release %s 已存在（id=%s），覆盖 asset 并更新说明\n' "$tag" "$release_id"
-    # 按 release id 传，不按 tag 查：REST 的 releases/tags 接口取不到 draft，
-    # gh 是靠 GraphQL 的 pending tag 查询绕过去的，行为多绕一层。已经有 id
-    # 就直接用它，路径确定。
-    upload_assets "$release_id" "${assets[@]}"
-    # tag_name 必须显式带上：漏掉它，GitHub 会把 draft 的 tag_name 重置成
-    # untagged-<sha>，下次再跑就按 tag 找不到这个 Release 了。
-    # draft=false / prerelease=true 同样要显式带：只 PATCH 说明文字的话，
-    # 之前建出来的 draft 会一直留在 draft 状态，产物照样挂不到 tag 页面上。
-    # make_latest=false：Alpha 不该抢正式版的 Latest 标记。
-    # 标题字段叫 name，不是 title。
-    gh api --method PATCH "repos/{owner}/{repo}/releases/$release_id" \
-      -f tag_name="$tag" -f name="$title" -f body="$(cat "$notes_file")" \
-      -F draft=false -F prerelease=true -F make_latest=false >/dev/null
+  if [ -z "$release_id" ]; then
+    printf '创建 Release %s\n' "$tag"
+    # 先建 draft：asset 只能传到 uploads.github.com，那是未发布 Release
+    # 唯一可用的上传入口。资产传完再统一 PATCH 转成已发布的 prerelease。
+    #
+    # tag 必须已经在远端存在。gh release create 在 tag 不存在时会拿默认
+    # 分支的提交悄悄建一个新 tag——那种 tag 指向的根本不是这次构建的提交，
+    # 发布出去就是个错版本。所以这里先自己查一次，tag 不在就直接报错。
+    #
+    # 不用 gh 的 --verify-tag：它跟 --draft 一起用会报 404（gh CLI 的行为
+    # 差异），单独用又拦不住 --draft 路径。
+    if ! gh api "repos/{owner}/{repo}/git/ref/tags/$tag" >/dev/null 2>&1; then
+      die "远端没有 tag $tag，拒绝发布：tag 必须先 push 到远端"
+    fi
+    #
+    # gh release create 打印 Release 的 URL，从 URL 里取 id。不能用列表接口
+    # 反查：刚建出来的 draft 在列表接口里可能还没被索引到，query 一次会查空。
+    # （draft 的 tag_name 还会被 GitHub 重置成 untagged-<sha>，同样不能靠
+    # tag 找回来。）
+    local created_url
+    created_url=$(gh release create "$tag" --draft --title "$title" \
+      --notes-file "$notes_file")
+    release_id=$(release_id_from_url "$created_url")
+    [ -n "$release_id" ] || die "创建 Release $tag 后拿不到它的 id：$created_url"
   else
-    # --prerelease 而不是 --draft：draft 的 Release 不出现在 tag 页面，
-    # 下载者看到的只有源码。预发布既有正常 tag 地址，又不会被标成 Latest。
-    # --latest=false 是显式要求：Alpha 不该抢正式版的 Latest 标记。
-    printf '创建 prerelease Release %s\n' "$tag"
-    gh release create "$tag" --prerelease --latest=false --title "$title" \
-      --notes-file "$notes_file" "${assets[@]}"
+    printf 'Release %s 已存在（id=%s），覆盖 asset 并更新说明\n' "$tag" "$release_id"
   fi
+
+  # 按 release id 传，不按 tag 查：REST 的 releases/tags 接口取不到 draft，
+  # gh 是靠 GraphQL 的 pending tag 查询绕过去的，行为多绕一层。已经有 id
+  # 就直接用它，路径确定。
+  upload_assets "$release_id" "${assets[@]}"
+
+  # 最后统一转正，两条分支共用同一段 PATCH：
+  #   draft=false      让它出现在 tag 页面上（draft 的 asset 不显示在
+  #                    tag 页面，只显示 GitHub 自动生成的源码包）
+  #   prerelease=true  标明是预发布
+  #   make_latest=false Alpha 不该抢正式版的 Latest 标记
+  # tag_name 必须显式带上：漏掉它，GitHub 会把 draft 的 tag_name 重置成
+  # untagged-<sha>，下次再跑就按 tag 找不到这个 Release 了。
+  # 标题字段叫 name，不是 title。
+  # 字段类型别搞混：draft / prerelease 是布尔，用 -F；make_latest 是字符串
+  # 枚举（true/false/legacy），用 -f 传字符串。传错类型会被 API 判为
+  # 参数不符。
+  gh api --method PATCH "repos/{owner}/{repo}/releases/$release_id" \
+    -f tag_name="$tag" -f name="$title" -f body="$(cat "$notes_file")" \
+    -F draft=false -F prerelease=true -f make_latest=false >/dev/null
 }
 
 main() {
