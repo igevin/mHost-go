@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""mHost 应用图标概念稿生成器。
+
+从零设计，不参考历史版本。输出每个概念的三份素材：
+  - app-<name>.svg    1024 画布 + macOS 风格 squircle 容器（应用图标）
+  - light-<name>.svg  浅色背景单色标记（判断剪影与留白用）
+  - tray-<name>.svg   透明背景黑色单色（托盘 template 图标，18pt 网格）
+
+画布按 macOS 应用图标规范：1024x1024，容器为 824x824 的 superellipse，
+四周留 100px 边距。字形几何全部定义在 1024 坐标系内。
+"""
+
+import math
+import os
+
+OUT = os.path.dirname(os.path.abspath(__file__))
+SVG_DIR = os.path.join(OUT, "svg")
+
+WHITE = "#ffffff"
+DIM = "#ffffff"  # 占位，半透明白在浅底上会消失
+GREEN = "#22c55e"  # 与 UI theme.Success 同族：Active 状态色
+INK = "#000000"
+
+GRAD_TOP = "#4f93f9"
+GRAD_BOTTOM = "#1d4ed8"
+
+
+def squircle_path(cx=512, cy=512, a=412, n=5.0, steps=180):
+    """macOS 风格的 superellipse 路径（n=5 接近 Apple 的实际形状）。"""
+    pts = []
+    for i in range(steps):
+        t = 2 * math.pi * i / steps
+        ct, st = math.cos(t), math.sin(t)
+        x = cx + a * math.copysign(abs(ct) ** (2 / n), ct)
+        y = cy + a * math.copysign(abs(st) ** (2 / n), st)
+        pts.append((x, y))
+    d = "M %.2f %.2f " % pts[0]
+    d += " ".join("L %.2f %.2f" % p for p in pts[1:])
+    return d + " Z"
+
+
+def app_svg(glyph):
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="{GRAD_TOP}"/>
+      <stop offset="1" stop-color="{GRAD_BOTTOM}"/>
+    </linearGradient>
+  </defs>
+  <path d="{squircle_path()}" fill="url(#bg)"/>
+  {glyph}
+</svg>
+"""
+
+
+def mark_svg(glyph, bg=None):
+    bg_rect = f'<rect width="1024" height="1024" fill="{bg}"/>' if bg else ""
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  {bg_rect}
+  {glyph}
+</svg>
+"""
+
+
+def tray_svg(glyph):
+    """macOS template 图标：纯黑 + alpha，系统按需着色。
+
+    彩色和半透明一律转为黑色 / 黑色半透明。
+    """
+    g = glyph.replace(WHITE, "#000000")
+    g = g.replace("rgba(255,255,255,0.45)", "rgba(0,0,0,0.45)")
+    g = g.replace(GREEN, "#000000")
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  {g}
+</svg>
+"""
+
+
+def arrow_right(x, y, size=52, fill=WHITE, stroke=26):
+    """朝右的圆角箭头三角形，锚点在 (x, y) 的箭尖位置。"""
+    return (
+        f'<path d="M {x - size:.1f} {y - size:.1f} L {x + 6:.1f} {y:.1f} '
+        f'L {x - size:.1f} {y + size:.1f} Z" fill="{fill}" '
+        f'stroke="{fill}" stroke-width="{stroke}" stroke-linejoin="round"/>'
+    )
+
+
+# ---------------------------------------------------------------- 概念定义
+
+def glyph_rows():
+    """A「行」：hosts 文件的行，激活的那一行用绿色点标记。
+
+    语义：一份 hosts 是一组映射；当前生效的是其中一行。
+    """
+    parts = []
+    rows = [(340, 656, False), (512, 812, True), (684, 588, False)]
+    for y, end, active in rows:
+        dot_fill = GREEN if active else "rgba(255,255,255,0.45)"
+        bar_fill = WHITE if active else "rgba(255,255,255,0.45)"
+        parts.append(f'<circle cx="268" cy="{y}" r="42" fill="{dot_fill}"/>')
+        parts.append(
+            f'<rect x="356" y="{y - 27}" width="{end - 356}" height="54" rx="27" fill="{bar_fill}"/>'
+        )
+    return "\n  ".join(parts)
+
+
+def glyph_redirect():
+    """B「指路」：域名节点沿折线指向目标，方向明确。
+
+    语义：名字 -> 地址，hosts 的本质动作。
+    """
+    parts = [
+        '<circle cx="252" cy="712" r="58" fill="%s"/>' % WHITE,
+        '<path d="M 252 644 L 252 500 Q 252 400 352 400 L 560 400" '
+        'stroke="%s" stroke-width="78" fill="none" stroke-linecap="round"/>' % WHITE,
+        arrow_right(660, 400, 56),
+    ]
+    return "\n  ".join(parts)
+
+
+def glyph_switch():
+    """C「双槽」：两个 hosts 档位 + 双向箭头。
+
+    语义：Profile 切换，是这个 app 的核心动作。
+    """
+    parts = [
+        '<rect x="176" y="204" width="276" height="276" rx="68" fill="none" stroke="%s" stroke-width="40"/>' % WHITE,
+        '<rect x="176" y="544" width="276" height="276" rx="68" fill="%s"/>' % WHITE,
+        '<path d="M 580 720 L 580 372" stroke="%s" stroke-width="44" stroke-linecap="round"/>' % WHITE,
+        '<path d="M 580 372 L 512 486 L 648 486 Z" fill="%s" stroke="%s" stroke-width="24" stroke-linejoin="round"/>'
+        % (WHITE, WHITE),
+        '<path d="M 740 372 L 740 720" stroke="%s" stroke-width="44" stroke-linecap="round"/>' % WHITE,
+        '<path d="M 740 720 L 672 606 L 808 606 Z" fill="%s" stroke="%s" stroke-width="24" stroke-linejoin="round"/>'
+        % (WHITE, WHITE),
+    ]
+    return "\n  ".join(parts)
+
+
+def glyph_monogram():
+    """D「M」：m 的三条腿落在三个节点上。
+
+    语义：mHost 的字形 + 拓扑（节点 = IP，拱 = 域名）。
+    """
+    parts = [
+        '<path d="M 316 664 L 316 430 A 98 98 0 0 1 512 430 A 98 98 0 0 1 708 430 L 708 664" '
+        'stroke="%s" stroke-width="84" fill="none" stroke-linecap="round" stroke-linejoin="round"/>' % WHITE,
+        '<path d="M 512 430 L 512 664" stroke="%s" stroke-width="84" stroke-linecap="round"/>' % WHITE,
+        '<circle cx="316" cy="716" r="38" fill="rgba(255,255,255,0.45)"/>',
+        '<circle cx="512" cy="716" r="38" fill="%s"/>' % GREEN,
+        '<circle cx="708" cy="716" r="38" fill="rgba(255,255,255,0.45)"/>',
+    ]
+    return "\n  ".join(parts)
+
+
+def glyph_loop():
+    """E「环」：回环箭头 + 中心节点。
+
+    语义：Apply / Rollback 的可逆循环，管理的是同一个主机。
+    """
+    r = 250
+    a0, a1 = 62, 292  # 缺口在右侧，留出箭头空间
+    p1 = (512 + r * math.cos(math.radians(a0)), 512 + r * math.sin(math.radians(a0)))
+    p2 = (512 + r * math.cos(math.radians(a1)), 512 + r * math.sin(math.radians(a1)))
+    # 角度增大方向（顺时针视觉）的切线 = (-sin, cos)
+    tx, ty = -math.sin(math.radians(a1)), math.cos(math.radians(a1))
+    tip = (p2[0] + tx * 56, p2[1] + ty * 56)
+    ang = math.degrees(math.atan2(ty, tx))
+    parts = [
+        '<path d="M %.1f %.1f A %d %d 0 1 1 %.1f %.1f" stroke="%s" '
+        'stroke-width="92" fill="none" stroke-linecap="round"/>'
+        % (p1[0], p1[1], r, r, p2[0], p2[1], WHITE),
+        '<g transform="rotate(%.1f %.1f %.1f)">%s</g>'
+        % (ang, tip[0], tip[1], arrow_right(tip[0], tip[1], 50)),
+        '<circle cx="512" cy="512" r="54" fill="%s"/>' % WHITE,
+    ]
+    return "\n  ".join(parts)
+
+
+def glyph_tree():
+    """F「树」：一个域名节点向下解析到多个 IP。
+
+    语义：名字 -> 地址的树状解析，也是 DNS 的图形语言。
+    """
+    parts = [
+        '<circle cx="512" cy="268" r="62" fill="%s"/>' % WHITE,
+        '<path d="M 512 330 L 512 404 M 300 512 L 724 512 M 300 512 L 300 596 M 724 512 L 724 596" '
+        'stroke="%s" stroke-width="46" fill="none" stroke-linecap="round"/>' % WHITE,
+        '<circle cx="300" cy="726" r="62" fill="%s"/>' % WHITE,
+        '<circle cx="724" cy="726" r="62" fill="rgba(255,255,255,0.45)"/>',
+    ]
+    return "\n  ".join(parts)
+
+
+CONCEPTS = {
+    "a-rows": ("A 行 / Rows", glyph_rows),
+    "b-redirect": ("B 指路 / Redirect", glyph_redirect),
+    "c-switch": ("C 双槽 / Switch", glyph_switch),
+    "d-monogram": ("D M 字 / Monogram", glyph_monogram),
+    "e-loop": ("E 环 / Loop", glyph_loop),
+    "f-tree": ("F 树 / Tree", glyph_tree),
+}
+
+
+def main():
+    os.makedirs(SVG_DIR, exist_ok=True)
+    for slug, (label, fn) in CONCEPTS.items():
+        g = fn()
+        with open(os.path.join(SVG_DIR, f"app-{slug}.svg"), "w") as f:
+            f.write(app_svg(g))
+        with open(os.path.join(SVG_DIR, f"light-{slug}.svg"), "w") as f:
+            f.write(mark_svg(g, "#f4f4f5"))
+        with open(os.path.join(SVG_DIR, f"tray-{slug}.svg"), "w") as f:
+            f.write(tray_svg(g))
+        print("wrote", slug)
+
+
+if __name__ == "__main__":
+    main()
