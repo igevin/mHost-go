@@ -4,13 +4,19 @@
 # CI（.github/workflows/release.yml）在 `v*` tag push 时分两步调用本脚本：
 #   prepare  把 build/darwin-arm64 的产物整理成可上传的 asset 集合，
 #            并生成 RELEASE_NOTES.md；
-#   publish  读取 RELEASE_NOTES.md，创建或更新该 tag 的 draft Release。
+#   publish  读取 RELEASE_NOTES.md，创建或更新该 tag 的 Release。
 # 拆成两步，是为了让 workflow 在发布失败时仍然能上传 workflow artifact，
 # 至少留下可手工取回的构建产物。
 #
-# Release 建为 draft：本项目的产物是 ad-hoc 自签名、未公证的 Alpha，
-# 按 docs/phase-3/alpha-verification.md 的流程要先在 M 系列 Mac 真机验证，
-# 再由人手动发布。源项目（igevin/mHost）的 release.yml 同样用 draft。
+# Release 建成已发布的 prerelease（不是 draft）：draft 的 Release 页面地址是
+# .../releases/tag/untagged-<sha>，而且 draft 的 asset 不出现在 tag 页面的
+# Assets 区里——那儿的计数只含 GitHub 自动生成的 Source code (zip/tar.gz)。
+# 也就是说，用 draft 发布等于产物没挂在 tag 下，下载的人看到的只有源码。
+# prerelease 既有正常 tag 地址，页面明确标注是预发布，又不会被当成 Latest。
+#
+# 真机验证（docs/phase-3/alpha-verification.md）因此落在发布之后：先发布
+# prerelease 让人能下载到产物，再在 M 系列 Mac 上验证；验证不通过就补发新
+# 版本，而不是把发布卡住。
 #
 # 幂等：Release 已存在时覆盖同名 asset，不会因为重跑 workflow 而失败。
 #
@@ -39,7 +45,7 @@ usage() {
   scripts/publish-release.sh publish <tag> [--dry-run]
 
   prepare  整理产物：压缩 .app、重算 SHA256SUMS、生成 RELEASE_NOTES.md
-  publish  创建或更新该 tag 的 draft Release，并上传 asset
+  publish  创建或更新该 tag 的 Release（已发布的 prerelease），并上传 asset
 EOF
   exit 2
 }
@@ -179,7 +185,8 @@ shasum -a 256 -c SHA256SUMS
 - Go：\`${go_version:-未知}\`
 - MyGo：\`${mygo_version:-未知}\`
 
-> 本 Release 为 draft：产物尚未公证，需先在 M 系列 Mac 真机验证再发布。
+> 本 Release 为预发布（prerelease）：产物是 ad-hoc 自签名、未公证的 Alpha，
+> 下载后请按 docs/phase-3/alpha-verification.md 在 M 系列 Mac 真机验证。
 EOF
 
   if [ "$dry_run" = true ]; then
@@ -254,7 +261,7 @@ cmd_publish() {
   local title="mHost $tag"
 
   if [ "$dry_run" = true ]; then
-    printf 'DRY RUN: 将创建 draft Release %s\n' "$tag"
+    printf 'DRY RUN: 将创建 prerelease Release %s\n' "$tag"
     printf '  title: %s\n' "$title"
     printf '  assets:\n'
     printf '    %s\n' "${assets[@]}"
@@ -280,12 +287,20 @@ cmd_publish() {
     upload_assets "$release_id" "${assets[@]}"
     # tag_name 必须显式带上：漏掉它，GitHub 会把 draft 的 tag_name 重置成
     # untagged-<sha>，下次再跑就按 tag 找不到这个 Release 了。
+    # draft=false / prerelease=true 同样要显式带：只 PATCH 说明文字的话，
+    # 之前建出来的 draft 会一直留在 draft 状态，产物照样挂不到 tag 页面上。
+    # make_latest=false：Alpha 不该抢正式版的 Latest 标记。
     # 标题字段叫 name，不是 title。
     gh api --method PATCH "repos/{owner}/{repo}/releases/$release_id" \
-      -f tag_name="$tag" -f name="$title" -f body="$(cat "$notes_file")" >/dev/null
+      -f tag_name="$tag" -f name="$title" -f body="$(cat "$notes_file")" \
+      -F draft=false -F prerelease=true -F make_latest=false >/dev/null
   else
-    printf '创建 draft Release %s\n' "$tag"
-    gh release create "$tag" --draft --title "$title" --notes-file "$notes_file" "${assets[@]}"
+    # --prerelease 而不是 --draft：draft 的 Release 不出现在 tag 页面，
+    # 下载者看到的只有源码。预发布既有正常 tag 地址，又不会被标成 Latest。
+    # --latest=false 是显式要求：Alpha 不该抢正式版的 Latest 标记。
+    printf '创建 prerelease Release %s\n' "$tag"
+    gh release create "$tag" --prerelease --latest=false --title "$title" \
+      --notes-file "$notes_file" "${assets[@]}"
   fi
 }
 
