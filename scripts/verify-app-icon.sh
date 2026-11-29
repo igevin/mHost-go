@@ -42,8 +42,17 @@ sha256() {
 icon_name=$(plutil -extract CFBundleIconFile raw -o - "$bundle/Contents/Info.plist" 2>/dev/null || true)
 [ -n "$icon_name" ] || fail "$bundle 的 Info.plist 里没有 CFBundleIconFile"
 
-icon_path="$bundle/Contents/Resources/$icon_name"
-[ -f "$icon_path" ] || fail "$bundle 里没有图标文件 $icon_name"
+# CFBundleIconFile 按 macOS 约定通常省略扩展名（写 "AppIcon"，系统自己补
+# ".icns"），mygo 现在写的是带扩展名的 "AppIcon.icns"。两种都得认 ——
+# 只认一种的话，另一种形态的产物会让发布流水线恒红，而图标其实完全正确。
+icon_path=""
+for candidate in "$bundle/Contents/Resources/$icon_name" "$bundle/Contents/Resources/$icon_name.icns"; do
+  if [ -f "$candidate" ]; then
+    icon_path="$candidate"
+    break
+  fi
+done
+[ -n "$icon_path" ] || fail "$bundle 里没有图标文件 $icon_name"
 
 # 必须是仓库里那份，而不是 mygo 自动重采样的。
 repo_icon="$root/resources/AppIcon.icns"
@@ -54,4 +63,6 @@ got=$(sha256 "$icon_path")
 [ "$want" = "$got" ] ||
   fail "$bundle 的图标（$got）不是仓库里那份（$want）：mygo 可能重采样过，16×16 会丢"
 
-printf 'verified app icon: %s\n' "$icon_name"
+# 把实际对上的文件名也打出来：macOS 阶段跑的时候，日志里能看到
+# CFBundleIconFile 的取值与它对应的资源文件名，契约是否一致一眼可见。
+printf 'verified app icon: %s -> %s\n' "$icon_name" "$(basename "$icon_path")"

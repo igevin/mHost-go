@@ -115,6 +115,12 @@ good="$work/good.app"
 make_bundle "$good" "$root/resources/AppIcon.icns"
 check "图标就是仓库里那份" 0 "$good"
 
+# macOS 约定 CFBundleIconFile 通常省略 .icns 扩展名（写 "AppIcon"），
+# mygo 现在写的是带扩展名的 "AppIcon.icns"。两种都得认。
+noext="$work/noext.app"
+make_bundle "$noext" "$root/resources/AppIcon.icns" "AppIcon"
+check "CFBundleIconFile 不带扩展名也要认" 0 "$noext"
+
 swapped="$work/swapped.app"
 make_bundle "$swapped" "$resampled"
 check "图标被重采样过要拦下" 1 "$swapped" "不是仓库里那份"
