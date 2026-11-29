@@ -5,6 +5,10 @@
   "version": "0.1.0-alpha",
   "main": "./cmd/mhost",
   "out": "build",
+  "resourcesExclude": [
+    "icon.png",
+    "AppIcon.icns"
+  ],
   "macos": {
     "signingIdentity": "-",
     "icon": "resources/AppIcon.icns"
