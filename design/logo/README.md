@@ -15,6 +15,32 @@
 | `internal/desktop/assets/tray-icon.png` | 菜单栏 template 图标，44×44 纯黑 + alpha |
 | `design/logo/png/` | 终选各尺寸 PNG（16/32/64/128/256/512/1024）与托盘 44px |
 
+### 两份图标资源的关系
+
+`icon.png` 是**唯一真相**，`AppIcon.icns` 由它生成 —— `build_assets.py` 在同一次运行里
+先渲染 1024 主图，再把同一张图缩放成各尺寸打包成 icns，所以两者不会漂移。
+
+为什么两份都留：mygo 自己的 `pngToICNS` 只产出 8 个条目（ic11/ic12/ic07/ic13/ic08/
+ic14/ic09/ic10），**没有 16×16**（无 ic04/ic05/icp4/icp5/icp6），且缩放用的是
+自己的 box 滤波。手写的 icns 条目更全、缩放质量更好，所以 `macos.icon` 指向它；
+`icon.png` 则留给 Windows / Linux 的图标（mygo 从 `c.Icon` 取）。
+
+确认 `macos.icon` 生效的办法：产物 `Contents/Resources/AppIcon.icns` 与
+`resources/AppIcon.icns` 的 md5 相同即说明用的是我们这份；若走 mygo 自动路径，
+条目数会是 8 而不是 13。
+
+### `resourcesExclude` 必须加
+
+mygo 把自己生成的图标写成 `Contents/Resources/AppIcon.icns`，而 `resources/` 目录里的
+内容会作为应用资源拷进同一个位置，同名直接让打包失败：
+
+```
+error: resource resources/AppIcon.icns would replace the app's own AppIcon.icns
+```
+
+`icon.png` 与 `AppIcon.icns` 都是构建输入、不是应用资源，用 `resourcesExclude` 排除掉。
+排除后 `Contents/Resources/` 只有 `AppIcon.icns` 与 `bin/`。
+
 ## 怎么改
 
 ```bash
