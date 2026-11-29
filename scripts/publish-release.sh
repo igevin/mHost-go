@@ -89,17 +89,11 @@ resolve_artifact() {
 # 而发布流程的第一步恰好就是要建一个 draft。
 find_release_id() {
   local tag="$1"
-  gh api "repos/{owner}/{repo}/releases" --paginate \
-    --jq ".[] | select(.tag_name == \"$tag\") | .id" | head -n 1
-}
-
-# 从 Release 的 URL 里取 id：.../releases/462188303 → 462188303
-#
-# 用来解析 gh release create 的输出，不靠列表接口二次查询——刚建出来的
-# draft 在列表接口里可能还没被索引到，query 一次会查空。
-release_id_from_url() {
-  local url="$1"
-  printf '%s' "${url##*/}"
+  # tag 通过 jq 的 env 传，不拼进 jq 表达式：workflow_dispatch 的 tag 是
+  # 人工输入的，拼进去的话 tag 里带引号或反斜杠会让 jq 语法出错，甚至匹配
+  # 到别的条目上。gh 内置的 jq 支持 env 引用，不额外依赖系统 jq。
+  TAG="$tag" gh api "repos/{owner}/{repo}/releases" --paginate \
+    --jq '.[] | select(.tag_name == env.TAG) | .id' | head -n 1
 }
 
 # 计算 SHA-256：macOS 自带 shasum，Linux 只有 sha256sum，两者输出格式一致
@@ -229,6 +223,12 @@ upload_assets() {
   upload_url=${upload_url%%\{*}
   [ -n "$upload_url" ] || die "拿不到 release $release_id 的 upload_url"
 
+  # 先记下本次要传哪些名字，后面清理旧 asset 时用得上。
+  local wanted=()
+  for asset in "$@"; do
+    wanted+=("$(basename "$asset")")
+  done
+
   for asset in "$@"; do
     name=$(basename "$asset")
     # 名字要进 query string，只放 URL 安全的字符
@@ -244,6 +244,42 @@ upload_assets() {
     gh api --method POST "$upload_url?name=$name" \
       -H "Content-Type: application/octet-stream" \
       --input "$asset" >/dev/null
+  done
+
+  # 清理上一版遗留的旧产物：版本号变了（比如 v0.1.0-alpha 改成别的），
+  # 旧 DMG 的文件名跟这次的不一样，同名覆盖删不掉，它会留在 Release 上。
+  # 下载的人会看到两个 DMG，还不知道该下哪个。
+  #
+  # 只删本项目产物的命名形态，不碰 GitHub 自己生成的源码包：
+  #   *.dmg / *.zip    安装镜像与应用包
+  #   SHA256SUMS       校验和
+  #   build-metadata.txt  构建元数据
+  #
+  # 关键：要删的 id 必须一次算完再统一删。不能写成「循环里每轮查第一个
+  # 非 wanted 的候选、删掉、再查下一轮」——同名的 asset 刚被重传过，id 变了，
+  # 下一轮又会被当成残留删掉，最后连本次要传的 asset 都没了。
+  # 先把候选连同名字一起取出来比对，算出该删的 id 集合，再一次性删。
+  local candidates=() candidate candidate_id candidate_name is_wanted
+  while IFS= read -r candidate; do
+    [ -n "$candidate" ] || continue
+    candidates+=("$candidate")
+  done < <(gh api "repos/{owner}/{repo}/releases/$release_id/assets" --paginate \
+    --jq '.[] | select(.name | test("^[^/]+\\.(dmg|zip)$|^SHA256SUMS$|^build-metadata\\.txt$")) | "\(.id) \(.name)"')
+
+  for candidate in "${candidates[@]}"; do
+    candidate_id="${candidate%% *}"
+    candidate_name="${candidate#* }"
+    is_wanted=0
+    for name in "${wanted[@]}"; do
+      if [ "$candidate_name" = "$name" ]; then
+        is_wanted=1
+        break
+      fi
+    done
+    if [ "$is_wanted" = 0 ]; then
+      gh api --method DELETE "repos/{owner}/{repo}/releases/assets/$candidate_id" >/dev/null
+      printf '清理旧产物：%s\n' "$candidate_name"
+    fi
   done
 }
 
@@ -312,15 +348,17 @@ cmd_publish() {
       die "远端没有 tag $tag，拒绝发布：tag 必须先 push 到远端"
     fi
     #
-    # gh release create 打印 Release 的 URL，从 URL 里取 id。不能用列表接口
-    # 反查：刚建出来的 draft 在列表接口里可能还没被索引到，query 一次会查空。
-    # （draft 的 tag_name 还会被 GitHub 重置成 untagged-<sha>，同样不能靠
-    # tag 找回来。）
-    local created_url
-    created_url=$(gh release create "$tag" --draft --title "$title" \
-      --notes-file "$notes_file")
-    release_id=$(release_id_from_url "$created_url")
-    [ -n "$release_id" ] || die "创建 Release $tag 后拿不到它的 id：$created_url"
+    # 用 REST 直接建 draft，从 JSON 里取 id。
+    # 不用 gh release create：它打印的是给人看的 URL，draft 的 html_url 是
+    # .../releases/tag/untagged-<sha> 形态，从里头抠不出 id，抠出来的是
+    # untagged-<sha>，后面 PATCH 会直接 404——那时 asset 已经传完、
+    # Release 还停在 draft，状态很难收拾。
+    # gh api 的 --jq 取 .id 是确定的，不依赖任何 URL 形态。
+    local release_id
+    release_id=$(gh api --method POST "repos/{owner}/{repo}/releases" \
+      -f tag_name="$tag" -f name="$title" -f body="$(cat "$notes_file")" \
+      -F draft=true -F prerelease=false --jq '.id')
+    [ -n "$release_id" ] || die "创建 Release $tag 失败：拿不到它的 id"
   else
     printf 'Release %s 已存在（id=%s），覆盖 asset 并更新说明\n' "$tag" "$release_id"
   fi
