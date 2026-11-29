@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>mHost Logo 概念对比</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --surface: #f4f4f5;
+    --border: #d9d9de;
+    --text: #18181b;
+    --muted: #71717a;
+    --accent: #2563eb;
+    --accent-soft: #eff6ff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 48px 56px 64px;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.6 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "PingFang SC", sans-serif;
+  }
+  h1 { font-size: 30px; letter-spacing: -0.02em; margin: 0 0 6px; }
+  .lede { color: var(--muted); margin: 0 0 14px; max-width: 760px; }
+  .note {
+    background: var(--accent-soft); border: 1px solid #bfdbfe; color: #1e40af;
+    border-radius: 10px; padding: 13px 16px; margin: 0 0 38px; max-width: 760px; font-size: 13.5px;
+  }
+  h2 { font-size: 15px; font-weight: 600; margin: 0 0 18px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 28px; }
+  .card { border: 1px solid var(--border); border-radius: 14px; padding: 22px 22px 20px; }
+  .card .no { font-size: 12px; color: var(--muted); letter-spacing: 0.08em; text-transform: uppercase; }
+  .card h3 { font-size: 19px; margin: 4px 0 2px; letter-spacing: -0.01em; }
+  .card .cn { color: var(--muted); font-size: 13px; margin-bottom: 18px; }
+  .hero { display: flex; gap: 16px; align-items: flex-end; margin-bottom: 18px; }
+  .hero .big { width: 132px; height: 132px; }
+  .hero img { display: block; }
+  .sizes { display: flex; gap: 14px; align-items: flex-end; }
+  .sizes figure { margin: 0; text-align: center; }
+  .sizes figcaption { font-size: 10px; color: var(--muted); margin-top: 6px; }
+  .tray {
+    display: inline-flex; align-items: center; gap: 10px;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 9px; padding: 7px 13px; margin-top: 16px;
+  }
+  .tray img { width: 20px; height: 20px; }
+  .tray span { font-size: 12px; color: var(--muted); }
+  .why { margin: 16px 0 0; font-size: 13.5px; color: #3f3f46; }
+  .why b { color: var(--text); font-weight: 600; }
+  .flag { display: inline-block; background: var(--accent-soft); color: var(--accent); border-radius: 5px; padding: 1px 6px; font-size: 11px; font-weight: 600; margin-left: 6px; }
+  .flag.warn { background: #fff7ed; color: #c2410c; }
+  table { border-collapse: collapse; width: 100%; margin-top: 8px; font-size: 13.5px; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); }
+  th { font-size: 12px; color: var(--muted); font-weight: 600; letter-spacing: 0.03em; text-transform: uppercase; }
+  td:first-child { font-weight: 600; white-space: nowrap; }
+  .scale { margin-top: 44px; }
+  .scale .row { display: flex; gap: 12px; align-items: flex-end; margin-bottom: 14px; }
+  .scale img { display: block; }
+  .scale .lbl { font-size: 12px; color: var(--muted); width: 78px; }
+</style>
+</head>
+<body>
+
+<h1>mHost 应用图标 · 概念方向</h1>
+<p class="lede">十三个方向，全部为图形隐喻，不使用字母表意。每张卡片给出大图、常用小尺寸、托盘单色版（macOS template 图标），以及这个图形在 mHost 的功能语境里代表什么。</p>
+<div class="note">
+  <b>约束</b>：已有其他 M 开头的 App，因此放弃字母/字标路线（字母标在一组 App 里会互相稀释）。全部改用概念隐喻：宿主、映射、分岔、关口。<br>
+  <b>结论</b>：<b>已选定 E6「环-旋」</b>，并已落成成品资源（<code>resources/icon.png</code> + <code>resources/AppIcon.icns</code> + <code>internal/desktop/assets/tray-icon.png</code>）。<br>
+  <b>迭代</b>：「行 / 树」做了 22px 菜单栏实测，原版小尺寸糊掉，各出加粗改进（A2 / F2）。「环」方向按反馈依次放弃 U 形回路（E2）与 C 形缺口（E3），确定走双向弧：E4 初版、E5 细化、E6 错位旋转形。
+</div>
+
+<div class="scale" style="margin-top:0;margin-bottom:40px">
+  <h2>终选 E6 · 成品资源</h2>
+  <div class="row">
+    <img src="png/icon-1024.png" width="150">
+    <img src="png/icon-256.png" width="96">
+    <img src="png/icon-128.png" width="64">
+    <img src="png/icon-64.png" width="40">
+    <img src="png/icon-32.png" width="32">
+    <img src="png/icon-16.png" width="16">
+    <img src="png/tray-44.png" width="44" style="background:#f4f4f5;border:1px solid #d9d9de;border-radius:6px;padding:4px">
+    <span class="lbl" style="width:auto;align-self:center">1024 / 256 / 128 / 64 / 32 / 16 &nbsp;·&nbsp; 托盘 44px</span>
+  </div>
+</div>
+
+<div class="grid">
+<div class="card">
+    <div class="no">Concept F2 · 加粗改进</div>
+    <h3>树-实 <span style="color:#a1a1aa;font-weight:400">Tree solid</span></h3>
+    <div class="cn">F 的加粗版：连线加粗撑住小尺寸</div>
+    <div class="hero">
+      <img class="big" src="svg/app-f2-tree-solid.png">
+      <div class="sizes">
+        <figure><img src="svg/app-f2-tree-solid-128.png" width="56"><figcaption>128</figcaption></figure>
+        <figure><img src="svg/app-f2-tree-solid-32.png" width="32"><figcaption>32</figcaption></figure>
+      </div>
+    </div>
+    <div class="tray"><img src="svg/tray-f2-tree-solid.png"><span>托盘 template（单色）</span></div>
+    <p class="why"><b>实测</b>：原 F 版在 22px 菜单栏下三个节点糊成一团，
+    加粗后结构立住了。<br>
+    <b>优点</b>：DNS 树状解析的原生语言，小尺寸也读得出结构。<br>
+    <b>风险</b>：仍偏通用 DNS 工具，不专属 mHost。</p>
+  </div>
+
+  <div class="card">
+    <div class="no">Concept A2 · 加粗改进</div>
+    <h3>行-实 <span style="color:#a1a1aa;font-weight:400">Rows solid</span></h3>
+    <div class="cn">A 的加粗版：笔画加粗，激活行做满</div>
+    <div class="hero">
+      <img class="big" src="svg/app-a2-rows-solid.png">
+      <div class="sizes">
+        <figure><img src="svg/app-a2-rows-solid-128.png" width="56"><figcaption>128</figcaption></figure>
+        <figure><img src="svg/app-a2-rows-solid-32.png" width="32"><figcaption>32</figcaption></figure>
+      </div>
+    </div>
+    <div class="tray"><img src="svg/tray-a2-rows-solid.png"><span>托盘 template（单色）</span></div>
+    <p class="why"><b>实测</b>：原 A 版在 22px 下细横线退化成模糊条纹，
+    加粗后三行清晰可辨。<br>
+    <b>优点</b>：语义最贴产品本体；和现有托盘图标（三条横线）天然同源。<br>
+    <b>风险</b>：品牌辨识度仍偏低。</p>
+  </div>
+
+  <div class="card">
+    <div class="no">Concept E5 · 新</div>
+    <h3>环-双-精 <span style="color:#a1a1aa;font-weight:400">Loop dual refined</span></h3>
+    <div class="cn">E4 的细化：缺口放宽，箭头改用标准构造</div>
+    <div class="hero">
+      <img class="big" src="svg/app-e5-loop-dual-refined.png">
+      <div class="sizes">
+        <figure><img src="svg/app-e5-loop-dual-refined-128.png" width="56"><figcaption>128</figcaption></figure>
+        <figure><img src="svg/app-e5-loop-dual-refined-32.png" width="32"><figcaption>32</figcaption></figure>
+      </div>
+    </div>
+    <div class="tray"><img src="svg/tray-e5-loop-dual-refined.png"><span>托盘 template（单色，去中心点）</span></div>
+    <p class="why"><b>做法</b>：缺口从 28° 放宽到 62°，箭头改用"等宽弧带 + 独立三角"
+    的标准构造（之前让环带内外侧同时收窄，得到的是钝楔形，读起来像缺口）。<br>
+    <b>优点</b>：<span class="flag warn">备选</span>两段弧完整、箭头方向明确，
+    双向语义正是 Apply / Rollback 的可逆性，且不是任何系统符号。<br>
+    <b>风险</b>：托盘版必须去掉中心点，否则 22px 下与环身粘连。</p>
+  </div>
+
+  <div class="card" style="border-color:#2563eb;box-shadow:0 0 0 3px #eff6ff">
+    <div class="no">Concept E6 · <span class="flag" style="margin-left:0">已选定</span></div>
+    <h3>环-旋 <span style="color:#a1a1aa;font-weight:400">Loop spiral</span></h3>
+    <div class="cn">两段不等长的弧，缺口斜向相对，读起来是一个旋转</div>
+    <div class="hero">
+      <img class="big" src="svg/app-e6-loop-spiral.png">
+      <div class="sizes">
+        <figure><img src="svg/app-e6-loop-spiral-128.png" width="56"><figcaption>128</figcaption></figure>
+        <figure><img src="svg/app-e6-loop-spiral-32.png" width="32"><figcaption>32</figcaption></figure>
+      </div>
+    </div>
+    <div class="tray"><img src="svg/tray-e6-loop-spiral.png"><span>托盘 template（单色，专用加粗版）</span></div>
+    <p class="why"><b>做法</b>：长弧 170°、短弧 130°，两个缺口都留 30° 且斜向相对；
+    箭头用"等宽弧带 + 外张三角"构造 —— 底边比弧身宽才有肩，视线才抓得到箭头。<br>
+    <b>优点</b>：<span class="flag">已选定</span>循环感最强，最像"一直在转"的常驻托盘应用；
+    缺口斜向相对，视线自然被推成旋转。<br>
+    <b>托盘版单独画</b>：环带 84 → 150、半径 244 → 370、缺口 30° → 40°，
+    22px 下仍读得出"两个方向在转"。</p>
+  </div>
+
+  <div class="card">
+    <div class="no">Concept E4 · 新</div>
+    <h3>环-双 <span style="color:#a1a1aa;font-weight:400">Loop dual</span></h3>
+    <div class="cn">断成两段的双向圆弧，各收出一个箭头</div>
+    <div class="hero">
+      <img class="big" src="svg/app-e4-loop-dual.png">
+      <div class="sizes">
+        <figure><img src="svg/app-e4-loop-dual-128.png" width="56"><figcaption>128</figcaption></figure>
+        <figure><img src="svg/app-e4-loop-dual-32.png" width="32"><figcaption>32</figcaption></figure>
+      </div>
+    </div>
+    <div class="tray"><img src="svg/tray-e4-loop-dual.png"><span>托盘 template（单色）</span></div>
+    <p class="why"><b>做法</b>：双箭头读作"两个方向来回"，正是 Apply / Rollback
+    的可逆语义，且不是任何系统符号。<br>
+    <b>优点</b>：语义最贴合项目的可逆定位，形态区别于刷新。<br>
+    <b>风险</b>：<span class="flag warn">单色下粘连</span>托盘尺寸时中心点与环身糊在一起。</p>
+  </div>
+
+  <div class="card">
+    <div class="no">Concept G · 新</div>
+    <h3>宿主 <span style="color:#a1a1aa;font-weight:400">Host</span></h3>
+    <div class="cn">一台主机接出一条映射，当前生效的那条被点亮</div>
+    <div class="hero">
+      <img class="big" src="svg/app-g-keys.png">
+      <div class="sizes">
+        <figure><img src="svg/app-g-keys-128.png" width="56"><figcaption>128</figcaption></figure>
+        <figure><img src="svg/app-g-keys-32.png" width="32"><figcaption>32</figcaption></figure>
+      </div>
+    </div>
+    <div class="tray"><img src="svg/tray-g-keys.png"><span>托盘 template（单色）</span></div>
+    <p class="why"><b>语义</b>：Host = 被管理的那台机器，主机连出去的指向里绿色那条是生效的。<br>
+    <b>优点</b>：<span class="flag">推荐</span>方形主体在托盘尺寸下非常稳，且「主机 + 出口」直指产品名。<br>
+    <b>风险</b>：圆角方框 + 圆点偏几何，情感温度低。</p>
+  </div>
+
+  <div class="card">
+    <div class="no">Concept H · 新</div>
+    <h3>分岔 <span style="color:#a1a1aa;font-weight:400">Fork</span></h3>
+    <div class="cn">一条线分成两条路，一条被点亮</div>
+    <div class="hero">
+      <img class="big" src="svg/app-h-fork.png">
+      <div class="sizes">
+        <figure><img src="svg/app-h-fork-128.png" width="56"><figcaption>128</figcaption></figure>
+        <figure><img src="svg/app-h-fork-32.png" width="32"><figcaption>32</figcaption></figure>
+      </div>
+    </div>
+    <div class="tray"><img src="svg/tray-h-fork.png"><span>托盘 template（单色）</span></div>
+    <p class="why"><b>语义</b>：同一个域名可以走两条路（直连 / 代理），当前生效的是绿色那条。<br>
+    <b>优点</b>：分岔的剪影有动感，一眼能看出「二选一」这个核心动作。<br>
+    <b>风险</b>：<span class="flag warn">像代理工具</span>容易被读成 VPN / 负载均衡。</p>
+  </div>
+
+  <div class="card">
+    <div class="no">Concept I · 新</div>
+    <h3>关口 <span style="color:#a1a1aa;font-weight:400">Gateway</span></h3>
+    <div class="cn">一道拱门，门里亮着光</div>
+    <div class="hero">
+      <img class="big" src="svg/app-i-port.png">
+      <div class="sizes">
+        <figure><img src="svg/app-i-port-128.png" width="56"><figcaption>128</figcaption></figure>
+        <figure><img src="svg/app-i-port-32.png" width="32"><figcaption>32</figcaption></figure>
+      </div>
+    </div>
+    <div class="tray"><img src="svg/tray-i-port.png"><span>托盘 template（单色）</span></div>
+    <p class="why"><b>语义</b>：/etc/hosts 是本机流量的关口，绿点是当前放行的目标。<br>
+    <b>优点</b>：<span class="flag">气质最好</span>形状有辨识度，绿色「门内的光」也暗示了"放行/生效"。<br>
+    <b>风险</b>：拱形可能被读成麦克风 / 铃铛这类常见轮廓。</p>
+  </div>
+
+  <div class="card">
+    <div class="no">Concept A</div>
+    <h3>行 <span style="color:#a1a1aa;font-weight:400">Rows</span></h3>
+    <div class="cn">hosts 文件的每一行是一组映射</div>
+    <div class="hero">
+      <img class="big" src="svg/app-a-rows.png">
+      <div class="sizes">
+        <figure><img src="svg/app-a-rows-128.png" width="56"><figcaption>128</figcaption></figure>
+        <figure><img src="svg/app-a-rows-32.png" width="32"><figcaption>32</figcaption></figure>
+      </div>
+    </div>
+    <div class="tray"><img src="svg/tray-a-rows.png"><span>托盘 template（单色）</span></div>
+    <p class="why"><b>语义</b>：一份 hosts 是一组行，当前生效的是其中一行。<br>
+    <b>优点</b>：最贴合产品本体，UI 里到处是这个列表形态。<br>
+    <b>风险</b>：<span class="flag warn">像通用列表图标</span>辨识度偏低。</p>
+  </div>
+
+  <div class="card">
+    <div class="no">Concept B</div>
+    <h3>指路 <span style="color:#a1a1aa;font-weight:400">Redirect</span></h3>
+    <div class="cn">名字被指向一个地址</div>
+    <div class="hero">
+      <img class="big" src="svg/app-b-redirect.png">
+      <div class="sizes">
+        <figure><img src="svg/app-b-redirect-128.png" width="56"><figcaption>128</figcaption></figure>
+        <figure><img src="svg/app-b-redirect-32.png" width="32"><figcaption>32</figcaption></figure>
+      </div>
+    </div>
+    <div class="tray"><img src="svg/tray-b-redirect.png"><span>托盘 template（单色）</span></div>
+    <p class="why"><b>语义</b>：起点是域名，折线是解析，终点是 IP。<br>
+    <b>优点</b>：剪影独特，小尺寸依然成立。<br>
+    <b>风险</b>：<span class="flag warn">像路由/代理工具</span>。</p>
+  </div>
+
+  <div class="card">
+    <div class="no">Concept F</div>
+    <h3>树 <span style="color:#a1a1aa;font-weight:400">Tree</span></h3>
+    <div class="cn">一个域名解析到多个 IP</div>
+    <div class="hero">
+      <img class="big" src="svg/app-f-tree.png">
+      <div class="sizes">
+        <figure><img src="svg/app-f-tree-128.png" width="56"><figcaption>128</figcaption></figure>
+        <figure><img src="svg/app-f-tree-32.png" width="32"><figcaption>32</figcaption></figure>
+      </div>
+    </div>
+    <div class="tray"><img src="svg/tray-f-tree.png"><span>托盘 template（单色）</span></div>
+    <p class="why"><b>语义</b>：根 = 域名，子 = IP，其中一个被点亮 = 生效中。<br>
+    <b>优点</b>：DNS 的原生图形语言，小尺寸下结构依然读得懂。<br>
+    <b>风险</b>：偏通用 DNS 工具，不专属 mHost。</p>
+  </div>
+
+  <div class="card">
+    <div class="no">Concept E</div>
+    <h3>环 <span style="color:#a1a1aa;font-weight:400">Loop</span></h3>
+    <div class="cn">Apply 与 Rollback 是同一个循环</div>
+    <div class="hero">
+      <img class="big" src="svg/app-e-loop.png">
+      <div class="sizes">
+        <figure><img src="svg/app-e-loop-128.png" width="56"><figcaption>128</figcaption></figure>
+        <figure><img src="svg/app-e-loop-32.png" width="32"><figcaption>32</figcaption></figure>
+      </div>
+    </div>
+    <div class="tray"><img src="svg/tray-e-loop.png"><span>托盘 template（单色）</span></div>
+    <p class="why"><b>语义</b>：中心是主机，外圈是可逆的开关循环。<br>
+    <b>优点</b>：几何最干净，任何尺寸都稳。<br>
+    <b>风险</b>：<span class="flag warn">语义泛</span>回环箭头是"刷新/加载"通用语。</p>
+  </div>
+
+  <div class="card">
+    <div class="no">Concept C</div>
+    <h3>双槽 <span style="color:#a1a1aa;font-weight:400">Switch</span></h3>
+    <div class="cn">两个 hosts 档位之间来回切换</div>
+    <div class="hero">
+      <img class="big" src="svg/app-c-switch.png">
+      <div class="sizes">
+        <figure><img src="svg/app-c-switch-128.png" width="56"><figcaption>128</figcaption></figure>
+        <figure><img src="svg/app-c-switch-32.png" width="32"><figcaption>32</figcaption></figure>
+      </div>
+    </div>
+    <div class="tray"><img src="svg/tray-c-switch.png"><span>托盘 template（单色）</span></div>
+    <p class="why"><b>语义</b>：实心方块 = 当前生效，描边方块 = 另一个，双箭头 = 切换。<br>
+    <b>优点</b>：直接命中"切 profile"这个核心动作。<br>
+    <b>风险</b>：<span class="flag warn">32px 糊</span>元素太多，缩小时糊成一团。</p>
+  </div>
+</div>
+
+<div class="scale">
+  <h2>尺寸阶梯</h2>
+  <div class="row"><span class="lbl">512 / 128</span>
+    <img src="svg/app-e5-loop-dual-refined.png" width="96"><img src="svg/app-e6-loop-spiral.png" width="64"><img src="svg/app-f2-tree-solid.png" width="40"><img src="svg/app-a2-rows-solid.png" width="40"><img src="svg/app-g-keys.png" width="32"><img src="svg/app-h-fork.png" width="24"><img src="svg/app-i-port.png" width="16">
+  </div>
+  <div class="row"><span class="lbl">改进前</span>
+    <img src="svg/app-g-keys.png" width="96"><img src="svg/app-h-fork.png" width="64"><img src="svg/app-i-port.png" width="40"><img src="svg/app-a-rows.png" width="32"><img src="svg/app-b-redirect.png" width="24"><img src="svg/app-f-tree.png" width="16">
+  </div>
+  <div class="row"><span class="lbl">32 / 16</span>
+    <img src="svg/app-e5-loop-dual-refined-32.png" width="32"><img src="svg/app-e6-loop-spiral-32.png" width="24"><img src="svg/app-f2-tree-solid-32.png" width="16"><img src="svg/app-a2-rows-solid-32.png" width="16">
+  </div>
+  <div class="row"><span class="lbl">改进后</span>
+    <img src="svg/app-g-keys-32.png" width="32"><img src="svg/app-h-fork-32.png" width="24"><img src="svg/app-i-port-32.png" width="16"><img src="svg/app-a-rows-32.png" width="16"><img src="svg/app-b-redirect-32.png" width="16"><img src="svg/app-f-tree-32.png" width="16">
+  </div>
+</div>
+
+<div class="scale">
+  <h2>托盘 32px 单色（macOS 菜单栏实际尺寸）</h2>
+  <div class="row"><span class="lbl">template</span>
+    <img src="svg/tray-g-keys-32.png" width="32"><img src="svg/tray-h-fork-32.png" width="32"><img src="svg/tray-i-port-32.png" width="32"><img src="svg/tray-a-rows-32.png" width="32"><img src="svg/tray-b-redirect-32.png" width="32"><img src="svg/tray-f-tree-32.png" width="32"><img src="svg/tray-e-loop-32.png" width="32"><img src="svg/tray-c-switch-32.png" width="32">
+  </div>
+</div>
+
+<div class="scale">
+  <h2>我的推荐</h2>
+  <table>
+    <tr><th>方向</th><th>品牌辨识</th><th>小尺寸存活</th><th>语义贴合</th><th>不与 M 系冲突</th><th>判断</th></tr>
+    <tr><td><b>E6 环-旋</b></td><td>中高</td><td>高</td><td>高</td><td>是</td><td><b>已选定</b>：不等长双弧 + 斜向缺口，托盘版单独加粗</td></tr>
+    <tr><td>E5 环-双-精</td><td>中高</td><td>高</td><td>高</td><td>是</td><td>备选：两段等长，构图更对称</td></tr>
+    <tr><td>E4 环-双</td><td>中高</td><td>中</td><td>高</td><td>是</td><td>双向语义最贴，但单色托盘下粘连</td></tr>
+    <tr><td>F2 树-实</td><td>中</td><td>高</td><td>高</td><td>是</td><td>加粗后小尺寸成立，DNS 语言</td></tr>
+    <tr><td>A2 行-实</td><td>中</td><td>高</td><td>最高</td><td>是</td><td>语义最贴，和现有托盘图标同源</td></tr>
+    <tr><td>G 宿主</td><td>高</td><td>高</td><td>高</td><td>是</td><td>最均衡的主图标候选</td></tr>
+    <tr><td>I 关口</td><td>高</td><td>高</td><td>中高</td><td>是</td><td>气质最好，适合做品牌主视觉</td></tr>
+    <tr><td>H 分岔</td><td>中高</td><td>高</td><td>高</td><td>是</td><td>动感好，但代理工具联想明显</td></tr>
+    <tr><td>A 行</td><td>中</td><td>高</td><td>最高</td><td>是</td><td>适合做 UI 内的品牌点缀</td></tr>
+    <tr><td>B 指路</td><td>中高</td><td>高</td><td>高</td><td>是</td><td>形状有个性，行业联想有风险</td></tr>
+    <tr><td>F 树</td><td>中</td><td>高</td><td>中高</td><td>是</td><td>稳妥但缺个性</td></tr>
+    <tr><td>E 环</td><td>低</td><td>最高</td><td>中</td><td>是</td><td>几何漂亮但撞脸风险大</td></tr>
+    <tr><td>C 双槽</td><td>中</td><td>低</td><td>高</td><td>是</td><td>32px 不可用，除非重做</td></tr>
+  </table>
+</div>
+
+</body>
+</html>

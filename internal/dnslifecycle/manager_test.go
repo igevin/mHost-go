@@ -249,12 +249,15 @@ func TestManager_UnexpectedProxyExitTriggersRecovery(t *testing.T) {
 	if manager.Running() {
 		t.Fatal("manager still running after proxy exit")
 	}
+	// 错误事件与 DNS 恢复是两条独立的路径，waitFor 只等到了后者。
+	// 原来这里用非阻塞 select 直接读通道，事件稍晚一步就判失败 ——
+	// CI 机器负载高时偶发。改成等一小段时间。
 	select {
 	case err := <-manager.Errors():
 		if err == nil || !strings.Contains(err.Error(), "exited") {
 			t.Fatalf("proxy event = %v", err)
 		}
-	default:
+	case <-time.After(2 * time.Second):
 		t.Fatal("proxy exit did not publish a lifecycle event")
 	}
 }
