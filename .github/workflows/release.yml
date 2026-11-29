@@ -71,8 +71,10 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: mhost-release-${{ env.RELEASE_TAG }}-darwin-arm64
+          # 不放裸 .app：artifact 打包不保留符号链接与可执行位，解压出来的
+          # .app 跑不起来，容易被误判成构建坏了。可用的副本由 mHost.app.zip
+          # 提供（ditto 打的，权限位与符号链接都在）。
           path: |
-            build/darwin-arm64/*.app
             build/darwin-arm64/*.app.zip
             build/darwin-arm64/*.dmg
             build/darwin-arm64/build-metadata.txt

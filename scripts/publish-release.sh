@@ -49,6 +49,25 @@ read_meta() {
   sed -n "s/^$1=//p" "$output/build-metadata.txt" | head -n 1
 }
 
+# 定位本次构建的产物路径。
+# build-metadata.txt 里记的是 verify 脚本实际校验过的文件名，比在目录里
+# find 任意一个同名文件可靠——构建目录里可能残留上一次的 DMG。
+resolve_artifact() {
+  local kind="$1" name
+  case "$kind" in
+    app)
+      name=$(read_meta app)
+      [ -n "$name" ] && [ -d "$output/$name" ] && { printf '%s' "$output/$name"; return; }
+      [ -d "$output/mHost.app" ] && printf '%s' "$output/mHost.app"
+      ;;
+    dmg)
+      name=$(read_meta dmg)
+      [ -n "$name" ] && [ -f "$output/$name" ] && { printf '%s' "$output/$name"; return; }
+      find "$output" -maxdepth 1 -name '*.dmg' -type f -print -quit
+      ;;
+  esac
+}
+
 # 计算 SHA-256：macOS 自带 shasum，Linux 只有 sha256sum，两者输出格式一致
 sha256_of() {
   if command -v shasum >/dev/null 2>&1; then
@@ -78,12 +97,13 @@ cmd_prepare() {
   [ -f "$output/build-metadata.txt" ] ||
     die "缺少 build-metadata.txt，请先运行 scripts/verify-darwin-arm64.sh"
 
-  local app="$output/mHost.app"
-  [ -d "$app" ] || die "缺少应用包 $app"
+  local app
+  app=$(resolve_artifact app)
+  [ -n "$app" ] && [ -d "$app" ] || die "缺少应用包 mHost.app"
 
   local dmg
-  dmg=$(find "$output" -maxdepth 1 -name '*.dmg' -type f -print -quit)
-  [ -n "$dmg" ] || die "找不到 .dmg 安装镜像"
+  dmg=$(resolve_artifact dmg)
+  [ -n "$dmg" ] && [ -f "$dmg" ] || die "找不到 .dmg 安装镜像"
 
   local zip_path="$output/mHost.app.zip"
   zip_app "$app" "$zip_path"
@@ -160,14 +180,43 @@ EOF
   fi
 }
 
+# 按 release id 上传 asset。同名的先删后传，等价于 gh release upload --clobber。
+upload_assets() {
+  local release_id="$1" asset name existing_id upload_url
+  shift
+
+  # asset 要传到 uploads.github.com：api.github.com 上的同名接口对未发布的
+  # Release 直接 404。upload_url 末尾带 {?name,label} 模板，要去掉。
+  upload_url=$(gh api "repos/{owner}/{repo}/releases/$release_id" --jq '.upload_url')
+  upload_url=${upload_url%%\{*}
+  [ -n "$upload_url" ] || die "拿不到 release $release_id 的 upload_url"
+
+  for asset in "$@"; do
+    name=$(basename "$asset")
+    # 名字要进 query string，只放 URL 安全的字符
+    case "$name" in
+      *[!A-Za-z0-9._-]*) die "asset 名含 URL 不安全字符：$name" ;;
+    esac
+
+    existing_id=$(gh api "repos/{owner}/{repo}/releases/$release_id/assets" --paginate \
+      --jq ".[] | select(.name == \"$name\") | .id" | head -n 1)
+    if [ -n "$existing_id" ]; then
+      gh api --method DELETE "repos/{owner}/{repo}/releases/assets/$existing_id" >/dev/null
+    fi
+    gh api --method POST "$upload_url?name=$name" \
+      -H "Content-Type: application/octet-stream" \
+      --input "$asset" >/dev/null
+  done
+}
+
 cmd_publish() {
   local tag="$1" dry_run="$2"
 
   [ -f "$notes_file" ] || die "缺少 $notes_file，请先运行 scripts/publish-release.sh prepare $tag"
 
   local dmg
-  dmg=$(find "$output" -maxdepth 1 -name '*.dmg' -type f -print -quit)
-  [ -n "$dmg" ] || die "找不到 .dmg 安装镜像"
+  dmg=$(resolve_artifact dmg)
+  [ -n "$dmg" ] && [ -f "$dmg" ] || die "找不到 .dmg 安装镜像"
 
   local assets=("$dmg" "$output/mHost.app.zip" "$output/SHA256SUMS" "$output/build-metadata.txt")
   for asset in "${assets[@]}"; do
@@ -197,8 +246,15 @@ cmd_publish() {
 
   if [ -n "$release_id" ]; then
     printf 'Release %s 已存在（id=%s），覆盖 asset 并更新说明\n' "$tag" "$release_id"
-    gh release upload "$tag" "${assets[@]}" --clobber
-    gh release edit "$tag" --title "$title" --notes-file "$notes_file"
+    # 按 release id 传，不按 tag 查：REST 的 releases/tags 接口取不到 draft，
+    # gh 是靠 GraphQL 的 pending tag 查询绕过去的，行为多绕一层。已经有 id
+    # 就直接用它，路径确定。
+    upload_assets "$release_id" "${assets[@]}"
+    # tag_name 必须显式带上：漏掉它，GitHub 会把 draft 的 tag_name 重置成
+    # untagged-<sha>，下次再跑就按 tag 找不到这个 Release 了。
+    # 标题字段叫 name，不是 title。
+    gh api --method PATCH "repos/{owner}/{repo}/releases/$release_id" \
+      -f tag_name="$tag" -f name="$title" -f body="$(cat "$notes_file")" >/dev/null
   else
     printf '创建 draft Release %s\n' "$tag"
     gh release create "$tag" --draft --title "$title" --notes-file "$notes_file" "${assets[@]}"
