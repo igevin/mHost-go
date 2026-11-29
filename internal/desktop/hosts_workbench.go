@@ -65,6 +65,13 @@ type HostsWorkbenchModel struct {
 	Info          string // 一次性操作提示（导出/导入结果）
 	OnSafeToQuit  func()
 
+	// PendingImportDir/PendingImportFiles 是 #36 的导入预览：用户选完
+	// 目录后先看到实际会被导入的文件清单，确认后才真正导入。
+	PendingImportDir   string
+	PendingImportFiles []string
+	// ImportResults 是上一批导入的逐项结果（成功/跳过/失败 + 原因）。
+	ImportResults []app.ProfileImportResult
+
 	// ProblemsSplit is the editor's share (percent) of the vertical split
 	// between the editor and the problems panel; the user drags the divider
 	// to resize, and the value persists across frames and profile switches.
@@ -272,13 +279,34 @@ func (m *HostsWorkbenchModel) Save() {
 	m.Phase = HostsPhaseApplying
 	m.BusyLabel = "Saving profile…"
 	m.Problem = nil
+	m.saveCurrentDraft(id, ctx, "save", func() {
+		m.refreshProfiles(id, ctx)
+	})
+}
+
+// saveCurrentDraft 保存当前草稿，成功后交给 after 继续后续流程（导出、
+// 预览等）；保存失败则中止后续流程并展示错误。三条"先存后做"的路径
+// 共用这一份保存逻辑，避免各自复制后走偏（#36 review）。
+//
+// op 是保存失败时的操作标识：失败横幅的 Retry 按它决定重试什么——
+// "保存并导出"的保存阶段失败后，重试要接着导出，而不是只保存一半。
+func (m *HostsWorkbenchModel) saveCurrentDraft(id uint64, ctx context.Context, op string, after func()) {
+	draft := m.currentDraft()
+	if draft == nil {
+		// 没有草稿就没有可保存的内容，但调用方已经把相位切到 Applying
+		// 了——必须把相位还回去，否则整个界面永久卡在忙碌态：按钮全灰、
+		// 没有错误横幅，除了重启没有出路。
+		m.Phase = HostsPhaseIdle
+		m.finishOperation()
+		return
+	}
 	profileID := m.SelectedID
 	content := draft.content
 	revision := draft.revision
 	m.runAsync(func() {
 		detail, err := m.Service.SaveProfile(ctx, profileID, content, revision)
 		if err != nil {
-			m.dispatchError(id, "save", err)
+			m.dispatchError(id, op, err)
 			return
 		}
 		m.dispatch(func() {
@@ -286,6 +314,10 @@ func (m *HostsWorkbenchModel) Save() {
 				return
 			}
 			m.applySavedDetail(profileID, draft, detail)
+			if op == "save_and_export" {
+				// 保存完了，接下来是选目录 + 写文件，提示语跟着换。
+				m.BusyLabel = "Exporting…"
+			}
 			if m.Staged != nil {
 				// 分栏预览下 Save 是修复流程的自然一步：保留计划与冲突
 				// 选择，只标记待更新，避免用户丢失已完成的预览上下文。
@@ -293,7 +325,7 @@ func (m *HostsWorkbenchModel) Save() {
 				m.PreviewNeedsUpdate = true
 			}
 		})
-		m.refreshProfiles(id, ctx)
+		after()
 	})
 }
 
@@ -330,20 +362,7 @@ func (m *HostsWorkbenchModel) saveDraftThenPreviewApply() {
 	profileID := m.SelectedID
 	profile := m.selectedProfile()
 	ensureEnabled := profile != nil && !profile.Enabled
-	content := draft.content
-	revision := draft.revision
-	m.runAsync(func() {
-		detail, err := m.Service.SaveProfile(ctx, profileID, content, revision)
-		if err != nil {
-			m.dispatchError(id, "save", err)
-			return
-		}
-		m.dispatch(func() {
-			if !m.current(id) {
-				return
-			}
-			m.applySavedDetail(profileID, draft, detail)
-		})
+	m.saveCurrentDraft(id, ctx, "save", func() {
 		m.refreshProfilesThenPreview(id, ctx, profileID, true, ensureEnabled)
 	})
 }
@@ -672,6 +691,12 @@ func (m *HostsWorkbenchModel) retryAction() func() {
 		if m.Modified() {
 			return m.Save
 		}
+	case "save_and_export":
+		// "保存并导出"的保存阶段失败后，重试要接着走完导出——
+		// 用户点的是"保存并导出"，不该只完成前半步。
+		if m.Modified() && m.Admin != nil && m.Picker != nil && m.SelectedID != "" {
+			return m.saveDraftThenExport
+		}
 	case "save_all":
 		if m.hasUnsavedDrafts() {
 			return m.SaveAll
@@ -708,7 +733,9 @@ func (m *HostsWorkbenchModel) retryAction() func() {
 		}
 	case "export_profile":
 		if m.Admin != nil && m.Picker != nil && m.SelectedID != "" {
-			return m.ExportSelected
+			// 重试的是"导出这一步"，不该顺手把当前草稿也存了——用户
+			// 点的是"重试导出"，不是"保存并导出"。
+			return m.ExportSavedVersion
 		}
 	case "import_profiles":
 		if m.Admin != nil && m.Picker != nil {

@@ -54,6 +54,33 @@ type HostsProfileDetail struct {
 	Content string
 }
 
+// ProfileImportStatus 是单个 .hosts 文件的导入结果状态（#36）。
+type ProfileImportStatus string
+
+const (
+	// ProfileImportImported 表示文件已导入为新的 profile。
+	ProfileImportImported ProfileImportStatus = "imported"
+	// ProfileImportSkipped 表示文件不是合法的 hosts 文本，未创建 profile。
+	ProfileImportSkipped ProfileImportStatus = "skipped"
+	// ProfileImportFailed 表示文件读不到或写入失败，本次没有产生 profile。
+	ProfileImportFailed ProfileImportStatus = "failed"
+)
+
+// ProfileImportResult 描述单个 .hosts 文件的导入结果，供 UI 逐项展示
+// 成功、跳过与失败原因，而不是只给一个总数或最后一条错误。
+type ProfileImportResult struct {
+	// Path 是源文件路径。
+	Path string
+	// Name 是导入后 profile 的名字；成功时才有值。
+	Name string
+	// Renamed 表示因为同名冲突，实际落成的名字与文件名不同。
+	Renamed bool
+	// Status 是结果状态。
+	Status ProfileImportStatus
+	// Reason 说明跳过或失败的原因；成功时为空。
+	Reason string
+}
+
 type ApplyPlan struct {
 	ID             string
 	ProfileID      string

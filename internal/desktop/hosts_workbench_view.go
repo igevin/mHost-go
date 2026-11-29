@@ -3,6 +3,7 @@ package desktop
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/egoist/mygo"
@@ -62,6 +63,9 @@ func (m *HostsWorkbenchModel) View(c *ui.Context) {
 				}
 			})
 		}
+		// 导入结果面板放在横幅下面、与 Profile 是否被选中无关：全部导入
+		// 失败时往往一个 Profile 都没有，逐项原因恰恰是这时唯一的反馈。
+		m.importResultsPanel(c)
 
 		if len(m.Profiles) == 0 {
 			m.hostsEmptyView(c)
@@ -95,8 +99,81 @@ func (m *HostsWorkbenchModel) View(c *ui.Context) {
 	})
 	m.createProfileDialog(c)
 	m.renameProfileDialog(c)
+	m.importPreviewDialog(c)
 	m.pendingQuitDialog(c)
 	m.pendingDeleteDialog(c)
+}
+
+// importPreviewDialog 是 #36 的导入确认框：先摆出实际会被导入的文件
+// 清单、数量、目标目录和同名处理策略，用户确认后才真的导入。
+func (m *HostsWorkbenchModel) importPreviewDialog(c *ui.Context) {
+	if len(m.PendingImportFiles) == 0 {
+		return
+	}
+	open := true
+	ui.Modal(c, &open, func() {
+		theme := c.Theme()
+		ui.Column(c).Width(420).Gap(12).Padding(16).Children(func() {
+			ui.Text(c, "Import Profiles").FontSize(18).Bold()
+			ui.Text(c, fmt.Sprintf("%d .hosts file(s) will be imported from this folder:", len(m.PendingImportFiles))).FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, m.PendingImportDir).FontSize(11).TextColor(theme.TextMuted)
+			ui.Scroll(c).MaxHeight(200).FillWidth().Children(func() {
+				for _, path := range m.PendingImportFiles {
+					ui.Text(c, filepath.Base(path)).FontSize(12)
+				}
+			})
+			ui.Text(c, "Existing profiles are never overwritten: a file whose name matches one is imported with a suffix like \"(imported)\".").FontSize(11).TextColor(theme.TextMuted)
+			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+				if ui.Button(c, "Cancel").Clicked() {
+					m.CancelImport()
+				}
+				if ui.PrimaryButton(c, fmt.Sprintf("Import %d file(s)", len(m.PendingImportFiles))).Clicked() {
+					m.ConfirmImport()
+				}
+			})
+		})
+	})
+	if !open {
+		m.CancelImport()
+	}
+}
+
+// importResultsPanel 展示上一批导入的逐项结果：成功、跳过与失败原因，
+// 而不是只给一个总数或最后一条错误（#36）。
+func (m *HostsWorkbenchModel) importResultsPanel(c *ui.Context) {
+	if len(m.ImportResults) == 0 {
+		return
+	}
+	theme := c.Theme()
+	ui.Column(c).Gap(4).Padding(8).BorderWidth(1).BorderColor(theme.Border).Children(func() {
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, fmt.Sprintf("Import results (%d)", len(m.ImportResults))).FontSize(12).Bold().Grow(1)
+			if ui.Button(c, "Dismiss").Clicked() {
+				m.ImportResults = nil
+			}
+		})
+		ui.Scroll(c).MaxHeight(160).FillWidth().Children(func() {
+			for _, result := range m.ImportResults {
+				ui.Text(c, importResultText(result)).FontSize(12).TextColor(theme.TextMuted)
+			}
+		})
+	})
+}
+
+// importResultText 把单条导入结果渲染成一行可读的说明。
+func importResultText(result app.ProfileImportResult) string {
+	name := filepath.Base(result.Path)
+	switch result.Status {
+	case app.ProfileImportImported:
+		if result.Renamed {
+			return fmt.Sprintf("✓ %s → %s (renamed to avoid a name conflict)", name, result.Name)
+		}
+		return fmt.Sprintf("✓ %s → %s", name, result.Name)
+	case app.ProfileImportSkipped:
+		return fmt.Sprintf("%s · skipped · %s", name, result.Reason)
+	default:
+		return fmt.Sprintf("%s · failed · %s", name, result.Reason)
+	}
 }
 
 func (m *HostsWorkbenchModel) createProfileDialog(c *ui.Context) {
@@ -240,10 +317,17 @@ func (m *HostsWorkbenchModel) hostsEmptyView(c *ui.Context) {
 			}
 		} else {
 			ui.Text(c, "No profiles").FontSize(24).Bold()
-			ui.Text(c, "Create one with ＋ New in the sidebar.").TextColor(theme.TextMuted)
-			if m.Admin != nil && ui.PrimaryButton(c, "＋ New Profile").Disabled(m.busy()).Clicked() {
-				m.RequestCreateProfile()
-			}
+			// 空态没有侧栏，导入入口必须在这里也露出来——否则全新
+			// 安装时唯一的批量入口够不着（#36）。
+			ui.Text(c, "Create a profile, or import .hosts files from a folder.").FontSize(12).TextColor(theme.TextMuted)
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				if m.Admin != nil && ui.PrimaryButton(c, "＋ New Profile").Disabled(m.busy()).Clicked() {
+					m.RequestCreateProfile()
+				}
+				if m.Admin != nil && m.Picker != nil && ui.Button(c, "Import Folder…").Disabled(m.busy()).Clicked() {
+					m.ImportFromDirectory()
+				}
+			})
 		}
 	})
 }
@@ -258,7 +342,9 @@ func (m *HostsWorkbenchModel) profileSidebar(c *ui.Context) {
 				m.RequestCreateProfile()
 			}
 		})
-		if m.Admin != nil && m.Picker != nil && ui.Button(c, "Import…").Disabled(m.busy()).Clicked() {
+		// 文案点明目录粒度：导入的是"整个文件夹里的 .hosts 文件"，
+		// 选完会先列出清单再确认（#36）。
+		if m.Admin != nil && m.Picker != nil && ui.Button(c, "Import Folder…").Disabled(m.busy()).Clicked() {
 			m.ImportFromDirectory()
 		}
 		if len(m.Profiles) > 0 {
@@ -374,12 +460,12 @@ func (m *HostsWorkbenchModel) profileActionsMenu(c *ui.Context, profile *app.Hos
 		if menu.Item(enableLabel).Disabled(m.busy()).Subtitle("Storage state · not the same as Active").Chosen() {
 			m.ToggleSelectedEnabled()
 		}
-		exportItem := menu.Item("Export…").Disabled(m.busy() || m.Picker == nil || m.Modified())
-		if m.Modified() {
-			exportItem.Subtitle("Save the current draft first")
-		}
-		if exportItem.Chosen() {
-			m.ExportSelected()
+		for _, entry := range m.ExportMenuEntries() {
+			exportItem := menu.Item(entry.Title).Disabled(m.busy() || m.Picker == nil)
+			exportItem.Subtitle(entry.Subtitle)
+			if exportItem.Chosen() {
+				entry.Action()
+			}
 		}
 		menu.Separator()
 		if menu.Item("Delete").Danger().Disabled(m.busy() || profile.Protected).Chosen() {
