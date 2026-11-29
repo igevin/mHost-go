@@ -76,6 +76,25 @@ def tray_svg(glyph):
 """
 
 
+def tray_svg_ring(glyph):
+    """环形结构的托盘版：去掉中心点。
+
+    菜单栏只有约 18pt，环形图标里的中心点会和环身粘连成一团灰。
+    去掉中心点后只剩两段带箭头的弧，双向语义依然读得出来。
+    """
+    g = glyph.replace(WHITE, "#000000")
+    g = g.replace("rgba(255,255,255,0.45)", "rgba(0,0,0,0.45)")
+    # 删掉所有圆形（中心点），保留弧带和箭头
+    g = "\n".join(
+        line for line in g.split("\n")
+        if "<circle" not in line
+    )
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  {g}
+</svg>
+"""
+
+
 def arrow_right(x, y, size=52, fill=WHITE, stroke=26):
     """朝右的圆角箭头三角形，锚点在 (x, y) 的箭尖位置。"""
     return (
@@ -348,12 +367,10 @@ def tapered_arc(cx, cy, r, a0_deg, a1_deg, w_start, w_end, fill=WHITE,
 
     宽度不是全程渐变：环身保持等宽，只在最后 arrow_len 比例的区间里
     快速收窄成箭头尖。渐变全程会变成羽毛状，没有箭头的样子。
-    内外侧共用同一个收窄节奏，箭尖才会收成一个点而不是留豁口。
     """
     a0, a1 = math.radians(a0_deg), math.radians(a1_deg)
     steps = 96
     outer, inner = [], []
-    tip = None
     for i in range(steps + 1):
         t = i / steps
         a = a0 + (a1 - a0) * t
@@ -365,19 +382,49 @@ def tapered_arc(cx, cy, r, a0_deg, a1_deg, w_start, w_end, fill=WHITE,
             w = w_start + (w_end - w_start) * (k ** 0.55)
         w /= 2.0
         ca, sa = math.cos(a), math.sin(a)
-        ox, oy = cx + (r + w) * ca, cy + (r + w) * sa
-        ix, iy = cx + (r - w) * ca, cy + (r - w) * sa
-        outer.append((ox, oy))
-        inner.append((ix, iy))
-        tip = (ox, oy, ix, iy)
+        outer.append((cx + (r + w) * ca, cy + (r + w) * sa))
+        inner.append((cx + (r - w) * ca, cy + (r - w) * sa))
     # 末端内外侧收敛到同一点，闭合成实心箭头
-    tipx, tipy = (tip[0] + tip[2]) / 2.0, (tip[1] + tip[3]) / 2.0
+    tipx, tipy = (outer[-1][0] + inner[-1][0]) / 2.0, (outer[-1][1] + inner[-1][1]) / 2.0
     outer[-1] = (tipx, tipy)
     inner[-1] = (tipx, tipy)
     d = "M %.1f %.1f " % outer[0]
     d += " ".join("L %.1f %.1f" % p for p in outer[1:])
     d += " ".join("L %.1f %.1f" % p for p in reversed(inner[1:]))
     return d + " Z"
+
+
+def arc_with_arrow(cx, cy, r, a0_deg, a1_deg, width, fill=WHITE,
+                   head_scale=1.0, cap=0.0):
+    """等宽弧带 + 独立三角箭头，组成一个方向明确的回转箭头。
+
+    这是标准的箭头构造：弧身等宽，箭头是一个三角，尖端略微越过弧末端。
+    比"环带末端收窄"更清晰 —— 后者内外侧同时收窄得到的是钝楔形，
+    读起来像缺口而不是箭头。
+
+    head_scale 缩放箭头；cap 让箭头尖端再往外伸一点。
+    """
+    a0, a1 = math.radians(a0_deg), math.radians(a1_deg)
+    # 弧末端切线（角度增大方向）= (-sin a, cos a)
+    tx, ty = -math.sin(a1), math.cos(a1)
+    px, py = -ty, tx  # 垂直方向
+    ex, ey = cx + r * math.cos(a1), cy + r * math.sin(a1)
+
+    half = width * 0.46 * head_scale
+    # 箭头尖端越过弧末端一点，底边落在弧末端内侧
+    tip = (ex + tx * (width * 0.34 + cap), ey + ty * (width * 0.34 + cap))
+    base = (ex - tx * width * 0.30, ey - ty * width * 0.30)
+    b1 = (base[0] + px * half, base[1] + py * half)
+    b2 = (base[0] - px * half, base[1] - py * half)
+
+    parts = [
+        '<path d="M %.1f %.1f A %d %d 0 0 1 %.1f %.1f" stroke="%s" '
+        'stroke-width="%d" fill="none" stroke-linecap="butt"/>'
+        % (cx + r * math.cos(a0), cy + r * math.sin(a0), r, r, ex, ey, fill, width),
+        '<path d="M %.1f %.1f L %.1f %.1f L %.1f %.1f Z" fill="%s"/>'
+        % (tip[0], tip[1], b1[0], b1[1], b2[0], b2[1], fill),
+    ]
+    return "\n  ".join(parts)
 
 
 def glyph_loop_refined():
@@ -412,6 +459,40 @@ def glyph_loop_dual():
     return "\n  ".join(parts)
 
 
+def glyph_loop_dual_refined():
+    """E5「环-双-精」：E4 的细化版。
+
+    E4 的问题是缺口太窄（28°），箭头塞进去之后和另一段弧几乎接上。
+    这一版把缺口放宽到 62°、箭头收窄、中心点缩小，各元素留出呼吸空间。
+    箭头改用"等宽弧带 + 独立三角"的构造，方向明确。
+    """
+    r = 244
+    parts = [
+        # 上段：194° -> 344°（跨过顶部），箭头在末端指向右下
+        arc_with_arrow(512, 512, r, 194, 344, 84, head_scale=0.92),
+        # 下段：14° -> 164°（跨过底部），箭头在末端指向左上
+        arc_with_arrow(512, 512, r, 14, 164, 84, head_scale=0.92),
+        '<circle cx="512" cy="512" r="62" fill="%s"/>' % GREEN,
+    ]
+    return "\n  ".join(parts)
+
+
+def glyph_loop_spiral():
+    """E6「环-旋」：两段弧错位成 S 形，旋转感更强。
+
+    E5 的两段弧上下对称、缺口相对，静态。E6 把两段沿圆周错开，
+    读起来像两条首尾相衔的流向，Apply / Rollback 的循环感更明确。
+    """
+    r = 244
+    parts = [
+        # 上段从左上到右下，下段从右上到左上，两段首尾错开
+        arc_with_arrow(512, 512, r, 216, 24, 78, head_scale=0.78, cap=-6),
+        arc_with_arrow(512, 512, r, 36, 204, 78, head_scale=0.78, cap=-6),
+        '<circle cx="512" cy="512" r="62" fill="%s"/>' % GREEN,
+    ]
+    return "\n  ".join(parts)
+
+
 CONCEPTS = {
     "a-rows": ("A 行 / Rows", glyph_rows),
     "a2-rows-solid": ("A2 行-实 / Rows solid", glyph_rows_solid),
@@ -421,12 +502,17 @@ CONCEPTS = {
     "e2-loop-solid": ("E2 环-实 / Loop solid", glyph_loop_solid),
     "e3-loop-refined": ("E3 环-精 / Loop refined", glyph_loop_refined),
     "e4-loop-dual": ("E4 环-双 / Loop dual", glyph_loop_dual),
+    "e5-loop-dual-refined": ("E5 环-双-精 / Loop dual refined", glyph_loop_dual_refined),
+    "e6-loop-spiral": ("E6 环-旋 / Loop spiral", glyph_loop_spiral),
     "f-tree": ("F 树 / Tree", glyph_tree),
     "f2-tree-solid": ("F2 树-实 / Tree solid", glyph_tree_solid),
     "g-keys": ("G 宿主 / Host", glyph_host),
     "h-fork": ("H 分岔 / Fork", glyph_fork),
     "i-port": ("I 端口 / Port", glyph_port),
 }
+
+# 环形结构在菜单栏尺寸下中心点会和环身粘连，托盘版去掉中心点。
+RING_SLUGS = {"e5-loop-dual-refined", "e6-loop-spiral"}
 
 
 def main():
@@ -437,8 +523,9 @@ def main():
             f.write(app_svg(g))
         with open(os.path.join(SVG_DIR, f"light-{slug}.svg"), "w") as f:
             f.write(mark_svg(g, "#f4f4f5"))
+        tray = tray_svg_ring(g) if slug in RING_SLUGS else tray_svg(g)
         with open(os.path.join(SVG_DIR, f"tray-{slug}.svg"), "w") as f:
-            f.write(tray_svg(g))
+            f.write(tray)
         print("wrote", slug)
 
 
