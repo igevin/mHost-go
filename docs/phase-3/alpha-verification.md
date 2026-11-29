@@ -1,10 +1,12 @@
 # Alpha 真机验证清单（#27）
 
-关联 issue：#27。验证对象：GitHub Actions「Alpha packaging」产出的 `mhost-alpha-darwin-arm64` artifact（自签名 DMG，仅 arm64；artifact 里不含裸 `.app`，见下）。
+关联 issue：#27。验证对象：macOS 打包产出的 `mhost-alpha-darwin-arm64` artifact，或正式 tag 下的 Release 资产（自签名 DMG，仅 arm64；artifact 里不含裸 `.app`，见下）。
+
+> 验证发生在**发布之后**：`v*` tag 触发的工作流会直接发布该 tag 的 prerelease Release，产物挂在 tag 页面上，下载入口是 `https://github.com/igevin/mHost-go/releases/tag/<tag>` 的 Assets 区。真机验证不再充当发布闸门；验证不通过就补发一个新版本，而不是把发布卡住。
 
 ## 安装前
 
-1. 从 PR / Actions 页面下载 artifact 并解压，里面是 `.dmg`、`SHA256SUMS` 与 `build-metadata.txt`。
+1. 下载产物并解压，里面是 `.dmg`、`SHA256SUMS` 与 `build-metadata.txt`（正式 tag 下则从 Release 的 Assets 区下载 `.dmg`、`mHost.app.zip` 等文件）。
 2. 挂载 DMG，把 `mHost.app` 复制到独立测试目录（artifact 不含裸 `.app`：artifact 打包不保留可执行位，解压出来的 app 跑不起来）：
    ```sh
    hdiutil attach mhost-*-arm64.dmg

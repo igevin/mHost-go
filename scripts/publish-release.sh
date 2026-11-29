@@ -4,13 +4,19 @@
 # CI（.github/workflows/release.yml）在 `v*` tag push 时分两步调用本脚本：
 #   prepare  把 build/darwin-arm64 的产物整理成可上传的 asset 集合，
 #            并生成 RELEASE_NOTES.md；
-#   publish  读取 RELEASE_NOTES.md，创建或更新该 tag 的 draft Release。
+#   publish  读取 RELEASE_NOTES.md，创建或更新该 tag 的 Release。
 # 拆成两步，是为了让 workflow 在发布失败时仍然能上传 workflow artifact，
 # 至少留下可手工取回的构建产物。
 #
-# Release 建为 draft：本项目的产物是 ad-hoc 自签名、未公证的 Alpha，
-# 按 docs/phase-3/alpha-verification.md 的流程要先在 M 系列 Mac 真机验证，
-# 再由人手动发布。源项目（igevin/mHost）的 release.yml 同样用 draft。
+# Release 建成已发布的 prerelease（不是 draft）：draft 的 Release 页面地址是
+# .../releases/tag/untagged-<sha>，而且 draft 的 asset 不出现在 tag 页面的
+# Assets 区里——那儿的计数只含 GitHub 自动生成的 Source code (zip/tar.gz)。
+# 也就是说，用 draft 发布等于产物没挂在 tag 下，下载的人看到的只有源码。
+# prerelease 既有正常 tag 地址，页面明确标注是预发布，又不会被当成 Latest。
+#
+# 真机验证（docs/phase-3/alpha-verification.md）因此落在发布之后：先发布
+# prerelease 让人能下载到产物，再在 M 系列 Mac 上验证；验证不通过就补发新
+# 版本，而不是把发布卡住。
 #
 # 幂等：Release 已存在时覆盖同名 asset，不会因为重跑 workflow 而失败。
 #
@@ -39,7 +45,7 @@ usage() {
   scripts/publish-release.sh publish <tag> [--dry-run]
 
   prepare  整理产物：压缩 .app、重算 SHA256SUMS、生成 RELEASE_NOTES.md
-  publish  创建或更新该 tag 的 draft Release，并上传 asset
+  publish  创建或更新该 tag 的 Release（已发布的 prerelease），并上传 asset
 EOF
   exit 2
 }
@@ -75,6 +81,28 @@ resolve_artifact() {
       ;;
   esac
   return 0
+}
+
+# 按 tag 找 Release 的 id。找不到输出空并正常返回。
+#
+# 走 releases 列表接口而不是 releases/tags：后者取不到 draft，
+# 而发布流程的第一步恰好就是要建一个 draft。
+find_release_id() {
+  local tag="$1"
+  # tag 通过 jq 的 env 传，不拼进 jq 表达式：workflow_dispatch 的 tag 是
+  # 人工输入的，拼进去的话 tag 里带引号或反斜杠会让 jq 语法出错，甚至匹配
+  # 到别的条目上。gh 内置的 jq 支持 env 引用，不额外依赖系统 jq。
+  #
+  # 不用 | head -n 1：head 先退出会让 gh 写下一页时收到 EPIPE 而非零退出，
+  # 脚本开了 pipefail，整条命令就失败了。改成把匹配到的 id 全取出来，
+  # 在 shell 里取第一行（不用管道，避免同样的 EPIPE 问题）。
+  local ids first=""
+  ids=$(TAG="$tag" gh api "repos/{owner}/{repo}/releases" --paginate \
+    --jq '.[] | select(.tag_name == env.TAG) | .id')
+  if [ -n "$ids" ]; then
+    first=${ids%%$'\n'*}
+  fi
+  printf '%s' "$first"
 }
 
 # 计算 SHA-256：macOS 自带 shasum，Linux 只有 sha256sum，两者输出格式一致
@@ -179,7 +207,8 @@ shasum -a 256 -c SHA256SUMS
 - Go：\`${go_version:-未知}\`
 - MyGo：\`${mygo_version:-未知}\`
 
-> 本 Release 为 draft：产物尚未公证，需先在 M 系列 Mac 真机验证再发布。
+> 本 Release 为预发布（prerelease）：产物是 ad-hoc 自签名、未公证的 Alpha，
+> 下载后请按 docs/phase-3/alpha-verification.md 在 M 系列 Mac 真机验证。
 EOF
 
   if [ "$dry_run" = true ]; then
@@ -203,6 +232,12 @@ upload_assets() {
   upload_url=${upload_url%%\{*}
   [ -n "$upload_url" ] || die "拿不到 release $release_id 的 upload_url"
 
+  # 先记下本次要传哪些名字，后面清理旧 asset 时用得上。
+  local wanted=()
+  for asset in "$@"; do
+    wanted+=("$(basename "$asset")")
+  done
+
   for asset in "$@"; do
     name=$(basename "$asset")
     # 名字要进 query string，只放 URL 安全的字符
@@ -210,14 +245,58 @@ upload_assets() {
       *[!A-Za-z0-9._-]*) die "asset 名含 URL 不安全字符：$name" ;;
     esac
 
-    existing_id=$(gh api "repos/{owner}/{repo}/releases/$release_id/assets" --paginate \
-      --jq ".[] | select(.name == \"$name\") | .id" | head -n 1)
+    # 不用 | head -n 1：head 先退出会让 gh 写下一页时收到 EPIPE 而非零
+    # 退出，脚本开了 pipefail，整条命令就失败了。用 jq 直接取第一个
+    # 匹配的 id。asset 名通过 env 传，不拼进 jq 表达式。
+    existing_id=$(ASSET_NAME="$name" gh api \
+      "repos/{owner}/{repo}/releases/$release_id/assets" --paginate \
+      --jq '[.[] | select(.name == env.ASSET_NAME) | .id][0] // empty')
     if [ -n "$existing_id" ]; then
       gh api --method DELETE "repos/{owner}/{repo}/releases/assets/$existing_id" >/dev/null
     fi
     gh api --method POST "$upload_url?name=$name" \
       -H "Content-Type: application/octet-stream" \
       --input "$asset" >/dev/null
+  done
+
+  # 清理上一版遗留的旧产物：版本号变了（比如 v0.1.0-alpha 改成别的），
+  # 旧 DMG 的文件名跟这次的不一样，同名覆盖删不掉，它会留在 Release 上。
+  # 下载的人会看到两个 DMG，还不知道该下哪个。
+  #
+  # 只删本项目产物的命名形态，不碰 GitHub 自己生成的源码包：
+  #   *.dmg / *.zip    安装镜像与应用包
+  #   SHA256SUMS       校验和
+  #   build-metadata.txt  构建元数据
+  #
+  # 关键：要删的 id 必须一次算完再统一删。不能写成「循环里每轮查第一个
+  # 非 wanted 的候选、删掉、再查下一轮」——同名的 asset 刚被重传过，id 变了，
+  # 下一轮又会被当成残留删掉，最后连本次要传的 asset 都没了。
+  # 先把候选连同名字一起取出来比对，算出该删的 id 集合，再一次性删。
+  local candidates=() candidate candidate_id candidate_name is_wanted
+  while IFS= read -r candidate; do
+    [ -n "$candidate" ] || continue
+    candidates+=("$candidate")
+  done < <(gh api "repos/{owner}/{repo}/releases/$release_id/assets" --paginate \
+    --jq '.[] | select(.name | test("^[^/]+\\.(dmg|zip)$|^SHA256SUMS$|^build-metadata\\.txt$")) | "\(.id) \(.name)"')
+
+  # 空数组在 bash 3.2（macOS 自带）下用 set -u 展开会报 unbound variable
+  # 并直接中断脚本。runner 上跑的就是 bash 3.2，所以这里用
+  # ${arr[@]+"${arr[@]}"}：数组为空时整个展开为空，非空时逐元素展开，
+  # bash 3.2 与 4.4+ 行为一致。
+  for candidate in ${candidates[@]+"${candidates[@]}"}; do
+    candidate_id="${candidate%% *}"
+    candidate_name="${candidate#* }"
+    is_wanted=0
+    for name in ${wanted[@]+"${wanted[@]}"}; do
+      if [ "$candidate_name" = "$name" ]; then
+        is_wanted=1
+        break
+      fi
+    done
+    if [ "$is_wanted" = 0 ]; then
+      gh api --method DELETE "repos/{owner}/{repo}/releases/assets/$candidate_id" >/dev/null
+      printf '清理旧产物：%s\n' "$candidate_name"
+    fi
   done
 }
 
@@ -254,7 +333,7 @@ cmd_publish() {
   local title="mHost $tag"
 
   if [ "$dry_run" = true ]; then
-    printf 'DRY RUN: 将创建 draft Release %s\n' "$tag"
+    printf 'DRY RUN: 将创建 prerelease Release %s\n' "$tag"
     printf '  title: %s\n' "$title"
     printf '  assets:\n'
     printf '    %s\n' "${assets[@]}"
@@ -269,24 +348,57 @@ cmd_publish() {
 
   # draft release 无法通过 releases/tags 接口查到，所以走 releases 列表接口找。
   local release_id
-  release_id=$(gh api "repos/{owner}/{repo}/releases" --paginate \
-    --jq ".[] | select(.tag_name == \"$tag\") | .id" | head -n 1)
+  release_id=$(find_release_id "$tag")
 
-  if [ -n "$release_id" ]; then
-    printf 'Release %s 已存在（id=%s），覆盖 asset 并更新说明\n' "$tag" "$release_id"
-    # 按 release id 传，不按 tag 查：REST 的 releases/tags 接口取不到 draft，
-    # gh 是靠 GraphQL 的 pending tag 查询绕过去的，行为多绕一层。已经有 id
-    # 就直接用它，路径确定。
-    upload_assets "$release_id" "${assets[@]}"
-    # tag_name 必须显式带上：漏掉它，GitHub 会把 draft 的 tag_name 重置成
-    # untagged-<sha>，下次再跑就按 tag 找不到这个 Release 了。
-    # 标题字段叫 name，不是 title。
-    gh api --method PATCH "repos/{owner}/{repo}/releases/$release_id" \
-      -f tag_name="$tag" -f name="$title" -f body="$(cat "$notes_file")" >/dev/null
+  if [ -z "$release_id" ]; then
+    printf '创建 Release %s\n' "$tag"
+    # 先建 draft：asset 只能传到 uploads.github.com，那是未发布 Release
+    # 唯一可用的上传入口。资产传完再统一 PATCH 转成已发布的 prerelease。
+    #
+    # tag 必须已经在远端存在。gh release create 在 tag 不存在时会拿默认
+    # 分支的提交悄悄建一个新 tag——那种 tag 指向的根本不是这次构建的提交，
+    # 发布出去就是个错版本。所以这里先自己查一次，tag 不在就直接报错。
+    #
+    # 不用 gh 的 --verify-tag：它跟 --draft 一起用会报 404（gh CLI 的行为
+    # 差异），单独用又拦不住 --draft 路径。
+    if ! gh api "repos/{owner}/{repo}/git/ref/tags/$tag" >/dev/null 2>&1; then
+      die "远端没有 tag $tag，拒绝发布：tag 必须先 push 到远端"
+    fi
+    #
+    # 用 REST 直接建 draft，从 JSON 里取 id。
+    # 不用 gh release create：它打印的是给人看的 URL，draft 的 html_url 是
+    # .../releases/tag/untagged-<sha> 形态，从里头抠不出 id，抠出来的是
+    # untagged-<sha>，后面 PATCH 会直接 404——那时 asset 已经传完、
+    # Release 还停在 draft，状态很难收拾。
+    # gh api 的 --jq 取 .id 是确定的，不依赖任何 URL 形态。
+    local release_id
+    release_id=$(gh api --method POST "repos/{owner}/{repo}/releases" \
+      -f tag_name="$tag" -f name="$title" -f body="$(cat "$notes_file")" \
+      -F draft=true -F prerelease=false --jq '.id')
+    [ -n "$release_id" ] || die "创建 Release $tag 失败：拿不到它的 id"
   else
-    printf '创建 draft Release %s\n' "$tag"
-    gh release create "$tag" --draft --title "$title" --notes-file "$notes_file" "${assets[@]}"
+    printf 'Release %s 已存在（id=%s），覆盖 asset 并更新说明\n' "$tag" "$release_id"
   fi
+
+  # 按 release id 传，不按 tag 查：REST 的 releases/tags 接口取不到 draft，
+  # gh 是靠 GraphQL 的 pending tag 查询绕过去的，行为多绕一层。已经有 id
+  # 就直接用它，路径确定。
+  upload_assets "$release_id" "${assets[@]}"
+
+  # 最后统一转正，两条分支共用同一段 PATCH：
+  #   draft=false      让它出现在 tag 页面上（draft 的 asset 不显示在
+  #                    tag 页面，只显示 GitHub 自动生成的源码包）
+  #   prerelease=true  标明是预发布
+  #   make_latest=false Alpha 不该抢正式版的 Latest 标记
+  # tag_name 必须显式带上：漏掉它，GitHub 会把 draft 的 tag_name 重置成
+  # untagged-<sha>，下次再跑就按 tag 找不到这个 Release 了。
+  # 标题字段叫 name，不是 title。
+  # 字段类型别搞混：draft / prerelease 是布尔，用 -F；make_latest 是字符串
+  # 枚举（true/false/legacy），用 -f 传字符串。传错类型会被 API 判为
+  # 参数不符。
+  gh api --method PATCH "repos/{owner}/{repo}/releases/$release_id" \
+    -f tag_name="$tag" -f name="$title" -f body="$(cat "$notes_file")" \
+    -F draft=false -F prerelease=true -f make_latest=false >/dev/null
 }
 
 main() {

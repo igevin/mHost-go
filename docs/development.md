@@ -140,7 +140,13 @@ git tag -a v0.1 -m "Release v0.1"
 git push origin v0.1
 ```
 
-工作流跑完，Release 处于 **draft** 状态，资产包括 `.dmg`、`mHost.app.zip`、`SHA256SUMS`、`build-metadata.txt`。产物是 ad-hoc 自签名、未公证的 Alpha，要按 [phase-3 真机验证清单](phase-3/alpha-verification.md) 在 M 系列 Mac 上验证通过，再在 GitHub 上手动发布这个 draft。
+工作流跑完，tag 下会出现一个**已发布的 prerelease**，资产包括 `.dmg`、`mHost.app.zip`、`SHA256SUMS`、`build-metadata.txt`。
+
+产物直接挂在 tag 页面上（`https://github.com/igevin/mHost-go/releases/tag/v0.1.0-alpha` 的 Assets 区），下载者不用去 Actions 里翻 artifact。Release 标成 prerelease 而不是正式版，是因为这还是 Alpha：版本号带 `-alpha`，页面明确写「预发布」，也不会被当成 Latest 版本。
+
+> 不用 draft 的原因：draft 的 Release 真实地址是 `.../releases/tag/untagged-<sha>`，而且**draft 的 asset 不出现在 tag 页面的 Assets 区**——那儿的计数只含 GitHub 自动生成的 Source code (zip/tar.gz)。用 draft 发布等于产物没挂到 tag 下，下载的人看到的只有源码。
+
+产物是 ad-hoc 自签名、未公证的 Alpha，下载后按 [phase-3 真机验证清单](phase-3/alpha-verification.md) 在 M 系列 Mac 上验证。验证不通过就补发一个新版本，而不是把发布卡在 draft 里等着。
 
 已经打出去的 tag 不会因为工作流后来才加上而自动补发。这种情况用工作流的手动触发补发：在 Actions 页选 `Release` → Run workflow → 填入 tag（例如 `v0.1`）。手动触发时工作流仍按 tag 检出代码，产物与 tag 指向的提交一致。
 
@@ -150,7 +156,7 @@ git push origin v0.1
 | --- | --- | --- | --- |
 | `CI`（`ci.yml`） | push master / PR | ubuntu | 格式、vet、单测、竞态、交叉编译 |
 | `Alpha packaging`（`phase-2.yml`） | push master / PR | macOS | 打包 `.app` / DMG + 校验（含挂载 DMG 验镜像内容），上传 artifact |
-| `Release`（`release.yml`） | push `v*` tag | macOS | 打包 + 校验 + 创建 draft Release |
+| `Release`（`release.yml`） | push `v*` tag | macOS | 打包 + 校验 + 发布该 tag 的 prerelease Release |
 
 tag 的发布路径只在 `release.yml` 里，`phase-2.yml` 不监听 tag——否则同一个 tag 会打两次包，白白吃掉 macOS 分钟。
 
