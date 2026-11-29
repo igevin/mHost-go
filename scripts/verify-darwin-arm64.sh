@@ -49,29 +49,62 @@ verify_app() {
 
 verify_app "$app" "构建目录里的 app"
 
-# 版本必须与 mygo.json 一致：mygo 把 mygo.json 的 version 写进
-# CFBundleVersion 与 CFBundleShortVersionString，对不上说明产物不是这份配置
-# 打出来的（改了配置没重新构建，或 Info.plist 被改坏）。
+# 读一个 bundle 的 Info.plist 字段。读不到就返回空，不让 plutil 的报错把脚本
+# 直接打断（那样连中文提示都看不到）。
+read_plist() {
+  plutil -extract "$2" raw -o - "$1/Contents/Info.plist" 2>/dev/null || true
+}
+
+# 版本必须与 mygo.json 一致：mygo 把 mygo.json 的 version 写进 CFBundleVersion
+# 与 CFBundleShortVersionString，对不上说明产物不是这份配置打出来的（改了配置
+# 没重新构建，或 Info.plist 被改坏）。
 expected_version=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$root/mygo.json" | head -n 1)
 [ -n "$expected_version" ] || fail "mygo.json 里读不到 version"
-bundle_version=$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")
-[ "$bundle_version" = "$expected_version" ] ||
-  fail "版本不符：Info.plist 是 $bundle_version，mygo.json 是 $expected_version"
 
-# DMG 的文件名带版本（<slug>-<version>-<arch>.dmg）。按版本挑那个镜像，而不是
-# 在目录里随便找一个同名文件：构建目录里可能留着上一次构建的 DMG，挑错了就
-# 会把旧包当成这次的产物。
+bundle_version=$(read_plist "$app" CFBundleVersion)
+short_version=$(read_plist "$app" CFBundleShortVersionString)
+[ -n "$bundle_version$short_version" ] || fail "$app 的 Info.plist 里没有版本字段"
+
+# 两个字段 mygo 都写成 mygo.json 的 version，哪个对上都算数：万一以后 mygo 对
+# 其中一个做了归一化（比如 pre-release 后缀留在 CFBundleVersion、
+# ShortVersionString 只留数字），不该让打包流水线恒红。两个都不是配置里的版本，
+# 才说明产物不是这份配置打出来的。
+if [ "$bundle_version" = "$expected_version" ]; then
+  app_version="$bundle_version"
+elif [ "$short_version" = "$expected_version" ]; then
+  app_version="$short_version"
+else
+  fail "版本不符：期望 $expected_version，Info.plist 里是 CFBundleVersion=$bundle_version / CFBundleShortVersionString=$short_version"
+fi
+if [ "$bundle_version" != "$short_version" ]; then
+  printf '提示：Info.plist 的 CFBundleVersion(%s) 与 CFBundleShortVersionString(%s) 不一致\n' \
+    "$bundle_version" "$short_version"
+fi
+
+# 找 DMG：优先挑文件名带版本的（mygo 的命名是 <slug>-<version>-<arch>.dmg）。
+# 但文件名是 mygo 的约定，不是本仓库的约定，所以放宽：目录里只有一个 .dmg 就
+# 用它，靠挂载后比对版本确认是不是这次的产物；多个又都匹配不上版本，才算歧义。
 dmg=""
+first=""
+count=0
 for candidate in "$output"/*.dmg; do
   [ -f "$candidate" ] || continue
+  count=$((count + 1))
+  [ -n "$first" ] || first="$candidate"
   case "$(basename "$candidate")" in
-  *"$bundle_version"*)
-    dmg="$candidate"
-    break
+  *"$app_version"*)
+    [ -n "$dmg" ] || dmg="$candidate"
     ;;
   esac
 done
-[ -n "$dmg" ] || fail "找不到版本 $bundle_version 的 .dmg 安装镜像"
+[ "$count" -gt 0 ] || fail "找不到 .dmg 安装镜像"
+if [ -z "$dmg" ]; then
+  if [ "$count" -eq 1 ]; then
+    dmg="$first"
+  else
+    fail "有 $count 个 .dmg，没有一个的文件名带版本 $app_version，不知道该发哪个"
+  fi
+fi
 
 # 挂载 DMG，把里面的 app 取出来校验一遍。DMG 可能是旧包、坏包或架构不对的
 # 包，只查文件存在的话这些问题一个都发现不了。
@@ -89,14 +122,17 @@ cleanup() {
 trap cleanup EXIT
 hdiutil attach -nobrowse -readonly -mountpoint "$mount_dir" "$dmg" >/dev/null ||
   fail "挂载 $dmg 失败"
-dmg_app=$(find "$mount_dir" -maxdepth 1 -name '*.app' -type d -print -quit)
+dmg_app=$(find "$mount_dir" -name '*.app' -type d -print -quit)
 [ -n "$dmg_app" ] || fail "DMG 里没有 .app"
 extracted_app="$extract_dir/$(basename "$dmg_app")"
 ditto "$dmg_app" "$extracted_app" || fail "从 DMG 取出 app 失败"
 verify_app "$extracted_app" "DMG 里的 app"
-dmg_app_version=$(plutil -extract CFBundleShortVersionString raw -o - "$extracted_app/Contents/Info.plist")
-[ "$dmg_app_version" = "$bundle_version" ] ||
-  fail "DMG 里的 app 版本是 $dmg_app_version，构建目录里的是 $bundle_version"
+# 镜像里的版本必须跟构建目录里的一致：否则发出去的是另一个版本的包。
+dmg_bundle_version=$(read_plist "$extracted_app" CFBundleVersion)
+dmg_short_version=$(read_plist "$extracted_app" CFBundleShortVersionString)
+if [ "$dmg_bundle_version" != "$app_version" ] && [ "$dmg_short_version" != "$app_version" ]; then
+  fail "DMG 里的 app 版本是 $dmg_bundle_version / $dmg_short_version，构建目录里的是 $app_version"
+fi
 
 # commit 取 checkout 后的 HEAD：workflow_dispatch 时 GITHUB_SHA 是触发分支的
 # commit，不是 tag 指向的 commit，记下来会指错构建。
@@ -109,7 +145,7 @@ mygo_version=$(go list -m -f '{{.Version}}' github.com/egoist/mygo 2>/dev/null |
 {
   printf 'commit=%s\n' "$commit"
   printf 'tag=%s\n' "$tag"
-  printf 'app_version=%s\n' "$bundle_version"
+  printf 'app_version=%s\n' "$app_version"
   printf 'runner_arch=%s\n' "$(uname -m)"
   printf 'go_version=%s\n' "$(go version)"
   printf 'mygo_version=%s\n' "$mygo_version"
@@ -123,9 +159,9 @@ mygo_version=$(go list -m -f '{{.Version}}' github.com/egoist/mygo 2>/dev/null |
 
 # tag 的发布线版本与应用包版本是两套编号，不一致是正常的，但记下来，
 # 发布说明里两个都写清楚，别让下载文件名和 Release 标题对不上。
-if [ -n "$tag" ] && [ "${tag#v}" != "$bundle_version" ]; then
+if [ -n "$tag" ] && [ "${tag#v}" != "$app_version" ]; then
   printf '提示：tag %s 与应用包版本 %s 不同（发布线与应用版本是两套编号）\n' \
-    "$tag" "$bundle_version"
+    "$tag" "$app_version"
 fi
 
 printf 'verified app: %s\n' "$app"
