@@ -46,26 +46,35 @@ EOF
 
 # 读取 build-metadata.txt 里的一个字段
 read_meta() {
-  sed -n "s/^$1=//p" "$output/build-metadata.txt" | head -n 1
+  sed -n "s/^$1=//p" "$output/build-metadata.txt" 2>/dev/null | head -n 1 || true
 }
 
-# 定位本次构建的产物路径。
+# 定位本次构建的产物路径。找不到就输出空并正常返回，由调用处的 die 报错——
+# 这里返回非 0 的话，set -e 会让脚本带着裸 exit 1 结束，die 的提示打不出来。
+#
 # build-metadata.txt 里记的是 verify 脚本实际校验过的文件名，比在目录里
-# find 任意一个同名文件可靠——构建目录里可能残留上一次的 DMG。
+# find 任意一个同名文件可靠。
 resolve_artifact() {
   local kind="$1" name
   case "$kind" in
     app)
       name=$(read_meta app)
-      [ -n "$name" ] && [ -d "$output/$name" ] && { printf '%s' "$output/$name"; return; }
-      [ -d "$output/mHost.app" ] && printf '%s' "$output/mHost.app"
+      if [ -n "$name" ] && [ -d "$output/$name" ]; then
+        printf '%s' "$output/$name"
+      elif [ -d "$output/mHost.app" ]; then
+        printf '%s' "$output/mHost.app"
+      fi
       ;;
     dmg)
       name=$(read_meta dmg)
-      [ -n "$name" ] && [ -f "$output/$name" ] && { printf '%s' "$output/$name"; return; }
-      find "$output" -maxdepth 1 -name '*.dmg' -type f -print -quit
+      if [ -n "$name" ] && [ -f "$output/$name" ]; then
+        printf '%s' "$output/$name"
+      else
+        find "$output" -maxdepth 1 -name '*.dmg' -type f -print -quit
+      fi
       ;;
   esac
+  return 0
 }
 
 # 计算 SHA-256：macOS 自带 shasum，Linux 只有 sha256sum，两者输出格式一致

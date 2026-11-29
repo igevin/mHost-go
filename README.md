@@ -98,8 +98,10 @@ go run ./cmd/storage-probe -root fixtures/storage/mixed-invalid
 Alpha 构建产物用于 M 系列 Mac 真机验证。artifact 里是 `.dmg`、`SHA256SUMS` 与构建元数据（不含裸 `.app`：artifact 打包不保留可执行位，解压出来的 app 跑不起来）。先挂载 DMG 把 app 取出，再在“隐私与安全性”中显式允许打开，或仅对测试包移除 quarantine 属性：
 
 ```sh
-# 挂载 DMG，取出 app
+# 挂载 DMG，取出 app。卷名默认取 mygo.json 的 name（这里是 mHost），挂载后用
+# ls /Volumes 确认
 hdiutil attach mhost-*-arm64.dmg
+ls /Volumes
 cp "/Volumes/mHost/mHost.app" /tmp/
 hdiutil detach "/Volumes/mHost"
 

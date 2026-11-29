@@ -8,6 +8,7 @@
 2. 挂载 DMG，把 `mHost.app` 复制到独立测试目录（artifact 不含裸 `.app`：artifact 打包不保留可执行位，解压出来的 app 跑不起来）：
    ```sh
    hdiutil attach mhost-*-arm64.dmg
+   ls /Volumes                                   # 卷名默认取 mygo.json 的 name（这里是 mHost）
    cp "/Volumes/mHost/mHost.app" /tmp/mHost.app
    hdiutil detach "/Volumes/mHost"
    ```
