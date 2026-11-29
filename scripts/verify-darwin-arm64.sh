@@ -45,6 +45,11 @@ verify_app() {
   codesign --verify --deep --strict "$bundle" || fail "$label 的签名无效"
 
   "$bundle_proxy" -check >/dev/null || fail "$label 的包内 proxy 自检失败"
+
+  # 图标必须是仓库里那份手写的 AppIcon.icns。mygo 的 macos.icon 配置一旦失效，
+  # 打包不会报错，只会静默换成重采样过的版本（没有 16×16）。
+  "$root/scripts/verify-app-icon.sh" "$bundle" ||
+    fail "$label 的图标校验没过：见上面的 verify-app-icon 输出"
 }
 
 verify_app "$app" "构建目录里的 app"

@@ -35,6 +35,11 @@
 `resources/AppIcon.icns` 的 md5 相同即说明用的是我们这份；若走 mygo 自动路径，
 条目数会是 8 而不是 13。
 
+这条判据已经进了打包校验：`scripts/verify-app-icon.sh` 会在
+`scripts/verify-darwin-arm64.sh` 校验每个 app 包时跑一遍，产物里的 icns 与仓库里
+那份逐字节不同就拦下来。它的测试在 `scripts/verify-app-icon_test.sh`，CI 的
+ubuntu runner 上跑（`plutil` 用替身）。
+
 ### Dock 图标为什么要在运行时设
 
 打包后的 `.app` 由 `Info.plist` 的 `CFBundleIconFile` 提供 Dock 图标。
