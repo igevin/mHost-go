@@ -191,13 +191,63 @@ def glyph_tree():
     return "\n  ".join(parts)
 
 
+def glyph_host():
+    """G「宿主」：一台主机接出一条映射，当前生效的那条被点亮。
+
+    语义：Host = 被管理的那台机器；主机连出去的指向里，
+    当前生效的是绿色那条。回避字母表意。
+    """
+    parts = [
+        '<rect x="152" y="300" width="320" height="320" rx="78" fill="none" stroke="%s" stroke-width="58"/>' % WHITE,
+        '<path d="M 472 460 L 646 460" stroke="%s" stroke-width="52" stroke-linecap="round"/>' % WHITE,
+        '<circle cx="716" cy="460" r="74" fill="%s"/>' % GREEN,
+    ]
+    return "\n  ".join(parts)
+
+
+def glyph_fork():
+    """H「分岔」：一条线分成两条路，一条被点亮。
+
+    语义：同一个域名可以走两条路（直连 / 代理），
+    当前生效的是其中一条。
+    """
+    parts = [
+        '<circle cx="268" cy="512" r="74" fill="%s"/>' % WHITE,
+        '<path d="M 342 512 L 420 512" stroke="%s" stroke-width="58" stroke-linecap="round"/>' % WHITE,
+        # 两条分支从同一点散开；亮的那条一直画进绿点中心，避免脱节
+        '<path d="M 420 512 L 700 272" stroke="%s" stroke-width="58" stroke-linecap="round"/>' % WHITE,
+        '<path d="M 420 512 L 700 752" stroke="%s" stroke-width="58" '
+        'stroke-linecap="round" opacity="0.42"/>' % WHITE,
+        '<circle cx="700" cy="272" r="76" fill="%s"/>' % GREEN,
+        '<circle cx="700" cy="752" r="76" fill="rgba(255,255,255,0.42)"/>',
+    ]
+    return "\n  ".join(parts)
+
+
+def glyph_port():
+    """I「端口」：一道拱门，门里亮着光。
+
+    语义：/etc/hosts 是本机网络流量的关口，
+    这里在决定从哪扇门出去。
+    """
+    parts = [
+        '<path d="M 296 764 L 296 412 A 216 216 0 0 1 728 412 L 728 764" '
+        'stroke="%s" stroke-width="60" fill="none" stroke-linecap="round"/>' % WHITE,
+        '<path d="M 206 764 L 818 764" stroke="%s" stroke-width="60" stroke-linecap="round"/>' % WHITE,
+        '<circle cx="512" cy="566" r="78" fill="%s"/>' % GREEN,
+    ]
+    return "\n  ".join(parts)
+
+
 CONCEPTS = {
     "a-rows": ("A 行 / Rows", glyph_rows),
     "b-redirect": ("B 指路 / Redirect", glyph_redirect),
     "c-switch": ("C 双槽 / Switch", glyph_switch),
-    "d-monogram": ("D M 字 / Monogram", glyph_monogram),
     "e-loop": ("E 环 / Loop", glyph_loop),
     "f-tree": ("F 树 / Tree", glyph_tree),
+    "g-keys": ("G 宿主 / Host", glyph_host),
+    "h-fork": ("H 分岔 / Fork", glyph_fork),
+    "i-port": ("I 端口 / Port", glyph_port),
 }
 
 
