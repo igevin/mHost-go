@@ -92,8 +92,17 @@ find_release_id() {
   # tag 通过 jq 的 env 传，不拼进 jq 表达式：workflow_dispatch 的 tag 是
   # 人工输入的，拼进去的话 tag 里带引号或反斜杠会让 jq 语法出错，甚至匹配
   # 到别的条目上。gh 内置的 jq 支持 env 引用，不额外依赖系统 jq。
-  TAG="$tag" gh api "repos/{owner}/{repo}/releases" --paginate \
-    --jq '.[] | select(.tag_name == env.TAG) | .id' | head -n 1
+  #
+  # 不用 | head -n 1：head 先退出会让 gh 写下一页时收到 EPIPE 而非零退出，
+  # 脚本开了 pipefail，整条命令就失败了。改成把匹配到的 id 全取出来，
+  # 在 shell 里取第一行（不用管道，避免同样的 EPIPE 问题）。
+  local ids first=""
+  ids=$(TAG="$tag" gh api "repos/{owner}/{repo}/releases" --paginate \
+    --jq '.[] | select(.tag_name == env.TAG) | .id')
+  if [ -n "$ids" ]; then
+    first=${ids%%$'\n'*}
+  fi
+  printf '%s' "$first"
 }
 
 # 计算 SHA-256：macOS 自带 shasum，Linux 只有 sha256sum，两者输出格式一致
@@ -236,8 +245,12 @@ upload_assets() {
       *[!A-Za-z0-9._-]*) die "asset 名含 URL 不安全字符：$name" ;;
     esac
 
-    existing_id=$(gh api "repos/{owner}/{repo}/releases/$release_id/assets" --paginate \
-      --jq ".[] | select(.name == \"$name\") | .id" | head -n 1)
+    # 不用 | head -n 1：head 先退出会让 gh 写下一页时收到 EPIPE 而非零
+    # 退出，脚本开了 pipefail，整条命令就失败了。用 jq 直接取第一个
+    # 匹配的 id。asset 名通过 env 传，不拼进 jq 表达式。
+    existing_id=$(ASSET_NAME="$name" gh api \
+      "repos/{owner}/{repo}/releases/$release_id/assets" --paginate \
+      --jq '[.[] | select(.name == env.ASSET_NAME) | .id][0] // empty')
     if [ -n "$existing_id" ]; then
       gh api --method DELETE "repos/{owner}/{repo}/releases/assets/$existing_id" >/dev/null
     fi
@@ -266,11 +279,15 @@ upload_assets() {
   done < <(gh api "repos/{owner}/{repo}/releases/$release_id/assets" --paginate \
     --jq '.[] | select(.name | test("^[^/]+\\.(dmg|zip)$|^SHA256SUMS$|^build-metadata\\.txt$")) | "\(.id) \(.name)"')
 
-  for candidate in "${candidates[@]}"; do
+  # 空数组在 bash 3.2（macOS 自带）下用 set -u 展开会报 unbound variable
+  # 并直接中断脚本。runner 上跑的就是 bash 3.2，所以这里用
+  # ${arr[@]+"${arr[@]}"}：数组为空时整个展开为空，非空时逐元素展开，
+  # bash 3.2 与 4.4+ 行为一致。
+  for candidate in ${candidates[@]+"${candidates[@]}"}; do
     candidate_id="${candidate%% *}"
     candidate_name="${candidate#* }"
     is_wanted=0
-    for name in "${wanted[@]}"; do
+    for name in ${wanted[@]+"${wanted[@]}"}; do
       if [ "$candidate_name" = "$name" ]; then
         is_wanted=1
         break
