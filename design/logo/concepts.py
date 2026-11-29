@@ -301,6 +301,117 @@ def glyph_port():
     return "\n  ".join(parts)
 
 
+def arrow_head(x, y, dx, dy, length=100, half=58, fill=WHITE):
+    """实心箭头，箭尖在 (x, y)，朝方向向量 (dx, dy)。
+
+    直接在世界坐标里用切线向量算两翼，不用 rotate 变换 —— 后者容易出现
+    旋转中心和朝向的偏差。底边比环身略宽，保证叠在环上时轮廓清晰。
+    """
+    n = math.hypot(dx, dy)
+    if n == 0:
+        return ""
+    dx, dy = dx / n, dy / n
+    px, py = -dy, dx  # 垂直方向
+    b1 = (x - dx * length + px * half, y - dy * length + py * half)
+    b2 = (x - dx * length - px * half, y - dy * length - py * half)
+    return (
+        '<path d="M %.1f %.1f L %.1f %.1f L %.1f %.1f Z" fill="%s" '
+        'stroke="%s" stroke-width="26" stroke-linejoin="round"/>'
+        % (x, y, b1[0], b1[1], b2[0], b2[1], fill, fill)
+    )
+
+
+def arc_path(cx, cy, r, a0_deg, a1_deg):
+    """用显式三次贝塞尔画一段圆弧，避开 SVG 弧线标志位（sweep/large-arc）方向的坑。
+
+    a0/a1 是屏幕角度（0°=右，90°=下，180°=左，270°=上），
+    沿角度增大方向从 a0 画到 a1。
+    """
+    a0, a1 = math.radians(a0_deg), math.radians(a1_deg)
+    # 贝塞尔控制点距离：r * 4/3 * tan(Δ/4)
+    d = a1 - a0
+    k = 4.0 / 3.0 * math.tan(d / 4.0)
+
+    p0 = (cx + r * math.cos(a0), cy + r * math.sin(a0))
+    p3 = (cx + r * math.cos(a1), cy + r * math.sin(a1))
+    c1 = (p0[0] - k * r * math.sin(a0), p0[1] + k * r * math.cos(a0))
+    c2 = (p3[0] + k * r * math.sin(a1), p3[1] - k * r * math.cos(a1))
+    return (
+        "M %.1f %.1f C %.1f %.1f %.1f %.1f %.1f %.1f"
+        % (p0[0], p0[1], c1[0], c1[1], c2[0], c2[1], p3[0], p3[1])
+    )
+
+
+def tapered_arc(cx, cy, r, a0_deg, a1_deg, w_start, w_end, fill=WHITE,
+                arrow_from=0.80, arrow_len=0.20):
+    """一条圆环带，末端收成一个短促的箭头。
+
+    宽度不是全程渐变：环身保持等宽，只在最后 arrow_len 比例的区间里
+    快速收窄成箭头尖。渐变全程会变成羽毛状，没有箭头的样子。
+    内外侧共用同一个收窄节奏，箭尖才会收成一个点而不是留豁口。
+    """
+    a0, a1 = math.radians(a0_deg), math.radians(a1_deg)
+    steps = 96
+    outer, inner = [], []
+    tip = None
+    for i in range(steps + 1):
+        t = i / steps
+        a = a0 + (a1 - a0) * t
+        # 末端区间内从 w_start 快速收到 w_end，其余保持等宽
+        if t <= arrow_from:
+            w = w_start
+        else:
+            k = (t - arrow_from) / max(arrow_len, 1e-6)
+            w = w_start + (w_end - w_start) * (k ** 0.55)
+        w /= 2.0
+        ca, sa = math.cos(a), math.sin(a)
+        ox, oy = cx + (r + w) * ca, cy + (r + w) * sa
+        ix, iy = cx + (r - w) * ca, cy + (r - w) * sa
+        outer.append((ox, oy))
+        inner.append((ix, iy))
+        tip = (ox, oy, ix, iy)
+    # 末端内外侧收敛到同一点，闭合成实心箭头
+    tipx, tipy = (tip[0] + tip[2]) / 2.0, (tip[1] + tip[3]) / 2.0
+    outer[-1] = (tipx, tipy)
+    inner[-1] = (tipx, tipy)
+    d = "M %.1f %.1f " % outer[0]
+    d += " ".join("L %.1f %.1f" % p for p in outer[1:])
+    d += " ".join("L %.1f %.1f" % p for p in reversed(inner[1:]))
+    return d + " Z"
+
+
+def glyph_loop_refined():
+    """E3「环-精」：保住原版的圆形骨架，末端收成箭头。
+
+    E2 改成 U 形回路后丢了优雅感，退回圆形。这一版把箭头和环身做成
+    同一块几何（环带末端收窄），不再是外挂三角形；中心点是绿色主机。
+    """
+    r = 246
+    parts = [
+        '<path d="%s" fill="%s"/>'
+        % (tapered_arc(512, 512, r, 62, 296, 96, 10, arrow_from=0.86, arrow_len=0.14), WHITE),
+        '<circle cx="512" cy="512" r="78" fill="%s"/>' % GREEN,
+    ]
+    return "\n  ".join(parts)
+
+
+def glyph_loop_dual():
+    """E4「环-双」：断成两段的双向圆弧，两段各收出一个箭头。
+
+    单箭头圆环 = 系统的"刷新"。双箭头圆弧读作"两个方向来回"，
+    正好是 Apply / Rollback 的可逆语义，且不是任何系统符号。
+    """
+    r = 244
+    parts = [
+        '<path d="%s" fill="%s"/>'
+        % (tapered_arc(512, 512, r, 194, 346, 86, 10, arrow_from=0.86, arrow_len=0.14), WHITE),
+        '<path d="%s" fill="%s"/>'
+        % (tapered_arc(512, 512, r, 14, 166, 86, 10, arrow_from=0.86, arrow_len=0.14), WHITE),
+        '<circle cx="512" cy="512" r="72" fill="%s"/>' % GREEN,
+    ]
+    return "\n  ".join(parts)
+
+
 CONCEPTS = {
     "a-rows": ("A 行 / Rows", glyph_rows),
     "a2-rows-solid": ("A2 行-实 / Rows solid", glyph_rows_solid),
@@ -308,6 +419,8 @@ CONCEPTS = {
     "c-switch": ("C 双槽 / Switch", glyph_switch),
     "e-loop": ("E 环 / Loop", glyph_loop),
     "e2-loop-solid": ("E2 环-实 / Loop solid", glyph_loop_solid),
+    "e3-loop-refined": ("E3 环-精 / Loop refined", glyph_loop_refined),
+    "e4-loop-dual": ("E4 环-双 / Loop dual", glyph_loop_dual),
     "f-tree": ("F 树 / Tree", glyph_tree),
     "f2-tree-solid": ("F2 树-实 / Tree solid", glyph_tree_solid),
     "g-keys": ("G 宿主 / Host", glyph_host),
