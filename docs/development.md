@@ -101,13 +101,33 @@ make build-darwin-arm64
 make package-darwin    # = build-darwin-arm64 + verify-darwin-arm64
 ```
 
-`verify-darwin-arm64.sh` 会依次校验：`.app` 与包内 proxy 均为 arm64（lipo）、ad-hoc 签名有效（`codesign --verify --strict`）、proxy 包内自检通过（`mhost-dns-proxy -check`）、DMG 存在，并生成 `build-metadata.txt` 和 `SHA256SUMS`。
+`verify-darwin-arm64.sh` 校验两份产物，缺一不可：
+
+**构建目录里的 `mHost.app`**
+
+- 主程序与包内 proxy 均为 arm64（`lipo -archs`）
+- ad-hoc 签名有效（`codesign --verify --strict`；app 另加 `--deep`，包内 proxy 是嵌套代码，不递归验的话它自己坏了也发现不了）
+- proxy 包内自检通过（`mhost-dns-proxy -check`）
+- `Info.plist` 的 `CFBundleShortVersionString` 与 `mygo.json` 的 `version` 一致——mygo 是把这份配置写进 Info.plist 的，对不上说明产物不是这份配置打出来的
+
+**`*.dmg` 镜像**（用户真正下载的东西）
+
+- 文件名里的版本与 app 版本一致
+- 挂载 DMG，把里面的 app 取出来，**再走一遍上面那整套检查**，并比对 DMG 里与构建目录里的版本一致
+
+DMG 以往只查了文件在不在，里面装的是不是好包完全没验。现在镜像里的 app 架构不对、签名坏了、版本跟 tag 对不上，都会在 CI 就被拦下。
+
+校验通过后生成 `build-metadata.txt`（commit、tag、应用版本、Go/MyGo 版本、runner 架构、产物文件名）和 `SHA256SUMS`（DMG 校验和）。下游的 `scripts/publish-release.sh` 按 metadata 里记的文件名取产物，不再各自猜路径。
+
+> `build-metadata.txt` 里的 `commit` 取 checkout 后的 `HEAD`，不是 `GITHUB_SHA`：手动触发（`workflow_dispatch`）时 `GITHUB_SHA` 是触发分支的 commit，不是 tag 指向的 commit，记下来会指错构建。
 
 macOS 首次运行时需在「系统设置 → 隐私与安全性」放行自签名应用。
 
 ### 从 CI 获取正式产物
 
-master 或 PR 的 macOS CI（`.github/workflows/phase-2.yml`）会自动产出并上传 artifact，包含 `.app`、`.dmg`、`build-metadata.txt`、`SHA256SUMS`，可作为本地构建的对照基线。
+master 或 PR 的 macOS CI（`.github/workflows/phase-2.yml`）会自动产出并上传 artifact，包含 `.dmg`、`build-metadata.txt`、`SHA256SUMS`，可作为本地构建的对照基线。
+
+artifact 里不放裸 `.app`：artifact 打包不保留符号链接与可执行位，解压出来的 `.app` 跑不起来，容易被误判成构建坏了。要拿可直接运行的 app 包，用 Release 里的 `mHost.app.zip`（`ditto` 打的，权限位与符号链接都在）。
 
 ## 发布一个版本
 
@@ -127,7 +147,7 @@ git push origin v0.1
 | 工作流 | 触发 | 跑在哪 | 内容 |
 | --- | --- | --- | --- |
 | `CI`（`ci.yml`） | push master / PR | ubuntu | 格式、vet、单测、竞态、交叉编译 |
-| `Alpha packaging`（`phase-2.yml`） | push master / PR | macOS | 打包 `.app` / DMG + 校验，上传 artifact |
+| `Alpha packaging`（`phase-2.yml`） | push master / PR | macOS | 打包 `.app` / DMG + 校验（含挂载 DMG 验镜像内容），上传 artifact |
 | `Release`（`release.yml`） | push `v*` tag | macOS | 打包 + 校验 + 创建 draft Release |
 
 tag 的发布路径只在 `release.yml` 里，`phase-2.yml` 不监听 tag——否则同一个 tag 会打两次包，白白吃掉 macOS 分钟。
@@ -156,7 +176,7 @@ scripts/publish-release.sh publish v0.1 --dry-run
 | 工作流 | 跑在哪 | 内容 |
 | --- | --- | --- |
 | `CI`（`ci.yml`） | ubuntu | `gofmt` 格式门禁、`go vet`、单元测试 + 覆盖率、`go test -race` 竞态检测、`go build`、darwin/arm64 交叉编译 + vet |
-| `Alpha packaging`（`phase-2.yml`） | macOS | 打包 `.app` / DMG、签名、包内校验 |
+| `Alpha packaging`（`phase-2.yml`） | macOS | 打包 `.app` / DMG、签名、包内校验（DMG 镜像内容也校验） |
 | `AI Code Review`（`ai-review.yml`） | ubuntu | 以 `gevinyu` 身份在 PR 上发一条 AI 审查意见 |
 
 ### AI 审查的性质

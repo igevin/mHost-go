@@ -123,10 +123,11 @@ cmd_prepare() {
   go_version=$(read_meta go_version)
   mygo_version=$(read_meta mygo_version)
 
-  # mygo.json 里的版本是应用包自身的版本（CFBundleShortVersionString），
-  # 与 tag 的发布线不一定相同，Release 说明里两者都写清楚。
+  # 应用包自身的版本由 verify 脚本校验过，记在 build-metadata.txt 里，
+  # 直接取，不用再解一遍 mygo.json。它与 tag 的发布线不一定相同，Release
+  # 说明里两者都写清楚。
   local app_version
-  app_version=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$root/mygo.json" | head -n 1)
+  app_version=$(read_meta app_version)
   [ -n "$app_version" ] || app_version="未知"
 
   cat >"$notes_file" <<EOF
@@ -215,6 +216,8 @@ cmd_publish() {
   local tag="$1" dry_run="$2"
 
   [ -f "$notes_file" ] || die "缺少 $notes_file，请先运行 scripts/publish-release.sh prepare $tag"
+  [ -f "$output/build-metadata.txt" ] ||
+    die "缺少 build-metadata.txt，请先运行 scripts/verify-darwin-arm64.sh"
 
   local dmg
   dmg=$(resolve_artifact dmg)
