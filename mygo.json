@@ -6,6 +6,7 @@
   "main": "./cmd/mhost",
   "out": "build",
   "macos": {
-    "signingIdentity": "-"
+    "signingIdentity": "-",
+    "icon": "resources/AppIcon.icns"
   }
 }

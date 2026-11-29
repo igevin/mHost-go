@@ -63,9 +63,25 @@
 <body>
 
 <h1>mHost 应用图标 · 概念方向</h1>
-<p class="lede">十四个方向，全部为图形隐喻，不使用字母表意。每张卡片给出大图、常用小尺寸、托盘单色版（macOS template 图标），以及这个图形在 mHost 的功能语境里代表什么。</p>
+<p class="lede">十三个方向，全部为图形隐喻，不使用字母表意。每张卡片给出大图、常用小尺寸、托盘单色版（macOS template 图标），以及这个图形在 mHost 的功能语境里代表什么。</p>
 <div class="note">
-  <b>约束</b>：已有其他 M 开头的 App，因此放弃字母/字标路线（字母标在一组 App 里会互相稀释）。全部改用概念隐喻：宿主、映射、分岔、关口。<br><b>本轮新增</b>：对「行 / 树 / 环」做 22px 菜单栏实测，原版小尺寸糊掉，各出加粗改进（A2 / F2）。「环」方向按反馈放弃 U 形回路（E2）与 C 形缺口（E3），确定走双向弧：E4 初版、E5 细化（缺口放宽 + 标准箭头构造）、E6 错位旋转形。
+  <b>约束</b>：已有其他 M 开头的 App，因此放弃字母/字标路线（字母标在一组 App 里会互相稀释）。全部改用概念隐喻：宿主、映射、分岔、关口。<br>
+  <b>结论</b>：<b>已选定 E6「环-旋」</b>，并已落成成品资源（<code>resources/icon.png</code> + <code>resources/AppIcon.icns</code> + <code>internal/desktop/assets/tray-icon.png</code>）。<br>
+  <b>迭代</b>：「行 / 树」做了 22px 菜单栏实测，原版小尺寸糊掉，各出加粗改进（A2 / F2）。「环」方向按反馈依次放弃 U 形回路（E2）与 C 形缺口（E3），确定走双向弧：E4 初版、E5 细化、E6 错位旋转形。
+</div>
+
+<div class="scale" style="margin-top:0;margin-bottom:40px">
+  <h2>终选 E6 · 成品资源</h2>
+  <div class="row">
+    <img src="png/icon-1024.png" width="150">
+    <img src="png/icon-256.png" width="96">
+    <img src="png/icon-128.png" width="64">
+    <img src="png/icon-64.png" width="40">
+    <img src="png/icon-32.png" width="32">
+    <img src="png/icon-16.png" width="16">
+    <img src="png/tray-44.png" width="44" style="background:#f4f4f5;border:1px solid #d9d9de;border-radius:6px;padding:4px">
+    <span class="lbl" style="width:auto;align-self:center">1024 / 256 / 128 / 64 / 32 / 16 &nbsp;·&nbsp; 托盘 44px</span>
+  </div>
 </div>
 
 <div class="grid">
@@ -119,15 +135,15 @@
     <div class="tray"><img src="svg/tray-e5-loop-dual-refined.png"><span>托盘 template（单色，去中心点）</span></div>
     <p class="why"><b>做法</b>：缺口从 28° 放宽到 62°，箭头改用"等宽弧带 + 独立三角"
     的标准构造（之前让环带内外侧同时收窄，得到的是钝楔形，读起来像缺口）。<br>
-    <b>优点</b>：<span class="flag">推荐</span>两段弧完整、箭头方向明确，
+    <b>优点</b>：<span class="flag warn">备选</span>两段弧完整、箭头方向明确，
     双向语义正是 Apply / Rollback 的可逆性，且不是任何系统符号。<br>
     <b>风险</b>：托盘版必须去掉中心点，否则 22px 下与环身粘连。</p>
   </div>
 
-  <div class="card">
-    <div class="no">Concept E6 · 新</div>
+  <div class="card" style="border-color:#2563eb;box-shadow:0 0 0 3px #eff6ff">
+    <div class="no">Concept E6 · <span class="flag" style="margin-left:0">已选定</span></div>
     <h3>环-旋 <span style="color:#a1a1aa;font-weight:400">Loop spiral</span></h3>
-    <div class="cn">两段弧沿圆周错开，读起来是两条首尾相衔的流向</div>
+    <div class="cn">两段不等长的弧，缺口斜向相对，读起来是一个旋转</div>
     <div class="hero">
       <img class="big" src="svg/app-e6-loop-spiral.png">
       <div class="sizes">
@@ -135,11 +151,13 @@
         <figure><img src="svg/app-e6-loop-spiral-32.png" width="32"><figcaption>32</figcaption></figure>
       </div>
     </div>
-    <div class="tray"><img src="svg/tray-e6-loop-spiral.png"><span>托盘 template（单色，去中心点）</span></div>
-    <p class="why"><b>做法</b>：E5 两段弧上下对称、缺口相对，静态。E6 沿圆周错开约 180°/172°，
-    缺口不再对称，读起来像一条连续的循环。<br>
-    <b>优点</b>：循环感最强，最像"一直在转"的常驻托盘应用。<br>
-    <b>风险</b>：<span class="flag warn">略像 S 形</span>可能读成别的符号。</p>
+    <div class="tray"><img src="svg/tray-e6-loop-spiral.png"><span>托盘 template（单色，专用加粗版）</span></div>
+    <p class="why"><b>做法</b>：长弧 170°、短弧 130°，两个缺口都留 30° 且斜向相对；
+    箭头用"等宽弧带 + 外张三角"构造 —— 底边比弧身宽才有肩，视线才抓得到箭头。<br>
+    <b>优点</b>：<span class="flag">已选定</span>循环感最强，最像"一直在转"的常驻托盘应用；
+    缺口斜向相对，视线自然被推成旋转。<br>
+    <b>托盘版单独画</b>：环带 84 → 150、半径 244 → 370、缺口 30° → 40°，
+    22px 下仍读得出"两个方向在转"。</p>
   </div>
 
   <div class="card">
@@ -324,8 +342,8 @@
   <h2>我的推荐</h2>
   <table>
     <tr><th>方向</th><th>品牌辨识</th><th>小尺寸存活</th><th>语义贴合</th><th>不与 M 系冲突</th><th>判断</th></tr>
-    <tr><td>E5 环-双-精</td><td>中高</td><td>高</td><td>高</td><td>是</td><td>双向语义最贴，箭头方向明确，托盘去中心点</td></tr>
-    <tr><td>E6 环-旋</td><td>中高</td><td>高</td><td>高</td><td>是</td><td>循环感最强，略像 S 形</td></tr>
+    <tr><td><b>E6 环-旋</b></td><td>中高</td><td>高</td><td>高</td><td>是</td><td><b>已选定</b>：不等长双弧 + 斜向缺口，托盘版单独加粗</td></tr>
+    <tr><td>E5 环-双-精</td><td>中高</td><td>高</td><td>高</td><td>是</td><td>备选：两段等长，构图更对称</td></tr>
     <tr><td>E4 环-双</td><td>中高</td><td>中</td><td>高</td><td>是</td><td>双向语义最贴，但单色托盘下粘连</td></tr>
     <tr><td>F2 树-实</td><td>中</td><td>高</td><td>高</td><td>是</td><td>加粗后小尺寸成立，DNS 语言</td></tr>
     <tr><td>A2 行-实</td><td>中</td><td>高</td><td>最高</td><td>是</td><td>语义最贴，和现有托盘图标同源</td></tr>
