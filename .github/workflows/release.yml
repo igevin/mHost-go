@@ -1,0 +1,73 @@
+# Release 流水线：`v*` tag push 时，在 macOS Apple silicon runner 上打包，
+# 并把产物挂到该 tag 的 GitHub Release 上。
+#
+# 职责边界：gofmt / go vet / go test 由 ci.yml 负责（ubuntu runner）；
+# phase-2.yml 负责 PR 与 master 上的 Alpha 打包演练。tag 的发布路径只在本
+# 文件里，避免同一个 tag 触发两次 macOS 打包，白白吃掉 macOS 分钟。
+#
+# 设计沿用源项目（igevin/mHost）的 release.yml：tag 触发 + macOS runner +
+# draft release。Release 建为 draft，是因为本项目的产物是 ad-hoc 自签名、
+# 未公证的 Alpha，要先在 M 系列 Mac 真机验证（docs/phase-3/alpha-verification.md）
+# 再由人手动发布。
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+# 创建 Release 与上传 asset 需要 contents: write。
+# 显式声明，覆盖仓库级的默认 token 权限设置。
+permissions:
+  contents: write
+
+# 同一个 tag 重跑时不并发：并发会导致两个 job 抢同一个 Release。
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release darwin/arm64
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      # tag push 时 checkout 默认检出该 tag，产物与 tag 指向的提交一致
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify Apple silicon runner
+        run: test "$(uname -m)" = arm64
+
+      - name: Build arm64 app and DNS proxy
+        run: ./scripts/build-darwin-arm64.sh
+
+      - name: Verify packaged app
+        run: ./scripts/verify-darwin-arm64.sh
+
+      # 先准备资产再发布：发布失败时这一步已经把产物留成 workflow artifact，
+      # 至少还能手工取回。
+      - name: Prepare release assets
+        run: ./scripts/publish-release.sh prepare "${{ github.ref_name }}"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: mhost-release-${{ github.ref_name }}-darwin-arm64
+          path: |
+            build/darwin-arm64/*.app
+            build/darwin-arm64/*.app.zip
+            build/darwin-arm64/*.dmg
+            build/darwin-arm64/build-metadata.txt
+            build/darwin-arm64/SHA256SUMS
+            build/darwin-arm64/RELEASE_NOTES.md
+          if-no-files-found: error
+
+      - name: Publish draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/publish-release.sh publish "${{ github.ref_name }}"

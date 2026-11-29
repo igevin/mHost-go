@@ -109,6 +109,44 @@ macOS 首次运行时需在「系统设置 → 隐私与安全性」放行自签
 
 master 或 PR 的 macOS CI（`.github/workflows/phase-2.yml`）会自动产出并上传 artifact，包含 `.app`、`.dmg`、`build-metadata.txt`、`SHA256SUMS`，可作为本地构建的对照基线。
 
+## 发布一个版本
+
+打 `v*` tag 会触发 `Release` 工作流（`.github/workflows/release.yml`）：在 macOS Apple silicon runner 上打包，产出 `.app` / `.dmg`，并挂到该 tag 的 GitHub Release 上。
+
+```sh
+git tag -a v0.1 -m "Release v0.1"
+git push origin v0.1
+```
+
+工作流跑完，Release 处于 **draft** 状态，资产包括 `.dmg`、`mHost.app.zip`、`SHA256SUMS`、`build-metadata.txt`。产物是 ad-hoc 自签名、未公证的 Alpha，要按 [phase-3 真机验证清单](phase-3/alpha-verification.md) 在 M 系列 Mac 上验证通过，再在 GitHub 上手动发布这个 draft。
+
+### 三个工作流各管一段
+
+| 工作流 | 触发 | 跑在哪 | 内容 |
+| --- | --- | --- | --- |
+| `CI`（`ci.yml`） | push master / PR | ubuntu | 格式、vet、单测、竞态、交叉编译 |
+| `Alpha packaging`（`phase-2.yml`） | push master / PR | macOS | 打包 `.app` / DMG + 校验，上传 artifact |
+| `Release`（`release.yml`） | push `v*` tag | macOS | 打包 + 校验 + 创建 draft Release |
+
+tag 的发布路径只在 `release.yml` 里，`phase-2.yml` 不监听 tag——否则同一个 tag 会打两次包，白白吃掉 macOS 分钟。
+
+### 本地演练发布
+
+`scripts/publish-release.sh` 是发布工作流里的那两步，可以本地单独跑：
+
+```sh
+make package-darwin                              # 先在 macOS 上产出 .app + DMG
+scripts/publish-release.sh prepare v0.1          # 压缩 .app、重算 SHA256SUMS、生成说明
+scripts/publish-release.sh prepare v0.1 --dry-run
+scripts/publish-release.sh publish v0.1 --dry-run
+```
+
+`publish` 需要 `GH_TOKEN` 或 `GITHUB_TOKEN`，并且是幂等的：Release 已存在时覆盖同名 asset，不会因为重跑工作流而失败。
+
+### tag 版本与应用包版本不是一回事
+
+`mygo.json` 的 `version` 是应用包自身的版本（`CFBundleShortVersionString`），由应用自己显示；tag 是发布线的版本号。两者当前不一致（tag `v0.1` 对应应用包版本 `0.3.0-alpha`），Release 说明里两者都写清楚。调整其中一方时要同步另一方，否则下载到的文件名和 Release 标题会对不上。
+
 ## PR 会自动跑什么
 
 每个指向 master 的 PR 会并行触发三个工作流：
