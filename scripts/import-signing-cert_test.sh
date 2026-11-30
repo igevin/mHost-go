@@ -34,7 +34,12 @@ find-identity)
   printf '1) ABCDEF0123456789 "mHost-go Code Signing"\n'
   ;;
 find-certificate)
-  printf 'SHA-1 hash: %s\n' "${STUB_CERT_HASH:-AABBCCDDEEFF00112233445566778899AABBCCDD}"
+  # 真机上 -Z 打印的是带冒号的 SHA-1 指纹：SHA-1 hash: AA:BB:CC:…
+  # 替身必须照这个格式写，否则脚本的正则在真机上匹配不到，测试却全绿。
+  case " $* " in
+  *" -p "*) exit 0 ;; # -p 要输出 PEM，这里不给，让脚本走 -Z 那条路
+  esac
+  printf 'SHA-1 hash: %s\n' "${STUB_CERT_HASH:-AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD}"
   ;;
 esac
 exit 0
@@ -45,7 +50,7 @@ export PATH="$work/bin:$PATH"
 # --- 造输入 -----------------------------------------------------------------
 cert_dir="$work/certs"
 mkdir -p "$cert_dir"
-printf 'AABBCCDDEEFF00112233445566778899AABBCCDD\n' >"$cert_dir/mHost-go-code-signing.sha1"
+printf 'AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD\n' >"$cert_dir/mHost-go-code-signing.sha1"
 
 p12="$work/signing.p12"
 printf 'fake p12\n' >"$p12"
@@ -145,11 +150,11 @@ check_log_contains "导入成功" "-T /usr/bin/codesign"
 
 # 5. 导入的证书必须与仓库里公开的那张一致：secret 里换了证书而没更新公开
 #    证书的话，用户信任的是另一张，签名与信任就对不上了
-export STUB_CERT_HASH="1111111111111111111111111111111111111111"
+export STUB_CERT_HASH="11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11"
 run 1 "证书指纹对不上要报错" -- --ci
 check_output_contains "证书指纹对不上要报错" "指纹"
 
-export STUB_CERT_HASH="AABBCCDDEEFF00112233445566778899AABBCCDD"
+export STUB_CERT_HASH="AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD"
 
 # 6. 本地模式导入默认钥匙串，不建临时钥匙串
 : >"$SECURITY_LOG"

@@ -173,7 +173,10 @@ if [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
   cert_sha1_file="$root/resources/signing/mHost-go-code-signing.sha1"
   [ -f "$cert_sha1_file" ] ||
     fail "用了签名证书但找不到公开证书指纹 $cert_sha1_file"
-  signing_cert_sha1=$(tr -d ' \r\n:' <"$cert_sha1_file")
+  # 指纹保持带冒号的原样（97:45:1A:…）：这跟仓库里的 .sha1 文件、
+  # security find-certificate -Z 打印的、以及 Release 说明里让用户核对的
+  # 形式都一样，用户逐字比对才对得上。
+  signing_cert_sha1=$(tr -d ' \r\n' <"$cert_sha1_file")
 fi
 
 {

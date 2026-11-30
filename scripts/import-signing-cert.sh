@@ -112,19 +112,48 @@ password="${MACOS_SIGNING_PASSWORD:-}"
 [ -n "$password" ] ||
   die "缺少 MACOS_SIGNING_PASSWORD：CI 里没有人能回答交互式提示"
 
+# 取钥匙串里某张证书的 SHA-1 指纹（40 位十六进制，不带冒号）。
+#
+# 优先用 PEM + openssl 算：security find-certificate -Z 打印的格式在不同
+# 系统版本上不一样（有带冒号的、有不带的），拿正则去抠「连续 40 位十六
+# 进制」在带冒号的格式上必然抠不出来。从 PEM 算没有这个歧义。
+# 拿不到 PEM 时再从 -Z 的输出里解析，冒号与大小写都归一。
+cert_fingerprint() {
+  local name="$1" bundle="$2" pem fp
+  if command -v openssl >/dev/null 2>&1; then
+    pem=$(security find-certificate -c "$name" -p "$bundle" 2>/dev/null || true)
+    if printf '%s' "$pem" | grep -q "BEGIN CERTIFICATE"; then
+      fp=$(printf '%s\n' "$pem" | openssl x509 -noout -fingerprint -sha1 2>/dev/null |
+        sed 's/.*=//' | tr -d ':\r\n ' | tr '[:lower:]' '[:upper:]')
+      if [ -n "$fp" ]; then
+        printf '%s' "$fp"
+        return 0
+      fi
+    fi
+  fi
+  security find-certificate -c "$name" -Z "$bundle" 2>/dev/null |
+    sed -n 's/.*[Hh][Aa][Ss][Hh][[:space:]]*[:=][[:space:]]*//p' | sed -n '1p' |
+    tr -d ':\r\n ' | tr '[:lower:]' '[:upper:]'
+}
+
 # --- 导入钥匙串 -------------------------------------------------------------
+#
+# 这个脚本的 stdout 只输出 identity 名字（workflow 用 $(...) 捕获），所以
+# 下面每条 security 命令的输出都要赶到 stderr：security 自己的提示
+# （「1 certificate imported.」、钥匙串列表、钥匙串路径）都是 stdout，
+# 混进来会让捕获到的 identity 变成多行垃圾。
 if [ "$ci_mode" = true ]; then
   # CI 用一次性钥匙串：runner 是临时的，不用管清理；本地误用 --ci 时
   # 下次同名钥匙串会被先删掉重建。
   keychain="${keychain:-mhost-go-signing}"
   security delete-keychain "$keychain" >/dev/null 2>&1 || true
-  security create-keychain -p "$password" "$keychain"
+  security create-keychain -p "$password" "$keychain" >&2
   # codesign 只在钥匙串搜索列表里找 identity，新建的钥匙串不在列表里就
   # 签不了（报找不到指定的 identity）。CI 里没有别的东西要用，把列表换成
   # 只有这个钥匙串。
-  security list-keychains -d user -s "$keychain"
-  security set-keychain-settings -t 3600 "$keychain"
-  security unlock-keychain -p "$password" "$keychain"
+  security list-keychains -d user -s "$keychain" >&2
+  security set-keychain-settings -t 3600 "$keychain" >&2
+  security unlock-keychain -p "$password" "$keychain" >&2
   target="$keychain"
 else
   target=$(security default-keychain | tr -d '"')
@@ -134,7 +163,7 @@ else
 fi
 
 # -T 把私钥的使用授权给 codesign 与 security：不加的话 codesign 会在
-# 钥匙串授权对话框上等人回答，CI 里没人能点，构��就卡死在那儿。
+# 钥匙串授权对话框上等人回答，CI 里没人能点，构建就卡死在那儿。
 # 导入内容。先直接导 P12：私钥与证书在同一个包里，macOS 才会把它们配成
 # 一个 identity（分开导入的话，证书与私钥配不上对，find-identity 找不到
 # 带私钥的 identity）。拆成 PEM 单独导入留作兜底：macOS 的 security 对
@@ -155,7 +184,7 @@ fi
 
 imported=false
 if security import "$p12_file" -k "$target" -P "$password" \
-  -T /usr/bin/codesign -T /usr/bin/security; then
+  -T /usr/bin/codesign -T /usr/bin/security >&2; then
   printf '直接导入 P12 成功\n' >&2
   imported=true
 fi
@@ -169,16 +198,16 @@ if [ "$imported" != true ]; then
     -out "$cert_pem" >/dev/null 2>&1; then
     printf '拆成 PEM 后分别导入\n' >&2
     if security import "$key_pem" -k "$target" \
-      -T /usr/bin/codesign -T /usr/bin/security &&
+      -T /usr/bin/codesign -T /usr/bin/security >&2 &&
       security import "$cert_pem" -k "$target" \
-        -T /usr/bin/codesign -T /usr/bin/security; then
+        -T /usr/bin/codesign -T /usr/bin/security >&2; then
       imported=true
     fi
   fi
 fi
 [ "$imported" = true ] || die "导入证书失败"
-security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$target"
-security unlock-keychain -p "$password" "$target"
+security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$target" >&2
+security unlock-keychain -p "$password" "$target" >&2
 
 # --- 找出 identity ----------------------------------------------------------
 # find-identity 的输出形如： 1) 0123ABCD... "mHost-go Code Signing"
@@ -203,11 +232,12 @@ fi
 published="$cert_dir/$cert_name.sha1"
 [ -f "$published" ] || die "找不到公开证书指纹 $published"
 
+# 两边的冒号都去掉再比：公开的指纹文件是带冒号的（97:45:1A:…），
+# security 打印出来的也是带冒号的。
 expected=$(tr -d ' \r\n:' <"$published" | tr '[:lower:]' '[:upper:]')
 [ -n "$expected" ] || die "公开证书指纹文件是空的：$published"
 
-actual=$(security find-certificate -c "$identity" -Z "$target" |
-  grep -oE '[0-9A-Fa-f]{40}' | sed -n '1p' | tr '[:lower:]' '[:upper:]')
+actual=$(cert_fingerprint "$identity" "$target")
 [ -n "$actual" ] || die "拿不到导入证书的指纹"
 if [ "$actual" != "$expected" ]; then
   die "导入的证书与仓库公开的证书不是同一张（指纹对不上）：导入的是 $actual，公开的是 $expected"
