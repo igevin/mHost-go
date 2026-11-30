@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """mHost 应用图标概念稿生成器。
 
-从零设计，不参考历史版本。输出每个概念的三份素材：
+从零设计，不参考历史版本。输出每个概念的两份素材：
   - app-<name>.svg    1024 画布 + macOS 风格 squircle 容器（应用图标）
-  - light-<name>.svg  浅色背景单色标记（判断剪影与留白用）
   - tray-<name>.svg   透明背景黑色单色（托盘 template 图标，18pt 网格）
 
 画布按 macOS 应用图标规范：1024x1024，容器为 824x824 的 superellipse，
 四周留 100px 边距。字形几何全部定义在 1024 坐标系内。
+
+SVG 是生成物，不入库（.gitignore 挡着）：这个文件才是几何的唯一真相，
+SVG 只是喂给 rsvg-convert 的中间格式。改动设计改这里，然后跑
+build_assets.py 重新渲染。
+
+早先还有第三份 light-<name>.svg（浅色背景单色标记），用来判断剪影和留白。
+方向定稿之后它就没用了——留着只会让 svg/ 多出 13 个没人引用的文件，
+所以已经停掉。
 """
 
 import math
@@ -48,15 +55,6 @@ def app_svg(glyph):
     </linearGradient>
   </defs>
   <path d="{squircle_path()}" fill="url(#bg)"/>
-  {glyph}
-</svg>
-"""
-
-
-def mark_svg(glyph, bg=None):
-    bg_rect = f'<rect width="1024" height="1024" fill="{bg}"/>' if bg else ""
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  {bg_rect}
   {glyph}
 </svg>
 """
@@ -448,12 +446,12 @@ TRAY_OVERRIDES = {
 
 def main():
     os.makedirs(SVG_DIR, exist_ok=True)
+    keep = set()
     for slug, (label, fn) in CONCEPTS.items():
         g = fn()
         with open(os.path.join(SVG_DIR, f"app-{slug}.svg"), "w") as f:
             f.write(app_svg(g))
-        with open(os.path.join(SVG_DIR, f"light-{slug}.svg"), "w") as f:
-            f.write(mark_svg(g, "#f4f4f5"))
+        keep.add("app-%s.svg" % slug)
         override = TRAY_OVERRIDES.get(slug)
         if override is not None:
             tray = tray_svg(override())
@@ -463,7 +461,16 @@ def main():
             tray = tray_svg(g)
         with open(os.path.join(SVG_DIR, f"tray-{slug}.svg"), "w") as f:
             f.write(tray)
+        keep.add("tray-%s.svg" % slug)
         print("wrote", slug)
+
+    # 已经下线的概念留下的 SVG 要删掉。留着的话，页面要是还引用着那个旧名字，
+    # 构建脚本会拿旧设计渲染出旧图，而不是报错说源不存在——真相被生成物顶替了。
+    # 同目录下的 PNG 不归这里管（那些是 build_assets.py 渲染出来的产物）。
+    for name in sorted(os.listdir(SVG_DIR)):
+        if name.endswith(".svg") and name not in keep:
+            os.remove(os.path.join(SVG_DIR, name))
+            print("removed stale", name)
 
 
 if __name__ == "__main__":
