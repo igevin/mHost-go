@@ -161,6 +161,8 @@ AES-256 + PBKDF2 + SHA-256，macOS 的 `security import` 读不了，会报
 
 CI（`release.yml` 与 `phase-2.yml`）先跑 `scripts/import-signing-cert.sh --ci`：把 P12 导入一个临时钥匙串，核对导入的证书与仓库里公开的那张是同一张（比对指纹），然后把 identity 名字写进 `MACOS_SIGNING_IDENTITY`。`scripts/build-darwin-arm64.sh` 看到这个变量就用它签（`mygo build -sign`），app 与 DMG 都带着这张证书。
 
+> `mygo build -sign` 在 mygo v0.10.0 里是有的（`cmd/mygo/build.go` 注册的旗标，参数是 identity 名字）；不传时用 `mygo.json` 的 `macos.signingIdentity`，本仓库写的是 `-`，也就是 ad-hoc 签名。
+
 仓库没配这两个 Secret 时，CI 退回 ad-hoc 签名，照样能发版；配了但导入失败（比如换了证书却没更新公开证书）则直接失败——不能悄悄发一个签名与信任对不上的包。
 
 ### 换证书
