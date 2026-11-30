@@ -45,10 +45,12 @@ jobs:
             shift
             echo "----- $label -----"
             new_kc
-            "$@" 2>&1
+            # </dev/null：security 缺密码时会等人输入，CI 里没人能答，会把
+            # 整个 job 挂住。这里让它直接失败。
+            "$@" </dev/null 2>&1
             echo "exit=$?"
             echo "find-identity:"
-            security find-identity -v probe.keychain 2>&1
+            security find-identity -v probe.keychain </dev/null 2>&1
           }
 
           try "A: -P 只给文件密码" security import "$p12" -k probe.keychain -P "$MACOS_SIGNING_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
@@ -64,14 +66,14 @@ jobs:
 
           new_kc
           echo "----- F: 先私钥后证书 -----"
-          security import "$work/key.pem" -k probe.keychain -T /usr/bin/codesign -T /usr/bin/security 2>&1
-          security import "$work/cert.pem" -k probe.keychain -T /usr/bin/codesign -T /usr/bin/security 2>&1
+          security import "$work/key.pem" -k probe.keychain -T /usr/bin/codesign -T /usr/bin/security </dev/null 2>&1
+          security import "$work/cert.pem" -k probe.keychain -T /usr/bin/codesign -T /usr/bin/security </dev/null 2>&1
           security find-identity -v probe.keychain 2>&1
 
           new_kc
           echo "----- G: 先证书后私钥 -----"
-          security import "$work/cert.pem" -k probe.keychain -T /usr/bin/codesign -T /usr/bin/security 2>&1
-          security import "$work/key.pem" -k probe.keychain -T /usr/bin/codesign -T /usr/bin/security 2>&1
+          security import "$work/cert.pem" -k probe.keychain -T /usr/bin/codesign -T /usr/bin/security </dev/null 2>&1
+          security import "$work/key.pem" -k probe.keychain -T /usr/bin/codesign -T /usr/bin/security </dev/null 2>&1
           security find-identity -v probe.keychain 2>&1
 
           echo "----- H: 用 runner 自己的 openssl 重新导出 P12 再导入 -----"
@@ -79,5 +81,5 @@ jobs:
             -name "mHost-go Code Signing" -passout "pass:$MACOS_SIGNING_PASSWORD" 2>&1 | head -3
           openssl pkcs12 -info -in "$work/native.p12" -passin "pass:$MACOS_SIGNING_PASSWORD" -nokeys -nocerts 2>&1 | head -6
           new_kc
-          security import "$work/native.p12" -k probe.keychain -P "$MACOS_SIGNING_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security 2>&1
+          security import "$work/native.p12" -k probe.keychain -P "$MACOS_SIGNING_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security </dev/null 2>&1
           security find-identity -v probe.keychain 2>&1
