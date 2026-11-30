@@ -23,6 +23,7 @@
 #   MACOS_SIGNING_P12       P12 的 base64 内容（CI 从 secret 读，优先于文件）
 #   MACOS_SIGNING_PASSWORD  P12 密码
 #   MACOS_SIGNING_CERT_DIR  公开证书目录，默认 resources/signing
+#   MACOS_SIGNING_PROBE_TIMEOUT  试签最多等多少秒，默认 30
 #
 # stdout 只输出 identity 名字（workflow 捕获成 MACOS_SIGNING_IDENTITY），
 # 其余信息一律走 stderr。
@@ -33,6 +34,7 @@ cd "$root"
 
 cert_dir="${MACOS_SIGNING_CERT_DIR:-$root/resources/signing}"
 cert_name="mHost-go-code-signing"
+probe_timeout="${MACOS_SIGNING_PROBE_TIMEOUT:-30}"
 
 ci_mode=false
 keychain=""
@@ -85,6 +87,22 @@ decode_p12() {
   return 1
 }
 
+# 取证书的 CN（common name），也就是 identity 的名字。
+#
+# openssl 各版本打印 subject 的格式不一样：OpenSSL 3 是 "CN = 名字, O = …"，
+# OpenSSL 1.x 与 LibreSSL 是 "/CN=名字/O=…"。两种都要认，否则同一个脚本在
+# 不同机器上会一会儿有名字一会儿没有。
+cert_cn() {
+  local subject="$1" cn
+  # openssl 打印的是 "subject=CN = 名字"，先把前缀去掉。
+  subject=$(printf '%s' "$subject" | sed 's/^[[:space:]]*subject=//')
+  cn=$(printf '%s' "$subject" | tr ',' '\n' |
+    sed -n 's/^[[:space:]]*CN[[:space:]]*=[[:space:]]*//p' | sed -n '1p')
+  [ -n "$cn" ] || cn=$(printf '%s' "$subject" | tr '/' '\n' |
+    sed -n 's/^[[:space:]]*CN[[:space:]]*=[[:space:]]*//p' | sed -n '1p')
+  printf '%s' "$cn"
+}
+
 # --- 找到证书 ---------------------------------------------------------------
 p12_file="${MACOS_SIGNING_P12_FILE:-}"
 tmp_p12=""
@@ -112,35 +130,11 @@ password="${MACOS_SIGNING_PASSWORD:-}"
 [ -n "$password" ] ||
   die "缺少 MACOS_SIGNING_PASSWORD：CI 里没有人能回答交互式提示"
 
-# 取钥匙串里某张证书的 SHA-1 指纹（40 位十六进制，不带冒号）。
-#
-# 优先用 PEM + openssl 算：security find-certificate -Z 打印的格式在不同
-# 系统版本上不一样（有带冒号的、有不带的），拿正则去抠「连续 40 位十六
-# 进制」在带冒号的格式上必然抠不出来。从 PEM 算没有这个歧义。
-# 拿不到 PEM 时再从 -Z 的输出里解析，冒号与大小写都归一。
-cert_fingerprint() {
-  local name="$1" bundle="$2" pem fp
-  if command -v openssl >/dev/null 2>&1; then
-    pem=$(security find-certificate -c "$name" -p "$bundle" 2>/dev/null || true)
-    if printf '%s' "$pem" | grep -q "BEGIN CERTIFICATE"; then
-      fp=$(printf '%s\n' "$pem" | openssl x509 -noout -fingerprint -sha1 2>/dev/null |
-        sed 's/.*=//' | tr -d ':\r\n ' | tr '[:lower:]' '[:upper:]')
-      if [ -n "$fp" ]; then
-        printf '%s' "$fp"
-        return 0
-      fi
-    fi
-  fi
-  security find-certificate -c "$name" -Z "$bundle" 2>/dev/null |
-    sed -n 's/.*[Hh][Aa][Ss][Hh][[:space:]]*[:=][[:space:]]*//p' | sed -n '1p' |
-    tr -d ':\r\n ' | tr '[:lower:]' '[:upper:]'
-}
-
 # --- 导入钥匙串 -------------------------------------------------------------
 #
 # 这个脚本的 stdout 只输出 identity 名字（workflow 用 $(...) 捕获），所以
 # 下面每条 security 命令的输出都要赶到 stderr：security 自己的提示
-# （「1 certificate imported.」、钥匙串列表、钥匙串路径）都是 stdout，
+# （「1 identity imported.」、钥匙串列表、钥匙串路径）都是 stdout，
 # 混进来会让捕获到的 identity 变成多行垃圾。
 if [ "$ci_mode" = true ]; then
   # CI 用一次性钥匙串：runner 是临时的，不用管清理；本地误用 --ci 时
@@ -164,67 +158,32 @@ fi
 
 # -T 把私钥的使用授权给 codesign 与 security：不加的话 codesign 会在
 # 钥匙串授权对话框上等人回答，CI 里没人能点，构建就卡死在那儿。
-# 导入内容。先直接导 P12：私钥与证书在同一个包里，macOS 才会把它们配成
-# 一个 identity（分开导入的话，证书与私钥配不上对，find-identity 找不到
-# 带私钥的 identity）。拆成 PEM 单独导入留作兜底：macOS 的 security 对
-# PKCS#12 的支持有限，有些格式读不了。
 #
-# 诊断信息要打出来：导入失败时，security 只会说一句「格式不认识」，不打印
-# 文件长什么样、能不能被 openssl 解析，根本看不出是哪一步坏了。
+# 导入分三步：拆成 PEM、核对证书、按 macOS 认得的格式重新打包再导入。
+#
+# 为什么非要「重新打包」：PKCS#12 v1 的加密细节各版本 openssl 不一样
+# （KDF 用的哈希、袋子的加密算法都可能不同），macOS 的 security import
+# 只认其中一种。别的机器打出来的 P12 在 macOS 上会报
+# "SecKeychainItemImport: Unknown format in import"，而同一台 macOS 自己
+# 的 openssl 打出来的就没事。所以在本地用本地 openssl 按固定参数重打一遍，
+# 格式就跟这台 macOS 认的了。
+#
+# 私钥与证书必须在同一个包里导入，macOS 才会把它们配成一个 identity；
+# 分开导入的话两边是两个独立条目，codesign 找不到带私钥的 identity。
+key_pem="$tmpdir/signing-key.pem"
+cert_pem="$tmpdir/signing-cert.pem"
+macos_p12="$tmpdir/signing-macos.p12"
+
 printf '导入的证书文件：%s（%s 字节，开头 %s）\n' \
   "$p12_file" "$(wc -c <"$p12_file" | tr -d ' ')" \
   "$(od -An -tx1 -N8 "$p12_file" | tr -s ' ' | sed 's/^ //')" >&2
-if command -v openssl >/dev/null 2>&1; then
-  if openssl pkcs12 -info -in "$p12_file" -passin "pass:$password" -nokeys -nocerts >/dev/null 2>&1; then
-    printf 'openssl 能解析这个 P12\n' >&2
-  else
-    printf 'openssl 也解析不了这个 P12\n' >&2
-  fi
-fi
 
-imported=false
-if security import "$p12_file" -k "$target" -P "$password" \
-  -T /usr/bin/codesign -T /usr/bin/security >&2; then
-  printf '直接导入 P12 成功\n' >&2
-  imported=true
-fi
-if [ "$imported" != true ]; then
-  key_pem="$tmpdir/signing-key.pem"
-  cert_pem="$tmpdir/signing-cert.pem"
-  if command -v openssl >/dev/null 2>&1 &&
-    openssl pkcs12 -in "$p12_file" -nocerts -nodes -passin "pass:$password" \
-    -out "$key_pem" >/dev/null 2>&1 &&
-    openssl pkcs12 -in "$p12_file" -clcerts -nokeys -passin "pass:$password" \
-    -out "$cert_pem" >/dev/null 2>&1; then
-    printf '拆成 PEM 后分别导入\n' >&2
-    if security import "$key_pem" -k "$target" \
-      -T /usr/bin/codesign -T /usr/bin/security >&2 &&
-      security import "$cert_pem" -k "$target" \
-        -T /usr/bin/codesign -T /usr/bin/security >&2; then
-      imported=true
-    fi
-  fi
-fi
-[ "$imported" = true ] || die "导入证书失败"
-security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$target" >&2
-security unlock-keychain -p "$password" "$target" >&2
+command -v openssl >/dev/null 2>&1 || die "找不到 openssl：拆包与重打包都要它"
 
-# --- 找出 identity ----------------------------------------------------------
-# find-identity 的输出形如： 1) 0123ABCD... "mHost-go Code Signing"
-# 用 sed 取第一行的引号内容。不用 head -n 1：head 先退出会让 security 写下一行
-# 时收到 EPIPE 而非零退出，脚本开了 pipefail，整条命令就失败了。
-identities=$(security find-identity -v -p codesigning "$target")
-identity=$(printf '%s\n' "$identities" | sed -n '1s/.*"\(.*\)"$/\1/p')
-if [ -z "$identity" ]; then
-  # 钥匙串里没有带私钥的代码签名 identity。把钥匙串里到底有什么打出来：
-  # 只说「没有 identity」看不出是证书没导进去、私钥没配上对，还是证书的
-  # 用途不被 codesigning 这个策略认。
-  printf '钥匙串里的 identity（不限用途）：\n' >&2
-  security find-identity -v "$target" >&2 || true
-  printf '钥匙串里的证书：\n' >&2
-  security find-certificate -a -Z "$target" >&2 || true
-  die "钥匙串里没有可用的代码签名 identity（导入的证书可能不是代码签名用途）"
-fi
+openssl pkcs12 -in "$p12_file" -nocerts -nodes -passin "pass:$password" \
+  -out "$key_pem" >/dev/null 2>&1 || die "P12 里读不出私钥（密码不对，或文件损坏）"
+openssl pkcs12 -in "$p12_file" -clcerts -nokeys -passin "pass:$password" \
+  -out "$cert_pem" >/dev/null 2>&1 || die "P12 里读不出证书（密码不对，或文件损坏）"
 
 # --- 核对证书是不是仓库里公开的那张 -----------------------------------------
 # secret 里换了证书、仓库里的公开证书没换的话，用户装的是另一张：签名与
@@ -233,15 +192,78 @@ published="$cert_dir/$cert_name.sha1"
 [ -f "$published" ] || die "找不到公开证书指纹 $published"
 
 # 两边的冒号都去掉再比：公开的指纹文件是带冒号的（97:45:1A:…），
-# security 打印出来的也是带冒号的。
-expected=$(tr -d ' \r\n:' <"$published" | tr '[:lower:]' '[:upper:]')
+# openssl 打印出来的也是带冒号的。
+published_fp=$(tr -d ' \r\n' <"$published")
+expected=$(printf '%s' "$published_fp" | tr -d ':' | tr '[:lower:]' '[:upper:]')
 [ -n "$expected" ] || die "公开证书指纹文件是空的：$published"
 
-actual=$(cert_fingerprint "$identity" "$target")
-[ -n "$actual" ] || die "拿不到导入证书的指纹"
+# actual_fp 保持 openssl 打印的样子（带冒号：97:45:1A:…），跟仓库里的
+# .sha1 文件、Release 说明里让用户核对的格式一致；actual 是去掉冒号的
+# 大写十六进制，只用来跟 expected 比。
+actual_fp=$(openssl x509 -in "$cert_pem" -noout -fingerprint -sha1 2>/dev/null |
+  sed 's/.*=//' | tr -d '\r\n ')
+actual=$(printf '%s' "$actual_fp" | tr -d ':' | tr '[:lower:]' '[:upper:]')
+[ -n "$actual" ] || die "算不出证书的 SHA-1 指纹"
 if [ "$actual" != "$expected" ]; then
-  die "导入的证书与仓库公开的证书不是同一张（指纹对不上）：导入的是 $actual，公开的是 $expected"
+  die "导入的证书与仓库公开的证书不是同一张（指纹对不上）：导入的是 $actual_fp，公开的是 $published_fp"
 fi
 
-printf '已导入签名证书：%s（指纹 %s）\n' "$identity" "$actual" >&2
+# identity 的名字就是证书的 CN（common name）。不靠 security find-identity
+# 找：自签名证书没被信任时它不列这个 identity（显示 0 valid identities），
+# 但 codesign 用这个名字照样签得了。
+subject=$(openssl x509 -in "$cert_pem" -noout -subject 2>/dev/null || true)
+identity=$(cert_cn "$subject")
+[ -n "$identity" ] || die "证书里没有 CN，算不出 identity 的名字"
+
+# 按 macOS 认得的格式重新打包：SHA-1 MAC + 3DES 的袋子 + PKCS#12 v1 的 KDF。
+openssl pkcs12 -export -out "$macos_p12" -inkey "$key_pem" -in "$cert_pem" \
+  -name "$identity" -passout "pass:$password" \
+  -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1 >/dev/null 2>&1 ||
+  die "重新打包 P12 失败"
+
+security import "$macos_p12" -k "$target" -P "$password" \
+  -T /usr/bin/codesign -T /usr/bin/security >&2 ||
+  die "导入证书失败"
+# 让 codesign 能直接用这把私钥：不给 partition list 的话，它会弹钥匙串授权
+# 对话框等人回答，CI 里没人能点，构建就卡死在那儿。
+security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$target" >&2
+security unlock-keychain -p "$password" "$target" >&2
+
+# --- 试签一次，确认这个 identity 真能用 -------------------------------------
+# 导入成功不代表能签名：钥匙串授权没配好时 codesign 会一直等人在对话框里
+# 点确认。这里先签一个空文件试一下，不行就当场失败，别等到打包时才挂。
+#
+# codesign 认 identity 有两种写法：证书名字，或者证书的 SHA-1 指纹。
+# 自签名证书没被信任时 find-identity 不列它，按名字找可能挑不出来，这时用
+# 指纹更稳，所以两种都试，谁签得成就用谁。
+dummy="$tmpdir/signing-probe"
+printf 'probe\n' >"$dummy"
+
+sign_probe() {
+  "$@" >/dev/null 2>&1 &
+  local pid=$!
+  (sleep "$probe_timeout"; kill -9 "$pid" 2>/dev/null) >/dev/null 2>&1 &
+  local watcher=$!
+  wait "$pid"
+  local rc=$?
+  kill "$watcher" 2>/dev/null || true
+  return $rc
+}
+
+sha1_hex="$actual"
+try_sign() {
+  local candidate="$1"
+  if sign_probe codesign --force --sign "$candidate" "$dummy"; then
+    identity="$candidate"
+    return 0
+  fi
+  return 1
+}
+
+if ! try_sign "$identity" && ! try_sign "$sha1_hex"; then
+  die "导入的 identity 不能用来签名（codesign 失败或一直等授权）"
+fi
+
+printf '已导入签名证书：%s（指纹 %s）\n' "$identity" "$actual_fp" >&2
+
 printf '%s\n' "$identity"

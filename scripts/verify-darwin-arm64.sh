@@ -21,12 +21,31 @@ fail() {
   exit 1
 }
 
+mount_dir=""
+extract_dir=""
+tmpdir=$(mktemp -d)
+cleanup() {
+  if [ -n "$mount_dir" ]; then
+    hdiutil detach -quiet "$mount_dir" >/dev/null 2>&1 || true
+    rmdir "$mount_dir" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$extract_dir" ]; then
+    rm -rf "$extract_dir" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$tmpdir" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
 test "$(uname -s)" = "Darwin" || fail "只能在 macOS 上跑（当前 $(uname -s)）"
 test "$(uname -m)" = "arm64" || fail "只能在 arm64 上跑（当前 $(uname -m)）"
 test -d "$app" || fail "缺少应用包 $app"
 
 # 校验一个 app 包：主程序与包内 proxy 的架构、签名、proxy 自检。
 # .app 本体与 DMG 里的副本共用这一套检查。
+#
+# sign_cert_seq 用来给每次提取的签名证书起个不重名的前缀：codesign 提取
+# 证书时会往 <前缀>0、<前缀>1 里写，两个 bundle 提取到同一个文件会撞车。
+sign_cert_seq=0
 verify_app() {
   local bundle="$1" label="$2"
   local bundle_proxy="$bundle/Contents/Resources/bin/mhost-dns-proxy"
@@ -46,16 +65,28 @@ verify_app() {
 
   # 签名身份要对：CI 用自签名证书签的包，签名身份必须就是那张证书。
   # 悄悄退回 ad-hoc 的话签名里没有证书，用户装上公开证书也没用。
+  #
+  # 核对方式是把签名里的证书抠出来算指纹，跟仓库里公开的那张证书逐位比对。
+  # 不看 codesign 打印的 Authority：那是签发者的名字，字符串比对会因为 CN
+  # 的写法、大小写不同而误判，指纹不会变。
   if [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
-    local authorities
-    # codesign -dv 把信息写在 stderr 上。Authority 是签发者：自签名证书
-    # 的签发者就是它自己，名字是证书的 CN。
-    authorities=$(codesign -dv --verbose=4 "$bundle" 2>&1 | sed -n 's/^Authority=//p' || true)
-    [ -n "$authorities" ] || fail "$label 没有签名身份（签名是 ad-hoc 的？）：$bundle"
-    case "$authorities" in
-    *"$MACOS_SIGNING_IDENTITY"*) ;;
-    *) fail "$label 的签名身份不对：期望 ${MACOS_SIGNING_IDENTITY}，实际 ${authorities}" ;;
-    esac
+    local published expected got prefix cert
+    published="$root/resources/signing/mHost-go-code-signing.sha1"
+    [ -f "$published" ] || fail "找不到公开证书指纹 $published"
+    expected=$(tr -d ' \r\n:' <"$published" | tr '[:lower:]' '[:upper:]')
+    [ -n "$expected" ] || fail "公开证书指纹文件是空的：$published"
+
+    prefix="$tmpdir/signing-cert-$sign_cert_seq"
+    sign_cert_seq=$((sign_cert_seq + 1))
+    codesign -d --extract-certificates "$prefix" "$bundle" >/dev/null 2>&1 ||
+      fail "$label 的签名里没有证书（签名是 ad-hoc 的？）"
+    cert="$prefix"0
+    [ -f "$cert" ] || fail "$label 提取不出签名证书"
+    got=$(openssl x509 -inform DER -in "$cert" -noout -fingerprint -sha1 2>/dev/null |
+      sed 's/.*=//' | tr -d ':\r\n ' | tr '[:lower:]' '[:upper:]')
+    [ -n "$got" ] || fail "$label 算不出签名证书的指纹"
+    [ "$got" = "$expected" ] ||
+      fail "$label 的签名证书不是仓库公开的那张：期望 $expected，实际 $got"
   fi
 
   "$bundle_proxy" -check >/dev/null || fail "$label 的包内 proxy 自检失败"
@@ -133,12 +164,6 @@ fi
 # 一样，保留 bundle 原样，签名不会因为拷贝坏掉。
 mount_dir=$(mktemp -d)
 extract_dir=$(mktemp -d)
-cleanup() {
-  hdiutil detach -quiet "$mount_dir" >/dev/null 2>&1 || true
-  rmdir "$mount_dir" >/dev/null 2>&1 || true
-  rm -rf "$extract_dir" >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
 hdiutil attach -nobrowse -readonly -mountpoint "$mount_dir" "$dmg" >/dev/null ||
   fail "挂载 $dmg 失败"
 dmg_app=$(find "$mount_dir" -name '*.app' -type d -print -quit)

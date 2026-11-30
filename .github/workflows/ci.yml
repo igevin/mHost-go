@@ -48,6 +48,14 @@ jobs:
       - name: Test the app icon verifier
         run: bash scripts/verify-app-icon_test.sh
 
+      # 签名脚本同理：它们决定发出去的包带的是不是用户装的那张证书，错了
+      # 是静默的（包照样能装，只是用户不认得开发者）。这两个脚本只依赖
+      # openssl，security 与 codesign 用替身，ubuntu 上就能测。
+      - name: Test the signing scripts
+        run: |
+          bash scripts/create-signing-cert_test.sh
+          bash scripts/import-signing-cert_test.sh
+
       - name: Build
         run: go build ./...
 

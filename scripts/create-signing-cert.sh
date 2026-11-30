@@ -133,19 +133,27 @@ if [ -z "$password" ]; then
   password=$(openssl rand -hex 16)
 fi
 
-# P12 的加密算法要用经典那套：SHA-1 MAC + RC2-40/3DES + PKCS#12 v1 的 KDF。
-# OpenSSL 3 默认导出 AES-256 + PBKDF2 + SHA-256，macOS 的 security import
-# 读不了（报 "SecKeychainItemImport: Unknown format in import"）——Security
-# framework 只认经典格式。OpenSSL 3 用 -legacy 拿到它；OpenSSL 1.x 与
-# LibreSSL 的默认就是经典格式，但算法名不同，两套都试一遍。
+# P12 的加密算法要用经典那套：SHA-1 MAC + 3DES + PKCS#12 v1 的 KDF。
+#
+# 为什么不用 openssl 的默认导出：OpenSSL 3+ 默认是 AES-256 + PBKDF2 +
+# SHA-256，macOS 的 security import 读不了（报 "SecKeychainItemImport:
+# Unknown format in import"）——Security framework 只认经典格式。
+#
+# 为什么不用 -legacy：那条路给出的是 RC2-40，OpenSSL 3+ 读它要额外加载
+# legacy provider。CI 的 runner 上没有这个 provider，P12 就拆不开了（我们要
+# 在 runner 上把它拆开、核对证书指纹、再重新打包成这台 macOS 认的格式）。
+# 3DES + SHA-1 两头都认：macOS 的 security import 认它，OpenSSL 1.x/3.x/4.x
+# 也读得动。
+#
+# 老版本 LibreSSL 不认这几个参数名，退回它的默认导出（它默认就是经典格式）。
 export_p12() {
-  if openssl pkcs12 -export -legacy -out "$p12" -inkey "$key" -in "$cert_pem" \
-    -name "$identity" -passout "pass:$password" >/dev/null 2>&1; then
+  if openssl pkcs12 -export -out "$p12" -inkey "$key" -in "$cert_pem" \
+    -name "$identity" -passout "pass:$password" \
+    -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1 >/dev/null 2>&1; then
     return 0
   fi
   if openssl pkcs12 -export -out "$p12" -inkey "$key" -in "$cert_pem" \
-    -name "$identity" -passout "pass:$password" \
-    -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 >/dev/null 2>&1; then
+    -name "$identity" -passout "pass:$password" >/dev/null 2>&1; then
     return 0
   fi
   rm -f "$p12"
@@ -153,6 +161,11 @@ export_p12() {
 }
 
 export_p12 || die "导出 P12 失败（要用经典的 PKCS#12 格式，macOS 才读得了）"
+
+# 导出的 P12 必须不靠 legacy provider 就能读回来：runner 上只有普通
+# openssl，RC2-40 那种老格式它读不了（拆不开就没法核对证书指纹）。
+openssl pkcs12 -in "$p12" -passin "pass:$password" -noout >/dev/null 2>&1 ||
+  die "导出的 P12 读不回来（多半是 RC2-40 老格式）：用 OpenSSL 3 再生成一次（brew install openssl@3）"
 
 openssl x509 -in "$cert_pem" -outform DER -out "$public_cer" ||
   die "导出公开证书失败"
