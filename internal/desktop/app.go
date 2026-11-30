@@ -143,7 +143,7 @@ func (a *App) ready() {
 	// 跑的是裸可执行文件，不在 bundle 里，Dock 只能显示通用占位图。
 	// 这里显式设一次，三种启动方式的 Dock 图标就一致了。
 	if err := mygo.App.Dock.SetIcon(dockIcon()); err != nil {
-		log.Printf("mHost: 设置 Dock 图标失败: %v", err)
+		log.Printf("%s: 设置 Dock 图标失败: %v", appname.Name, err)
 	}
 	a.window = mygo.NewWindow(mygo.WindowOptions{
 		Title:   title,

@@ -76,6 +76,17 @@ extract_signing_cert() {
   return 1
 }
 
+# 公开证书的指纹：签出来的包用的必须是这张，用户装进钥匙串的就是它。
+# 签名里没有证书（ad-hoc）或者用的是别的证书，都在这里被挡下。
+published=""
+expected=""
+if [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
+  published="$root/resources/signing/mHost-go-code-signing.sha1"
+  [ -f "$published" ] || fail "找不到公开证书指纹 $published"
+  expected=$(tr -d ' \r\n:' <"$published" | tr '[:lower:]' '[:upper:]')
+  [ -n "$expected" ] || fail "公开证书指纹文件是空的：$published"
+fi
+
 # 校验一个 app 包：主程序与包内 proxy 的架构、签名、proxy 自检。
 # .app 本体与 DMG 里的副本共用这一套检查。
 #
@@ -107,12 +118,7 @@ verify_app() {
   #   2. 抠出来的证书指纹要跟仓库公开的那张一致——用户装的是公开证书，
   #      签出来的包必须用的是同一张，否则签名与信任对不上。
   if [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
-    local published expected got cert cert_dir bundle_abs
-    published="$root/resources/signing/mHost-go-code-signing.sha1"
-    [ -f "$published" ] || fail "找不到公开证书指纹 $published"
-    expected=$(tr -d ' \r\n:' <"$published" | tr '[:lower:]' '[:upper:]')
-    [ -n "$expected" ] || fail "公开证书指纹文件是空的：$published"
-
+    local got cert cert_dir bundle_abs
     bundle_abs=$(cd "$(dirname "$bundle")" && pwd)/$(basename "$bundle")
     cert_dir="$tmpdir/signing-cert-$sign_cert_seq"
     sign_cert_seq=$((sign_cert_seq + 1))
@@ -191,6 +197,19 @@ if [ -z "$dmg" ]; then
   else
     fail "有 $count 个 .dmg，没有一个的文件名带版本 ${app_version}，不知道该发哪个"
   fi
+fi
+
+# DMG 本身也要用同一张证书签名（mygo 给 DMG 也签，cmd/mygo/dmg.go）。
+# 用户下载的是 DMG，虽然 Gatekeeper 看的是里面那个 app 的签名，但「发布
+# 出去的镜像带着这张证书」这件事要有据可查，不能只在文档里写一句。
+if [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
+  dmg_cert=$(extract_signing_cert "$dmg" "$tmpdir/dmg-cert") ||
+    fail "DMG 的签名里抠不出证书"
+  dmg_fp=$(openssl x509 -inform DER -in "$dmg_cert" -noout -fingerprint -sha1 2>/dev/null |
+    sed 's/.*=//' | tr -d ':\r\n ' | tr '[:lower:]' '[:upper:]')
+  [ -n "$dmg_fp" ] || fail "算不出 DMG 签名证书的指纹"
+  [ "$dmg_fp" = "$expected" ] ||
+    fail "DMG 的签名证书不是仓库公开的那张：期望 $expected，实际 $dmg_fp"
 fi
 
 # 挂载 DMG，把里面的 app 取出来校验一遍。DMG 可能是旧包、坏包或架构不对的

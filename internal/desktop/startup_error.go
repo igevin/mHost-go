@@ -34,7 +34,7 @@ func (m *StartupErrorModel) View(c *ui.Context) {
 		}
 	}
 	ui.Column(c).Fill().Center().Gap(12).Padding(32).Children(func() {
-		ui.Text(c, "mHost could not start").FontSize(22).Bold()
+		ui.Text(c, appname.Name+" could not start").FontSize(22).Bold()
 		ui.Text(c, message).TextColor(theme.TextMuted)
 		if detail != "" {
 			ui.Text(c, detail).FontSize(12).TextColor(theme.TextMuted)

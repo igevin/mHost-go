@@ -170,7 +170,7 @@ codesign 会一直等人在对话框里点确认（CI 里没人能点）。试�
 出来就改用证书的 SHA-1 指纹，两种都签不动就当场失败，别等到打包时才挂。所以
 `MACOS_SIGNING_IDENTITY` 可能是证书名（`mHost-go Code Signing`），也可能是指纹。
 
-CI（`release.yml` 与 `phase-2.yml`）先跑 `scripts/import-signing-cert.sh --ci`：把 P12 导入一个临时钥匙串，核对导入的证书与仓库里公开的那张是同一张（比对指纹），然后把 identity 名字写进 `MACOS_SIGNING_IDENTITY`。`scripts/build-darwin-arm64.sh` 看到这个变量就用它签（`mygo build -sign`），app 与 DMG 都被签上这张证书。`scripts/verify-darwin-arm64.sh` 再把 app 签名里的证书抠出来算指纹，跟仓库公开的那张逐位比对——不是看 `codesign -dv` 打印的 Authority 字符串，那是签发者名字，写法差一点就会误判。
+CI（`release.yml` 与 `phase-2.yml`）先跑 `scripts/import-signing-cert.sh --ci`：把 P12 导入一个临时钥匙串，核对导入的证书与仓库里公开的那张是同一张（比对指纹），然后把 identity 名字写进 `MACOS_SIGNING_IDENTITY`。`scripts/build-darwin-arm64.sh` 看到这个变量就用它签（`mygo build -sign`），app 与 DMG 都被签上这张证书。`scripts/verify-darwin-arm64.sh` 再把 app 与 DMG 签名里的证书抠出来算指纹，跟仓库公开的那张逐位比对——不是看 `codesign -dv` 打印的 Authority 字符串，那是签发者名字，写法差一点就会误判。
 
 > Gatekeeper 看的是 **app 的签名**：用户下载的是 DMG，系统校验的是装进去那个 app 的签名。所以「包被这张证书签了」不等于「第一次打开不再被拦」，没有 Apple 公证，第一次打开仍要按 Release 说明里的第 4 步确认一次。
 

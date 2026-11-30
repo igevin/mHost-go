@@ -222,10 +222,36 @@ identity=$(cert_cn "$subject")
 [ -n "$identity" ] || die "证书里没有 CN，算不出 identity 的名字"
 
 # 按 macOS 认得的格式重新打包：SHA-1 MAC + 3DES 的袋子 + PKCS#12 v1 的 KDF。
-openssl pkcs12 -export -out "$macos_p12" -inkey "$key_pem" -in "$cert_pem" \
-  -name "$identity" -passout "pass:$password" \
-  -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1 >/dev/null 2>&1 ||
-  die "重新打包 P12 失败"
+#
+# 显式指定算法参数是最稳的一条路：OpenSSL 1.x/3.x/4.x 都认这几个参数，
+# macOS 的 security import 也认。但 openssl 的实现有差别：LibreSSL 不认
+# 参数名，就退回它的默认导出——它的默认本来就是经典格式（RC2-40 + SHA-1），
+# macOS 同样认。
+#
+# 打完还要检查一下不是 PBES2/AES：macOS 读不了 AES 袋子，读不了就会报
+# "Unknown format in import"，那时已经看不出是哪一步坏了。
+is_pbes2() {
+  openssl pkcs12 -info -in "$1" -passin "pass:$password" -nokeys -nocerts 2>&1 |
+    grep -q 'PBES2'
+}
+
+export_macos_p12() {
+  if openssl pkcs12 -export -out "$macos_p12" -inkey "$key_pem" -in "$cert_pem" \
+    -name "$identity" -passout "pass:$password" \
+    -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1 >/dev/null 2>&1 &&
+    ! is_pbes2 "$macos_p12"; then
+    return 0
+  fi
+  if openssl pkcs12 -export -out "$macos_p12" -inkey "$key_pem" -in "$cert_pem" \
+    -name "$identity" -passout "pass:$password" >/dev/null 2>&1 &&
+    ! is_pbes2 "$macos_p12"; then
+    return 0
+  fi
+  rm -f "$macos_p12"
+  return 1
+}
+
+export_macos_p12 || die "重新打包 P12 失败（要经典 PKCS#12 格式，macOS 才读得了）"
 
 security import "$macos_p12" -k "$target" -P "$password" \
   -T /usr/bin/codesign -T /usr/bin/security >&2 ||

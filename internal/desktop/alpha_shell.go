@@ -109,7 +109,7 @@ func (m *AlphaModel) View(c *ui.Context) {
 	m.invalidateOnNewReceipt()
 	ui.Column(c).Fill().Children(func() {
 		ui.Row(c).Gap(12).Padding(10, 20).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
-			ui.Text(c, "mHost").FontSize(20).Bold()
+			ui.Text(c, appname.Name).FontSize(20).Bold()
 			ui.Badge(c, "Alpha · Hosts only")
 			ui.Spacer(c)
 			if m.Hosts.busy() {

@@ -89,7 +89,7 @@ go run ./cmd/storage-probe -root fixtures/storage/mixed-invalid
 ./scripts/build-darwin-arm64.sh
 ```
 
-脚本先交叉构建 `resources/darwin-arm64/bin/mhost-dns-proxy`，再执行 `go tool mygo build -platform darwin/arm64`。macOS runner 还会验证架构、代码签名、包内 proxy 自检与产物里的图标，并生成 DMG、`SHA256SUMS` 与构建元数据。CI 上会先导入仓库的自签名证书（`MACOS_SIGNING_P12`），用它的 identity 签名：app 与 DMG 都被签上这张证书，校验脚本会把 app 签名里的证书抠出来跟公开证书比指纹，对不上就当次构建失败；本地没有证书时退回 mygo 默认的 ad-hoc 签名。
+脚本先交叉构建 `resources/darwin-arm64/bin/mhost-dns-proxy`，再执行 `go tool mygo build -platform darwin/arm64`。macOS runner 还会验证架构、代码签名、包内 proxy 自检与产物里的图标，并生成 DMG、`SHA256SUMS` 与构建元数据。CI 上会先导入仓库的自签名证书（`MACOS_SIGNING_P12`），用它的 identity 签名：app 与 DMG 都被签上这张证书，校验脚本会把 app 与 DMG 签名里的证书抠出来跟公开证书比指纹，对不上就当次构建失败；本地没有证书时退回 mygo 默认的 ad-hoc 签名。
 
 日常开发（调试、测试、打包）推荐直接使用 `make`，命令清单见 `Makefile`，详细说明见 [docs/development.md](docs/development.md)。
 
