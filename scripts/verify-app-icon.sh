@@ -61,7 +61,7 @@ repo_icon="$root/resources/AppIcon.icns"
 want=$(sha256 "$repo_icon")
 got=$(sha256 "$icon_path")
 [ "$want" = "$got" ] ||
-  fail "$bundle 的图标（$got）不是仓库里那份（$want）：mygo 可能重采样过，16×16 会丢"
+  fail "$bundle 的图标（${got}）不是仓库里那份（${want}）：mygo 可能重采样过，16×16 会丢"
 
 # 把实际对上的文件名也打出来：macOS 阶段跑的时候，日志里能看到
 # CFBundleIconFile 的取值与它对应的资源文件名，契约是否一致一眼可见。

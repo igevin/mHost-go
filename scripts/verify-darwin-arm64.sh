@@ -129,7 +129,7 @@ verify_app() {
       sed 's/.*=//' | tr -d ':\r\n ' | tr '[:lower:]' '[:upper:]')
     [ -n "$got" ] || fail "$label 算不出签名证书的指纹"
     [ "$got" = "$expected" ] ||
-      fail "$label 的签名证书不是仓库公开的那张：期望 $expected，实际 $got"
+      fail "$label 的签名证书不是仓库公开的那张：期望 ${expected}，实际 $got"
   fi
 
   "$bundle_proxy" -check >/dev/null || fail "$label 的包内 proxy 自检失败"
@@ -209,7 +209,7 @@ if [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
     sed 's/.*=//' | tr -d ':\r\n ' | tr '[:lower:]' '[:upper:]')
   [ -n "$dmg_fp" ] || fail "算不出 DMG 签名证书的指纹"
   [ "$dmg_fp" = "$expected" ] ||
-    fail "DMG 的签名证书不是仓库公开的那张：期望 $expected，实际 $dmg_fp"
+    fail "DMG 的签名证书不是仓库公开的那张：期望 ${expected}，实际 $dmg_fp"
 fi
 
 # 挂载 DMG，把里面的 app 取出来校验一遍。DMG 可能是旧包、坏包或架构不对的
