@@ -167,64 +167,32 @@ cmd_prepare() {
   app_version=$(read_meta app_version)
   [ -n "$app_version" ] || app_version="未知"
 
-  # 签名方式也由 verify 脚本记进 metadata：用自签名证书签的包要把公开
-  # 证书一起发出去，用户才有证书可装；ad-hoc 签的没有这一步。
-  local signing signing_identity signing_cert_sha1
+  # 签名方式由 verify 脚本记进 metadata。本项目一律 ad-hoc 签名，跟参照
+  # 项目 mHost 一致：不带证书、不做 Apple 公证。
+  local signing
   signing=$(read_meta signing)
   [ -n "$signing" ] || signing=adhoc
-  signing_identity=$(read_meta signing_identity)
-  signing_cert_sha1=$(read_meta signing_cert_sha1)
 
-  local cert_asset="" cert_row="" install_section=""
-  if [ "$signing" = certificate ]; then
-    cert_asset="$root/resources/signing/mHost-go-code-signing.cer"
-    [ -f "$cert_asset" ] ||
-      die "构建用的是签名证书，但找不到公开证书 $cert_asset"
-    cert_row="| \`mHost-go-code-signing.cer\` | 公开签名证书，装进钥匙串后 macOS 认得这个开发者 |
-"
-    # 公开证书也进校验和：指纹核对验的是「是不是这张证书」，校验和验的是
-    # 「文件有没有被改过」，两件事。Release 的 asset 都在同一个目录里，用户
-    # 下载后跑一次 shasum -a 256 -c SHA256SUMS 就能一起验。
-    cert_sum=$(sha256_of "$cert_asset" | awk '{print $1}')
-    [ -n "$cert_sum" ] || die "算不出公开证书的校验和：$cert_asset"
-    printf '%s  %s\n' "$cert_sum" "$(basename "$cert_asset")" >>"$output/SHA256SUMS"
-    install_section=$(cat <<EOF
+  # 安装说明固定是 ad-hoc 那一版：带证书的包已经被 verify 脚本挡下了，
+  # 发布链路里不会再出现「先装公开证书」那套步骤。
+  local install_section
+  install_section=$(cat <<EOF
 1. 下载 \`$(basename "$dmg")\`。
 2. 双击挂载，把 \`mHost-go.app\` 拖到 \`Applications\`。
-3. **先装签名证书**（装一次就够，之后每个版本都不用重复）：
-   - 下载本 Release 里的 \`mHost-go-code-signing.cer\`，双击它，按提示装进钥匙串。
-   - 打开「钥匙串访问」，找到 \`mHost-go Code Signing\`，双击 → 「信任」→
-     「使用此证书时始终信任」。
-   - 核对它的 SHA-1 指纹是 \`$signing_cert_sha1\`，确认装的是我们这张证书。
-4. 首次打开仍被系统拦时（这个包没有经过 Apple 公证，macOS 对「从网上下载、
-   没有 Apple 公证」的应用一律要你确认一次）：
-   - 先打开一次 app 被拦，去「系统设置 → 隐私与安全性」点「仍要打开」；
-   - 或者按住 Control 点击 app → 「打开」→ 再点一次「打开」；
+3. 首次启动：应用是 ad-hoc 自签名、未经过 Apple 公证，Gatekeeper 会拦一下，
+   提示「无法验证开发者」这类温和提示（不是「恶意软件」）。放行方式：
+   - 打开一次 app 被拦后，去「系统设置 → 隐私与安全性」点「仍要打开」；
+   - 或者按住 Control 点击 app → 「打开」；
    - 或者在终端里去掉隔离属性：
 
    \`\`\`bash
    xattr -dr com.apple.quarantine "/Applications/mHost-go.app"
    \`\`\`
 
-> 包是用项目自己的自签名证书（\`$signing_identity\`）签的。它解决的是「签名
-> 身份固定」：macOS 认得这张证书之后，你升级到新版本不会被当成另一个应用，
-> 之前授过的系统权限不丢。第一次打开仍要按上面第 4 步确认一次——没有 Apple
-> 公证的应用绕不开这一步，跟包里有没有恶意代码无关。
+> 想要「完全零弹窗」需要 Apple Developer Program 的 Developer ID 证书并做公证，
+> 那要付费账号，目前没有。这是当前唯一的取舍点。
 EOF
 )
-  else
-    install_section=$(cat <<EOF
-1. 下载 \`$(basename "$dmg")\`。
-2. 双击挂载，把 \`mHost-go.app\` 拖到 \`Applications\`。
-3. 首次启动：应用是 ad-hoc 自签名、未经过 Apple 公证，Gatekeeper 会拦截。
-   选「右键 → 打开」，或执行：
-
-   \`\`\`bash
-   xattr -dr com.apple.quarantine "/Applications/mHost-go.app"
-   \`\`\`
-EOF
-)
-  fi
 
   cat >"$notes_file" <<EOF
 ## mHost-go ${tag}（darwin/arm64）
@@ -239,7 +207,7 @@ EOF
 | \`mHost-go.app.zip\` | 应用包，免挂载 DMG 直接解压 |
 | \`SHA256SUMS\` | 下载文件的 SHA-256 校验和（\`shasum -a 256 -c SHA256SUMS\`） |
 | \`build-metadata.txt\` | 构建元数据（commit、Go/MyGo 版本、runner 架构、签名方式） |
-${cert_row}
+
 ### 安装
 
 ${install_section}
@@ -255,19 +223,18 @@ shasum -a 256 -c SHA256SUMS
 - tag：\`$tag\`
 - commit：\`${commit:-未知}\`
 - 应用包版本（mygo.json）：\`$app_version\`
-- 签名方式：\`$signing\`${signing_identity:+（${signing_identity}）}
+- 签名方式：\`$signing\`（ad-hoc 自签名，不带证书、未公证）
 - runner 架构：\`${runner_arch:-未知}\`
 - Go：\`${go_version:-未知}\`
 - MyGo：\`${mygo_version:-未知}\`
 
-> 本 Release 为预发布（prerelease）：产物是自签名、未公证的 Alpha，
+> 本 Release 为预发布（prerelease）：产物是 ad-hoc 自签名、未公证的 Alpha，
 > 下载后请按 docs/phase-3/alpha-verification.md 在 M 系列 Mac 真机验证。
 EOF
 
   if [ "$dry_run" = true ]; then
     printf 'DRY RUN: 将准备以下 asset（不访问 GitHub）\n'
     printf '  %s\n' "$(basename "$dmg")" "mHost-go.app.zip" "SHA256SUMS" "build-metadata.txt"
-    [ -n "$cert_asset" ] && printf '  %s\n' "$(basename "$cert_asset")"
     printf '\n--- %s ---\n' "$notes_file"
     cat "$notes_file"
   else
@@ -319,7 +286,8 @@ upload_assets() {
   #
   # 只删本项目产物的命名形态，不碰 GitHub 自己生成的源码包：
   #   *.dmg / *.zip    安装镜像与应用包
-  #   *.cer            公开签名证书（换了证书时清掉旧的那张）
+  #   *.cer            公开签名证书（旧的发布带过，现在不再发；留着是为了
+  #                    能把老 Release 上残留的那张清掉）
   #   SHA256SUMS       校验和
   #   build-metadata.txt  构建元数据
   #
@@ -381,17 +349,6 @@ cmd_publish() {
   [ -n "$dmg" ] && [ -f "$dmg" ] || die "找不到 .dmg 安装镜像"
 
   local assets=("$dmg" "$output/mHost-go.app.zip" "$output/SHA256SUMS" "$output/build-metadata.txt")
-  # 用自签名证书签的包，把公开证书一起发出去：用户得先装它，macOS 才认得
-  # 这个开发者。ad-hoc 签的没有证书可发。
-  local signing
-  signing=$(read_meta signing)
-  [ -n "$signing" ] || signing=adhoc
-  if [ "$signing" = certificate ]; then
-    local cert_asset="$root/resources/signing/mHost-go-code-signing.cer"
-    [ -f "$cert_asset" ] ||
-      die "构建用的是签名证书，但找不到公开证书 $cert_asset"
-    assets+=("$cert_asset")
-  fi
   for asset in "${assets[@]}"; do
     [ -f "$asset" ] || die "缺少 asset $asset"
   done

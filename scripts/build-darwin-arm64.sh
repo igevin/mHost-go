@@ -8,13 +8,16 @@ proxy="$root/resources/darwin-arm64/bin/mhost-dns-proxy"
 mkdir -p "$(dirname "$proxy")"
 GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o "$proxy" ./cmd/mhost-dns-proxy
 
-# 有签名 identity 就用它签：CI 里导入自签名证书后，app 与 DMG 都带着我们
-# 的证书，用户装上那张证书后 macOS 才认得这个开发者（ad-hoc 签名里没有
-# 证书，装了也没用）。
-# 没有 identity（本地开发、fork 来的 PR）就退回 mygo 默认的 ad-hoc 签名，
-# 照样能打包、能验证，只是不带证书。
-if [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
-  go tool mygo build -platform darwin/arm64 -sign "$MACOS_SIGNING_IDENTITY"
-else
-  go tool mygo build -platform darwin/arm64
-fi
+# app 与 DMG 一律 ad-hoc 签名（mygo.json 的 macos.signingIdentity 是 "-"），
+# 与参照项目 mHost 完全一致：
+#   - app：ad-hoc 签名，签名里没有证书；
+#   - DMG：mygo 在 ad-hoc 模式下不给 DMG 签名（cmd/mygo/dmg.go 里只有
+#     sign != "-" 才签 DMG），跟 mHost 发布的那个 DMG 一样。
+#
+# 为什么不用证书：2026-11-30 真机验证时，用项目自己的自签名证书签出来的
+# DMG，双击就被 Gatekeeper 拦在「Apple 无法检查是否包含恶意软件」上。用
+# 证书签过的东西，macOS 会当成「未公证的第三方开发者应用」，提示语最吓人；
+# ad-hoc 的包走的是温和的「无法验证开发者」提示，与 mHost 的体验一致。
+#
+# 不传 -sign：传了会覆盖 mygo.json 的 "-"，把包签上证书。
+go tool mygo build -platform darwin/arm64

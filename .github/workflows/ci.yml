@@ -48,9 +48,15 @@ jobs:
       - name: Test the app icon verifier
         run: bash scripts/verify-app-icon_test.sh
 
-      # 签名脚本同理：它们决定发出去的包带的是不是用户装的那张证书，错了
-      # 是静默的（包照样能装，只是用户不认得开发者）。这两个脚本只依赖
-      # openssl，security 与 codesign 用替身，ubuntu 上就能测。
+      # 签名方式门禁的测试：发布链路要求包只能是 ad-hoc 签名、不能带证书。
+      # 这个门禁最危险的失败模式是「该报错时没报错」——签名方式不对时，
+      # 包照样能打包、能发布，只有用户点开时才发现不对。
+      - name: Test the signing mode guard
+        run: bash scripts/check-signing-mode_test.sh
+
+      # 自签名证书那套脚本仍留在仓库里（暂未接进发布链路），但脚本得是好的：
+      # 哪天要恢复，坏掉的脚本比没有更糟。它们只依赖 openssl，security 与
+      # codesign 用替身，ubuntu 上就能测。
       - name: Test the signing scripts
         run: |
           bash scripts/create-signing-cert_test.sh
