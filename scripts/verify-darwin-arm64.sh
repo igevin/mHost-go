@@ -40,11 +40,47 @@ test "$(uname -s)" = "Darwin" || fail "只能在 macOS 上跑（当前 $(uname -
 test "$(uname -m)" = "arm64" || fail "只能在 arm64 上跑（当前 $(uname -m)）"
 test -d "$app" || fail "缺少应用包 $app"
 
+# 抠出签名里的证书，抠到就把文件路径打印到 stdout，抠不到返回非 0。
+#
+# codesign --extract-certificates prefix 会把签名链上的证书写成 <prefix>0、
+# <prefix>1……（0 是签名用的那张叶子证书），DER 格式。prefix 是可选参数：
+# 不给就用当前目录下的 codesign0。
+#
+# 坑在这个可选值上：codesign 的手册页写明「可选值选项不能用空格分隔的写法」
+# —— `--extract-certificates 前缀 路径` 里的前缀不会被当成选项值，而是被当成
+# 又一个待显示签名的路径，命令直接失败（No such file or directory）。要带
+# 前缀就写成 `--extract-certificates=前缀`；不给前缀就在空目录里跑，取
+# codesign0。两种都试。
+extract_signing_cert() {
+  local bundle_abs="$1" dir="$2" prefix="$2/leaf"
+  mkdir -p "$dir"
+
+  (cd "$dir" && codesign -d --extract-certificates "$bundle_abs") \
+    >"$dir/stdout" 2>"$dir/stderr" || true
+  if [ -f "$dir/codesign0" ]; then
+    printf '%s' "$dir/codesign0"
+    return 0
+  fi
+
+  (cd "$dir" && codesign -d "--extract-certificates=$prefix" "$bundle_abs") \
+    >"$dir/stdout-prefix" 2>"$dir/stderr-prefix" || true
+  if [ -f "$prefix"0 ]; then
+    printf '%s' "$prefix"0
+    return 0
+  fi
+
+  # 抠不出来，把 codesign 的原始输出打出来：光说「没有证书」看不出到底是
+  # 签名是 ad-hoc 的，还是 codesign 的行为跟预期不一样。
+  printf '%s\n' "--- codesign 的输出 ---" >&2
+  cat "$dir/stderr" "$dir/stderr-prefix" 2>/dev/null >&2
+  return 1
+}
+
 # 校验一个 app 包：主程序与包内 proxy 的架构、签名、proxy 自检。
 # .app 本体与 DMG 里的副本共用这一套检查。
 #
-# sign_cert_seq 用来给每次提取的签名证书起个不重名的前缀：codesign 提取
-# 证书时会往 <前缀>0、<前缀>1 里写，两个 bundle 提取到同一个文件会撞车。
+# sign_cert_seq 用来给每次抠证书的目录起个不重名的名字：两个 bundle 抠到
+# 同一个目录会撞车（后一个覆盖前一个的 codesign0）。
 sign_cert_seq=0
 verify_app() {
   local bundle="$1" label="$2"
@@ -66,22 +102,23 @@ verify_app() {
   # 签名身份要对：CI 用自签名证书签的包，签名身份必须就是那张证书。
   # 悄悄退回 ad-hoc 的话签名里没有证书，用户装上公开证书也没用。
   #
-  # 核对方式是把签名里的证书抠出来算指纹，跟仓库里公开的那张证书逐位比对。
-  # 不看 codesign 打印的 Authority：那是签发者的名字，字符串比对会因为 CN
-  # 的写法、大小写不同而误判，指纹不会变。
+  # 核对分两步：
+  #   1. 签名里要能抠出证书（ad-hoc 签名抠不出来）；
+  #   2. 抠出来的证书指纹要跟仓库公开的那张一致——用户装的是公开证书，
+  #      签出来的包必须用的是同一张，否则签名与信任对不上。
   if [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
-    local published expected got prefix cert
+    local published expected got cert cert_dir bundle_abs
     published="$root/resources/signing/mHost-go-code-signing.sha1"
     [ -f "$published" ] || fail "找不到公开证书指纹 $published"
     expected=$(tr -d ' \r\n:' <"$published" | tr '[:lower:]' '[:upper:]')
     [ -n "$expected" ] || fail "公开证书指纹文件是空的：$published"
 
-    prefix="$tmpdir/signing-cert-$sign_cert_seq"
+    bundle_abs=$(cd "$(dirname "$bundle")" && pwd)/$(basename "$bundle")
+    cert_dir="$tmpdir/signing-cert-$sign_cert_seq"
     sign_cert_seq=$((sign_cert_seq + 1))
-    codesign -d --extract-certificates "$prefix" "$bundle" >/dev/null 2>&1 ||
-      fail "$label 的签名里没有证书（签名是 ad-hoc 的？）"
-    cert="$prefix"0
-    [ -f "$cert" ] || fail "$label 提取不出签名证书"
+    cert=$(extract_signing_cert "$bundle_abs" "$cert_dir") ||
+      fail "$label 的签名里抠不出证书（ad-hoc 签名里没有证书）"
+
     got=$(openssl x509 -inform DER -in "$cert" -noout -fingerprint -sha1 2>/dev/null |
       sed 's/.*=//' | tr -d ':\r\n ' | tr '[:lower:]' '[:upper:]')
     [ -n "$got" ] || fail "$label 算不出签名证书的指纹"
