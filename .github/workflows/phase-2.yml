@@ -55,3 +55,16 @@ jobs:
             build/darwin-arm64/build-metadata.txt
             build/darwin-arm64/SHA256SUMS
           if-no-files-found: error
+
+      # 发布流程的本地部分在 macOS 上先演练一遍：压缩 .app、算校验和、生成
+      # 发布说明。这一段是发布流水线里唯一靠 shell 展开拼文案的地方，macOS
+      # 自带的 bash 3.2 与 Linux 的 bash 5 行为不同，写法不慎就会在打 tag
+      # 之后才炸——v0.1.1-alpha 就是这么翻的车：打包与校验都过了，生成发布
+      # 说明时报 unbound variable，Release 没发出去。
+      #
+      # 放在上传 artifact 之后：演练会往构建目录里写 zip、SHA256SUMS、
+      # RELEASE_NOTES.md，不该覆盖刚传上去的那份产物元数据。
+      - name: Dry-run the release preparation
+        run: |
+          version=$(sed -n 's/^app_version=//p' build/darwin-arm64/build-metadata.txt | head -n 1)
+          ./scripts/publish-release.sh prepare "v${version}" --dry-run
