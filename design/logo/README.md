@@ -27,8 +27,12 @@
 | `design/logo/*.html` | 对比页与成品展示页 | ✅ |
 
 **SVG 不入库是有意的。** 几何写在 `concepts.py` 里，SVG 只是渲染的中间产物；
-入库 39 个 SVG 会让"改一行几何"在 diff 里变成几百行 SVG 噪音，而这些文件
-本来也不该手改。跑一次 `build_assets.py` 就重新生成好了。
+原先入库的 39 个 SVG（13 个方向 × app/light/tray 三份）会让"改一行几何"在
+diff 里变成几百行 SVG 噪音，而这些文件本来也不该手改。跑一次
+`build_assets.py` 就重新生成好了。
+
+现在每个方向只出 app + tray 两份 SVG，共 26 个 —— `light-*.svg`（浅色背景单色
+标记）方向定稿后没人用了，已经停掉。
 
 `design/logo/png/dock-512.png` 不被任何 HTML 引用，但它是 Dock 图标的留档 ——
 `internal/desktop/icon_test.go` 拿它和 `internal/desktop/assets/dock-icon.png`
