@@ -10,4 +10,4 @@ package version
 
 // Version 是应用版本。发布线用 v 前缀的 tag（如 v0.1.0-alpha），
 // 与本常量保持一致。
-const Version = "0.1.0-alpha"
+const Version = "0.1.1-alpha"
