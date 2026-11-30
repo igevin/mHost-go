@@ -67,30 +67,40 @@ die() {
 }
 
 # base64 解码。macOS 自带的是 BSD 版 base64，解码参数是 -D；GNU 版是
-# --decode。先探一下用哪个，别写死。
-decode_base64() {
-  if printf '' | base64 --decode >/dev/null 2>&1; then
-    base64 --decode
-  else
-    base64 -D
-  fi
+# --decode。挨个试，哪个解出来是对的用哪个。
+#
+# 光「解出来不报错」不够：解错了（比如参数用错、文件被截断）也会得到一个
+# 看着正常的文件，等到 security import 才报 "Unknown format in import"，
+# 那时已经看不出真正的原因了。所以解完要检查开头是不是 DER 的 0x30。
+decode_p12() {
+  local data="$1" out="$2" decoder
+  for decoder in "base64 --decode" "base64 -D" "openssl base64 -d"; do
+    # shellcheck disable=SC2086 # decoder 就是要拆成几个词
+    if printf '%s' "$data" | $decoder >"$out" 2>/dev/null && [ -s "$out" ]; then
+      if [ "$(od -An -tx1 -N1 "$out" | tr -d ' \n')" = "30" ]; then
+        return 0
+      fi
+    fi
+  done
+  return 1
 }
 
 # --- 找到证书 ---------------------------------------------------------------
 p12_file="${MACOS_SIGNING_P12_FILE:-}"
 tmp_p12=""
+tmpdir=$(mktemp -d)
 cleanup() {
   if [ -n "$tmp_p12" ]; then
     rm -f "$tmp_p12"
   fi
+  rm -rf "$tmpdir"
 }
 trap cleanup EXIT
 
 if [ -z "$p12_file" ] && [ -n "${MACOS_SIGNING_P12:-}" ]; then
   tmp_p12=$(mktemp)
-  if ! printf '%s' "$MACOS_SIGNING_P12" | decode_base64 >"$tmp_p12"; then
+  decode_p12 "$MACOS_SIGNING_P12" "$tmp_p12" ||
     die "MACOS_SIGNING_P12 不是合法的 base64"
-  fi
   p12_file="$tmp_p12"
 fi
 
@@ -125,8 +135,49 @@ fi
 
 # -T 把私钥的使用授权给 codesign 与 security：不加的话 codesign 会在
 # 钥匙串授权对话框上等人回答，CI 里没人能点，构��就卡死在那儿。
-security import "$p12_file" -k "$target" -P "$password" \
-  -T /usr/bin/codesign -T /usr/bin/security
+# 导入内容。macOS 的 security 对 PKCS#12 的支持有限：不同系统版本读得懂
+# 的格式不一样，OpenSSL 3 默认导出的那套（AES-256 + PBKDF2 + SHA-256）
+# 就读不了，报 "SecKeychainItemImport: Unknown format in import"。
+# 所以先用 openssl 把 P12 拆成 PEM 的私钥与证书分别导入——PEM 是 security
+# 一直认得的格式；拆不开再退回直接导 P12。
+#
+# 诊断信息要打出来：导入失败时，security 只会说一句「格式不认识」，不打印
+# 文件长什么样、能不能被 openssl 解析，根本看不出是哪一步坏了。
+printf '导入的证书文件：%s（%s 字节，开头 %s）\n' \
+  "$p12_file" "$(wc -c <"$p12_file" | tr -d ' ')" \
+  "$(od -An -tx1 -N8 "$p12_file" | tr -s ' ' | sed 's/^ //')" >&2
+if command -v openssl >/dev/null 2>&1; then
+  if openssl pkcs12 -info -in "$p12_file" -passin "pass:$password" -nokeys -nocerts >/dev/null 2>&1; then
+    printf 'openssl 能解析这个 P12\n' >&2
+  else
+    printf 'openssl 也解析不了这个 P12\n' >&2
+  fi
+fi
+
+imported=false
+key_pem="$tmpdir/signing-key.pem"
+cert_pem="$tmpdir/signing-cert.pem"
+if command -v openssl >/dev/null 2>&1 &&
+  openssl pkcs12 -in "$p12_file" -nocerts -nodes -passin "pass:$password" \
+  -out "$key_pem" >/dev/null 2>&1 &&
+  openssl pkcs12 -in "$p12_file" -clcerts -nokeys -passin "pass:$password" \
+  -out "$cert_pem" >/dev/null 2>&1; then
+  printf '拆成 PEM 后分别导入\n' >&2
+  # 先导私钥再导证书：证书会跟钥匙串里公钥相同的私钥配对，codesign 才认
+  # 这是一个带私钥的 identity。
+  if security import "$key_pem" -k "$target" \
+    -T /usr/bin/codesign -T /usr/bin/security &&
+    security import "$cert_pem" -k "$target" \
+      -T /usr/bin/codesign -T /usr/bin/security; then
+    imported=true
+  fi
+fi
+if [ "$imported" != true ]; then
+  printf '直接导入 P12\n' >&2
+  security import "$p12_file" -k "$target" -P "$password" \
+    -T /usr/bin/codesign -T /usr/bin/security ||
+    die "导入证书失败"
+fi
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$target"
 security unlock-keychain -p "$password" "$target"
 

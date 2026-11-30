@@ -65,7 +65,10 @@ run() {
   shift 2
   local env_args=()
   while [ $# -gt 0 ] && [ "$1" != "--" ]; do
-    env_args+=("-u" "$1")
+    case "$1" in
+    *=*) env_args+=("$1") ;;
+    *) env_args+=("-u" "$1") ;;
+    esac
     shift
   done
   [ "${1:-}" = "--" ] && shift
@@ -152,6 +155,15 @@ export STUB_CERT_HASH="AABBCCDDEEFF00112233445566778899AABBCCDD"
 : >"$SECURITY_LOG"
 run 0 "本地导入" --
 check_log_lacks "本地导入" "create-keychain"
+
+# 7. MACOS_SIGNING_P12 给 base64 时要能解出同一个文件
+#    解码参数在 macOS（-D）与 GNU（--decode）上不同，解错了文件就不是 P12，
+#    而 security import 只会说「格式不认识」，看不出真实原因。
+der="$work/der.p12"
+printf '\060\202\000\020fake p12 bytes' >"$der"
+b64=$(base64 <"$der" | tr -d '\n')
+run 0 "base64 也能导入" MACOS_SIGNING_P12_FILE "MACOS_SIGNING_P12=$b64" -- --ci
+check_output_contains "base64 也能导入" "18 字节"
 
 printf '\n%s passed, %s failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]
