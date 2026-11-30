@@ -189,7 +189,9 @@ printf '  密码：%s\n' "$password_file"
 printf '  公开证书：%s\n' "$public_cer"
 printf '  SHA-1 指纹：%s\n' "$sha1"
 printf '  SHA-256 指纹：%s\n' "$sha256"
-printf '\n把它放进 GitHub Secrets（私钥与密码都不进仓库）：\n'
+printf '\n注意：这套工具当前没有接进发布链路（发布包一律 ad-hoc 签名）。\n'
+printf '自签名证书换不来 Gatekeeper 的温和提示——带证书的包会被按「未公证的第三方应用」拦截。\n'
+printf '仅在你要恢复「用证书签名并发布」那条链路时，才需要下面这两步：\n'
 printf '  gh secret set MACOS_SIGNING_P12 --body "$(base64 <%s | tr -d "\\n")"\n' "$p12"
 printf '  gh secret set MACOS_SIGNING_PASSWORD --body "$(cat %s)"\n' "$password_file"
-printf '\n公开证书（%s）要提交进仓库，发布时随 Release 一起发给用户。\n' "$public_cer"
+printf '\n公开证书（%s）当前只作留档，不随 Release 发给用户。\n' "$public_cer"

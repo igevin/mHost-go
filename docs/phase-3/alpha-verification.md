@@ -1,6 +1,6 @@
 # Alpha 真机验证清单（#27）
 
-关联 issue：#27。验证对象：macOS 打包产出的 `mhost-alpha-darwin-arm64` artifact，或正式 tag 下的 Release 资产（自签名 DMG，仅 arm64；artifact 里不含裸 `.app`，见下）。
+关联 issue：#27。验证对象：macOS 打包产出的 `mhost-alpha-darwin-arm64` artifact，或正式 tag 下的 Release 资产（ad-hoc 签名的 DMG，仅 arm64；artifact 里不含裸 `.app`，见下）。
 
 > 验证发生在**发布之后**：`v*` tag 触发的工作流会直接发布该 tag 的 prerelease Release，产物挂在 tag 页面上，下载入口是 `https://github.com/igevin/mHost-go/releases/tag/<tag>` 的 Assets 区。真机验证不再充当发布闸门；验证不通过就补发一个新版本，而不是把发布卡住。
 
@@ -14,25 +14,20 @@
    cp "/Volumes/mHost-go/mHost-go.app" /tmp/mHost-go.app
    hdiutil detach "/Volumes/mHost-go"
    ```
-3. 自签名应用首次运行需移除隔离属性：
+3. ad-hoc 签名的应用首次运行需移除隔离属性：
    ```sh
    xattr -dr com.apple.quarantine "/tmp/mHost-go.app"
    ```
-4. 正式 tag 的 Release 里带公开签名证书 `mHost-go-code-signing.cer`。装上它并设为「始终信任」之后，macOS 认得这个开发者，升级到新版本不会把你当成另一个应用、之前授过的系统权限不丢：
-   ```sh
-   # 双击 .cer 也可以走图形界面装进钥匙串；命令行装法：
-   security add-trusted-cert -d -k ~/Library/Keychains/login.keychain-db \
-     mHost-go-code-signing.cer
-   # 装完核对指纹，与 Release 说明里写的一致
-   security find-certificate -c "mHost-go Code Signing" -Z ~/Library/Keychains/login.keychain-db
-   ```
-   证书丢了或换了版本，重新从 Release 下载即可（证书本身不会随版本变化）。
+4. 不用装任何证书。包是 ad-hoc 自签名的（签名里没有证书），跟参照项目 mHost 一致；
+   Release 里也不再附带公开证书。
 
 ## 首次启动
 
-- [ ] 双击下载的 app：系统提示「Apple 无法验证…」或「无法验证开发者」——**这是预期的**，没有 Apple 公证的应用第一次打开都会被拦
+- [ ] 双击下载的 app：系统提示「无法验证开发者」这一类——**这是预期的**，没有 Apple 公证的应用第一次打开都会被拦
+- [ ] 提示里**没有**「恶意软件」字样（包是 ad-hoc 签名，不是证书签名；参照项目 mHost 的提示就是这一档）
+- [ ] 双击下载的 DMG：能正常挂载，不会被「Apple 无法检查是否包含恶意软件」拦下
 - [ ] 放行一次之后能正常打开：控制键点击 app → 「打开」，或「系统设置 → 隐私与安全性 → 仍要打开」
-- [ ] 装上公开证书并信任之后，再打开不再提示「无法验证开发者」
+- [ ] 升级到新版本后，系统**可能**要求重新授权（hosts 改写授权等）：ad-hoc 签名的身份随构建变化，macOS 可能把它当成另一个应用。这是 ad-hoc 的已知代价，不是 bug
 - [ ] 菜单栏与应用窗口标题显示的是 `mHost-go`（不是 `mHost`）
 - [ ] 访达里的应用名是 `mHost-go.app`，图标正常
 

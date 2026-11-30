@@ -23,7 +23,6 @@ fail() {
 
 mount_dir=""
 extract_dir=""
-tmpdir=$(mktemp -d)
 cleanup() {
   if [ -n "$mount_dir" ]; then
     hdiutil detach -quiet "$mount_dir" >/dev/null 2>&1 || true
@@ -32,7 +31,6 @@ cleanup() {
   if [ -n "$extract_dir" ]; then
     rm -rf "$extract_dir" >/dev/null 2>&1 || true
   fi
-  rm -rf "$tmpdir" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -40,59 +38,17 @@ test "$(uname -s)" = "Darwin" || fail "只能在 macOS 上跑（当前 $(uname -
 test "$(uname -m)" = "arm64" || fail "只能在 arm64 上跑（当前 $(uname -m)）"
 test -d "$app" || fail "缺少应用包 $app"
 
-# 抠出签名里的证书，抠到就把文件路径打印到 stdout，抠不到返回非 0。
+# 签名方式必须是 ad-hoc：签名里不能带证书。
 #
-# codesign --extract-certificates prefix 会把签名链上的证书写成 <prefix>0、
-# <prefix>1……（0 是签名用的那张叶子证书），DER 格式。prefix 是可选参数：
-# 不给就用当前目录下的 codesign0。
+# 用证书签过的包，Gatekeeper 会按「未公证的第三方开发者应用」处理，提示
+# 「Apple 无法检查是否包含恶意软件」，双击 DMG 就被拦下。ad-hoc 签名的
+# 包走的是温和的提示，与参照项目 mHost 一致。判定交给
+# scripts/check-signing-mode.sh，那边的判定逻辑有单测覆盖。
 #
-# 坑在这个可选值上：codesign 的手册页写明「可选值选项不能用空格分隔的写法」
-# —— `--extract-certificates 前缀 路径` 里的前缀不会被当成选项值，而是被当成
-# 又一个待显示签名的路径，命令直接失败（No such file or directory）。要带
-# 前缀就写成 `--extract-certificates=前缀`；不给前缀就在空目录里跑，取
-# codesign0。两种都试。
-extract_signing_cert() {
-  local bundle_abs="$1" dir="$2" prefix="$2/leaf"
-  mkdir -p "$dir"
-
-  (cd "$dir" && codesign -d --extract-certificates "$bundle_abs") \
-    >"$dir/stdout" 2>"$dir/stderr" || true
-  if [ -f "$dir/codesign0" ]; then
-    printf '%s' "$dir/codesign0"
-    return 0
-  fi
-
-  (cd "$dir" && codesign -d "--extract-certificates=$prefix" "$bundle_abs") \
-    >"$dir/stdout-prefix" 2>"$dir/stderr-prefix" || true
-  if [ -f "$prefix"0 ]; then
-    printf '%s' "$prefix"0
-    return 0
-  fi
-
-  # 抠不出来，把 codesign 的原始输出打出来：光说「没有证书」看不出到底是
-  # 签名是 ad-hoc 的，还是 codesign 的行为跟预期不一样。
-  printf '%s\n' "--- codesign 的输出 ---" >&2
-  cat "$dir/stderr" "$dir/stderr-prefix" 2>/dev/null >&2
-  return 1
-}
-
-# 公开证书的指纹：签出来的包用的必须是这张，用户装进钥匙串的就是它。
-# 签名里没有证书（ad-hoc）或者用的是别的证书，都在这里被挡下。
-published=""
-expected=""
-if [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
-  published="$root/resources/signing/mHost-go-code-signing.sha1"
-  [ -f "$published" ] || fail "找不到公开证书指纹 $published"
-  expected=$(tr -d ' \r\n:' <"$published" | tr '[:lower:]' '[:upper:]')
-  [ -n "$expected" ] || fail "公开证书指纹文件是空的：$published"
-fi
+# 公开证书指纹那套校验已经下线：自签名证书不再接进发布链路。
 
 # 校验一个 app 包：主程序与包内 proxy 的架构、签名、proxy 自检。
 # .app 本体与 DMG 里的副本共用这一套检查。
-#
-# sign_cert_seq 用来给每次抠证书的目录起个不重名的名字：两个 bundle 抠到
-# 同一个目录会撞车（后一个覆盖前一个的 codesign0）。
-sign_cert_seq=0
 verify_app() {
   local bundle="$1" label="$2"
   local bundle_proxy="$bundle/Contents/Resources/bin/mhost-dns-proxy"
@@ -110,27 +66,10 @@ verify_app() {
   # --deep：proxy 是 .app 里的嵌套代码，不递归验的话它自己坏了也发现不了
   codesign --verify --deep --strict "$bundle" || fail "$label 的签名无效"
 
-  # 签名身份要对：CI 用自签名证书签的包，签名身份必须就是那张证书。
-  # 悄悄退回 ad-hoc 的话签名里没有证书，用户装上公开证书也没用。
-  #
-  # 核对分两步：
-  #   1. 签名里要能抠出证书（ad-hoc 签名抠不出来）；
-  #   2. 抠出来的证书指纹要跟仓库公开的那张一致——用户装的是公开证书，
-  #      签出来的包必须用的是同一张，否则签名与信任对不上。
-  if [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
-    local got cert cert_dir bundle_abs
-    bundle_abs=$(cd "$(dirname "$bundle")" && pwd)/$(basename "$bundle")
-    cert_dir="$tmpdir/signing-cert-$sign_cert_seq"
-    sign_cert_seq=$((sign_cert_seq + 1))
-    cert=$(extract_signing_cert "$bundle_abs" "$cert_dir") ||
-      fail "$label 的签名里抠不出证书（ad-hoc 签名里没有证书）"
-
-    got=$(openssl x509 -inform DER -in "$cert" -noout -fingerprint -sha1 2>/dev/null |
-      sed 's/.*=//' | tr -d ':\r\n ' | tr '[:lower:]' '[:upper:]')
-    [ -n "$got" ] || fail "$label 算不出签名证书的指纹"
-    [ "$got" = "$expected" ] ||
-      fail "$label 的签名证书不是仓库公开的那张：期望 ${expected}，实际 $got"
-  fi
+  # 签名方式必须是 ad-hoc：签名里带证书的话，Gatekeeper 会按「未公证的
+  # 第三方开发者应用」拦截，用户看到的是「Apple 无法检查是否包含恶意软件」。
+  "$root/scripts/check-signing-mode.sh" adhoc "$bundle" "$label" ||
+    fail "$label 的签名方式不对：见上面的 check-signing-mode 输出"
 
   "$bundle_proxy" -check >/dev/null || fail "$label 的包内 proxy 自检失败"
 
@@ -199,18 +138,14 @@ if [ -z "$dmg" ]; then
   fi
 fi
 
-# DMG 本身也要用同一张证书签名（mygo 给 DMG 也签，cmd/mygo/dmg.go）。
-# 用户下载的是 DMG，虽然 Gatekeeper 看的是里面那个 app 的签名，但「发布
-# 出去的镜像带着这张证书」这件事要有据可查，不能只在文档里写一句。
-if [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
-  dmg_cert=$(extract_signing_cert "$dmg" "$tmpdir/dmg-cert") ||
-    fail "DMG 的签名里抠不出证书（mygo 没给 DMG 签，或签的不是同一张证书）"
-  dmg_fp=$(openssl x509 -inform DER -in "$dmg_cert" -noout -fingerprint -sha1 2>/dev/null |
-    sed 's/.*=//' | tr -d ':\r\n ' | tr '[:lower:]' '[:upper:]')
-  [ -n "$dmg_fp" ] || fail "算不出 DMG 签名证书的指纹"
-  [ "$dmg_fp" = "$expected" ] ||
-    fail "DMG 的签名证书不是仓库公开的那张：期望 ${expected}，实际 $dmg_fp"
-fi
+# DMG 不能带证书签名。
+#
+# 用户下载的是 DMG，双击它就可能被 Gatekeeper 拦。带证书的 DMG（我们自己的
+# 自签名证书也不行）会被按「未公证的第三方应用」处理，提示「Apple 无法检查
+# 是否包含恶意软件」，用户连镜像都挂载不了。参照项目 mHost 的 DMG 根本没
+# 签——mygo 在 ad-hoc 模式下也不签 DMG，所以这里允许「未签名」。
+"$root/scripts/check-signing-mode.sh" no-cert "$dmg" "DMG" ||
+  fail "DMG 的签名方式不对：见上面的 check-signing-mode 输出"
 
 # 挂载 DMG，把里面的 app 取出来校验一遍。DMG 可能是旧包、坏包或架构不对的
 # 包，只查文件存在的话这些问题一个都发现不了。
@@ -243,22 +178,11 @@ if [ -z "$tag" ]; then
 fi
 mygo_version=$(go list -m -f '{{.Version}}' github.com/egoist/mygo 2>/dev/null || echo unknown)
 
-# 签名信息要记进 metadata：下游的发布脚本按它决定要不要把公开证书一起发出去，
-# 发布说明里也要写清楚这个包是用什么签的。
+# 签名信息要记进 metadata：发布说明里要写清楚这个包是怎么签的，用户看到
+# 的提示语也取决于它（ad-hoc → 温和的「无法验证开发者」；带证书 →
+# 「Apple 无法检查是否包含恶意软件」）。
 signing=adhoc
 signing_identity=""
-signing_cert_sha1=""
-if [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
-  signing=certificate
-  signing_identity="$MACOS_SIGNING_IDENTITY"
-  cert_sha1_file="$root/resources/signing/mHost-go-code-signing.sha1"
-  [ -f "$cert_sha1_file" ] ||
-    fail "用了签名证书但找不到公开证书指纹 $cert_sha1_file"
-  # 指纹保持带冒号的原样（97:45:1A:…）：这跟仓库里的 .sha1 文件、
-  # security find-certificate -Z 打印的、以及 Release 说明里让用户核对的
-  # 形式都一样，用户逐字比对才对得上。
-  signing_cert_sha1=$(tr -d ' \r\n' <"$cert_sha1_file")
-fi
 
 {
   printf 'commit=%s\n' "$commit"
@@ -271,7 +195,6 @@ fi
   printf 'dmg=%s\n' "$(basename "$dmg")"
   printf 'signing=%s\n' "$signing"
   printf 'signing_identity=%s\n' "$signing_identity"
-  printf 'signing_cert_sha1=%s\n' "$signing_cert_sha1"
 } >"$output/build-metadata.txt"
 (
   cd "$output"

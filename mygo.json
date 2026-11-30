@@ -7,7 +7,8 @@
   "out": "build",
   "resourcesExclude": [
     "icon.png",
-    "AppIcon.icns"
+    "AppIcon.icns",
+    "signing"
   ],
   "macos": {
     "signingIdentity": "-",

@@ -55,7 +55,7 @@ Phase 0 已完成技术验证和行为基线，报告见 [Phase 0 报告](docs/p
 - MyGo：`v0.10.0`
 - Go：`1.27.3+`，以 MyGo 的工具链要求为准
 - 目标平台：仅 `darwin/arm64`，不支持 Intel 或 universal 构建
-- 签名方式：项目自己的**自签名代码签名证书**（公开证书随 Release 一起发布），不使用 Apple 开发者账号、Developer ID、公证或 stapling；没有证书时退回 ad-hoc 签名
+- 签名方式：**ad-hoc 自签名**（签名里没有证书），不使用 Apple 开发者账号、Developer ID、公证或 stapling；与参照项目 mHost 完全一致
 
 Phase 0 期间固定上述验证版本。确需调整时，必须在验证报告中记录原因和影响。
 
@@ -89,7 +89,7 @@ go run ./cmd/storage-probe -root fixtures/storage/mixed-invalid
 ./scripts/build-darwin-arm64.sh
 ```
 
-脚本先交叉构建 `resources/darwin-arm64/bin/mhost-dns-proxy`，再执行 `go tool mygo build -platform darwin/arm64`。macOS runner 还会验证架构、代码签名、包内 proxy 自检与产物里的图标，并生成 DMG、`SHA256SUMS` 与构建元数据。CI 上会先导入仓库的自签名证书（`MACOS_SIGNING_P12`），用它的 identity 签名：app 与 DMG 都被签上这张证书，校验脚本会把 app 与 DMG 签名里的证书抠出来跟公开证书比指纹，对不上就当次构建失败；本地没有证书时退回 mygo 默认的 ad-hoc 签名。
+脚本先交叉构建 `resources/darwin-arm64/bin/mhost-dns-proxy`，再执行 `go tool mygo build -platform darwin/arm64`。app 与 DMG 都是 ad-hoc 签名（DMG 不签名），macOS runner 会验证架构、代码签名方式、包内 proxy 自检与产物里的图标，并生成 DMG、`SHA256SUMS` 与构建元数据。签名方式由 `scripts/check-signing-mode.sh` 把关：app 必须是 ad-hoc 签名、DMG 不能带证书——带证书的包会被 Gatekeeper 按「未公证的第三方开发者应用」拦截，提示「Apple 无法检查是否包含恶意软件」。
 
 日常开发（调试、测试、打包）推荐直接使用 `make`，命令清单见 `Makefile`，详细说明见 [docs/development.md](docs/development.md)。
 
@@ -111,9 +111,9 @@ xattr -dr com.apple.quarantine "/tmp/mHost-go.app"
 
 发布版本的 app 在对应 Release 的 `mHost-go.app.zip` 里，解压即可用。
 
-签名：发布包用仓库自己的自签名证书签名（公开证书 `resources/signing/mHost-go-code-signing.cer`，随 Release 一起发布）。装上并信任这张证书后，macOS 认得这个开发者，升级到新版本也不会把你当成另一个应用、之前授过的系统权限不丢。没有 Apple 公证，第一次打开仍会被 Gatekeeper 拦一次，按上面的方式放行即可；这不是包有问题。
+签名：发布包是 ad-hoc 自签名、未经过 Apple 公证。Gatekeeper 会拦第一次启动，提示是温和的「无法验证开发者」这一类（不是「恶意软件」），按上面的方式放行即可；这不是包有问题。想要「完全零弹窗」需要 Apple Developer Program 的 Developer ID 证书并做公证，那要付费账号，目前没有。
 
-签名与证书的细节见 [docs/development.md](docs/development.md#代码签名)。
+签名方式的细节见 [docs/development.md](docs/development.md#代码签名)。
 
 当前有两个可验证的 Workbench：默认主入口 Storage Workbench 使用真实磁盘服务（只读源检查、工作副本迁移、备份恢复），手动验证步骤见 [Storage Workbench 验证计划](docs/phase-1/storage-ui-validation.md)；`MHOST_WORKBENCH=hosts` 启动的 Hosts Rewrite Workbench 由内存演示服务驱动，改写流程、冲突、失败与回滚全部发生在内存中，不会写入 `/etc/hosts`，验证步骤见 [Hosts Rewrite Workbench 验证计划](docs/phase-2/hosts-rewrite-ui-validation.md)。Phase 0 的历史验证记录仍保留在 [Phase 0 报告](docs/phase-0/report.md)。
 

@@ -1,31 +1,38 @@
 #!/usr/bin/env bash
 # 把自签名的代码签名证书导入钥匙串，并打印 identity 名字。
 #
-# 为什么需要这个脚本：
+# 当前状态：**没有接进发布链路**。发布出来的包一律是 ad-hoc 签名（跟参照项目
+# mHost 一致），CI 不再导入证书，Release 也不再附带公开证书。这个脚本留着，
+# 是为了有 Developer ID 之前能手动复用这套流程。
 #
-#   我们的发布包用一张自签名的代码签名证书签名（见 scripts/create-signing-cert.sh）。
-#   自签名证书不是 Apple 发的，Gatekeeper 不认它，浏览器下载的包第一次打开
-#   仍会被拦（弹「Apple 无法验证…」）。它换来的是两件实在的东西：
+# 为什么留着这套工具，但它解决不了 Gatekeeper 的提示措辞：
+#
+#   自签名证书不是 Apple 发的，也没有公证资格。带证书签过的包，macOS 会按
+#   「未公证的第三方开发者应用」处理，Gatekeeper 的提示是「Apple 无法检查
+#   是否包含恶意软件」——这比 ad-hoc 签名的温和提示更吓人。ad-hoc 走的是
+#   「没有开发者身份」那一档，与参照项目 mHost 的体验一致。
+#
+#   自签名证书原本想换来的是：
 #     1. 签名身份稳定：ad-hoc 签名的 designated requirement 里带的是构建
 #        哈希，每换一个版本 macOS 就当成新应用，用户在「隐私与安全性」里授
 #        过的权限全部作废。用固定证书签名，requirement 只含证书，换版本也
 #        还是「同一个应用」，权限不丢。
-#     2. 用户信任这张证书后，钥匙串里认得这个开发者，拦截会少很多。
+#     2. 用户信任这张证书后，钥匙串里认得这个开发者。
 #
-#   证书私钥只放在 GitHub Secrets（MACOS_SIGNING_P12）里，绝不进仓库；
-#   仓库里只放公开证书（resources/signing/），用户拿它装进自己的钥匙串。
+#   证书私钥只放在本地（build/signing/），绝不进仓库；仓库里只放公开证书
+#   （resources/signing/），仅作留档。
 #
 # 用法：
 #   MACOS_SIGNING_P12_FILE=... MACOS_SIGNING_PASSWORD=... scripts/import-signing-cert.sh [--ci]
 #
 # 环境变量：
 #   MACOS_SIGNING_P12_FILE  P12 文件路径
-#   MACOS_SIGNING_P12       P12 的 base64 内容（CI 从 secret 读，优先于文件）
+#   MACOS_SIGNING_P12       P12 的 base64 内容（当前不在 CI 里用）
 #   MACOS_SIGNING_PASSWORD  P12 密码
 #   MACOS_SIGNING_CERT_DIR  公开证书目录，默认 resources/signing
 #   MACOS_SIGNING_PROBE_TIMEOUT  试签最多等多少秒，默认 30
 #
-# stdout 只输出 identity 名字（workflow 捕获成 MACOS_SIGNING_IDENTITY），
+# stdout 只输出 identity 名字（手动接到 scripts/build-darwin-arm64.sh --sign 上），
 # 其余信息一律走 stderr。
 set -euo pipefail
 
