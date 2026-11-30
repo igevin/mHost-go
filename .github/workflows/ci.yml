@@ -56,6 +56,12 @@ jobs:
           bash scripts/create-signing-cert_test.sh
           bash scripts/import-signing-cert_test.sh
 
+      # shell 脚本的可移植性：macOS 自带的 bash 3.2 与 Linux 的 bash 5 对
+      # 「变量引用后紧跟多字节字符」的解析不同，这类问题在 Linux 上跑不出来，
+      # 只有 macOS runner 上才炸（发 v0.1.1-alpha 时在发布说明那步炸过一次）。
+      - name: Check shell portability
+        run: bash scripts/shell-portability_test.sh
+
       - name: Build
         run: go build ./...
 

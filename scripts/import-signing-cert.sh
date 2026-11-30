@@ -211,7 +211,7 @@ actual_fp=$(openssl x509 -in "$cert_pem" -noout -fingerprint -sha1 2>/dev/null |
 actual=$(printf '%s' "$actual_fp" | tr -d ':' | tr '[:lower:]' '[:upper:]')
 [ -n "$actual" ] || die "算不出证书的 SHA-1 指纹"
 if [ "$actual" != "$expected" ]; then
-  die "导入的证书与仓库公开的证书不是同一张（指纹对不上）：导入的是 $actual_fp，公开的是 $published_fp"
+  die "导入的证书与仓库公开的证书不是同一张（指纹对不上）：导入的是 ${actual_fp}，公开的是 $published_fp"
 fi
 
 # identity 的名字就是证书的 CN（common name）。不靠 security find-identity

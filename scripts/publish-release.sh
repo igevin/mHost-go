@@ -255,7 +255,7 @@ shasum -a 256 -c SHA256SUMS
 - tag：\`$tag\`
 - commit：\`${commit:-未知}\`
 - 应用包版本（mygo.json）：\`$app_version\`
-- 签名方式：\`$signing\`${signing_identity:+（$signing_identity）}
+- 签名方式：\`$signing\`${signing_identity:+（${signing_identity}）}
 - runner 架构：\`${runner_arch:-未知}\`
 - Go：\`${go_version:-未知}\`
 - MyGo：\`${mygo_version:-未知}\`
@@ -428,7 +428,7 @@ cmd_publish() {
     # 不用 gh 的 --verify-tag：它跟 --draft 一起用会报 404（gh CLI 的行为
     # 差异），单独用又拦不住 --draft 路径。
     if ! gh api "repos/{owner}/{repo}/git/ref/tags/$tag" >/dev/null 2>&1; then
-      die "远端没有 tag $tag，拒绝发布：tag 必须先 push 到远端"
+      die "远端没有 tag ${tag}，拒绝发布：tag 必须先 push 到远端"
     fi
     #
     # 用 REST 直接建 draft，从 JSON 里取 id。

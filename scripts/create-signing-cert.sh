@@ -92,7 +92,7 @@ public_sha1="$cert_dir/mHost-go-code-signing.sha1"
 # 用户信任的还是旧证书，签名与信任对不上号。要换得显式 --force。
 if [ "$force" != true ]; then
   for existing in "$p12" "$public_cer" "$public_sha1"; do
-    [ -e "$existing" ] && die "已经有一份签名证书了（$existing）：要重新生成请加 --force"
+    [ -e "$existing" ] && die "已经有一份签名证书了（${existing}）：要重新生成请加 --force"
   done
 fi
 
