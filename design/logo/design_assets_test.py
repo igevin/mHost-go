@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
-"""build_assets.py 的单元测试。
+"""design/logo 生成链的单元测试（concepts.py + build_assets.py）。
 
-为什么单独测：预览图集合是从 index.html 的引用反推出来的，中间有两处
+为什么单独测：预览图集合是从 index.html 的引用反推出来的，中间有几处
 容易悄悄出错——
 
   1. 文件名结尾的 -<数字> 到底是像素尺寸，还是 slug 的一部分？
      认错了不会报编译错，只会在对比页上看着不对。
   2. "已经没人引用的旧预览图"清理得对不对？漏了，仓库里就堆出死文件。
+  3. "已经下线的概念留下的 SVG"清理得对不对？漏了，旧设计会被当成新设计
+     渲染出来 —— 真相被生成物顶替。
 
-这两处错了编译器、go test、打包流程一个都发现不了。
+这些错了编译器、go test、打包流程一个都发现不了。
 
 关于沙箱：design/logo/svg/ 下的 SVG 是生成物、.gitignore 挡着不入库，
 所以干净 checkout 里一个 SVG 都没有。这些测试要拿源 SVG 才能跑，于是
 自己在临时目录里复刻一份（拷 HTML + 跑 concepts.py 生成 SVG），
 不依赖仓库当前状态，也不往源码树里写东西。
 
-用法: python3 design/logo/build_assets_test.py
+用法: python3 design/logo/design_assets_test.py
 """
 
 import os
@@ -134,6 +136,33 @@ class CleanupPreviewsTest(unittest.TestCase):
             self.assertTrue(os.path.exists(keep), "被引用的预览图不该被删")
             self.assertFalse(os.path.exists(dead), "没人引用的预览图该被删")
             self.assertTrue(os.path.exists(svg), "SVG 是渲染输入，不该被删")
+
+
+class ConceptsCleanupTest(unittest.TestCase):
+    def test_下线的概念留下的_svg_被删掉_png_不动(self):
+        """旧 SVG 留着的话，页面还引用旧名字时会拿旧设计渲染出来。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copy(os.path.join(HERE, "concepts.py"), tmp)
+            svg_dir = os.path.join(tmp, "svg")
+            os.makedirs(svg_dir)
+            stale = os.path.join(svg_dir, "app-gone-concept.svg")
+            keep_png = os.path.join(svg_dir, "app-x.png")
+            for path in (stale, keep_png):
+                open(path, "wb").close()
+
+            subprocess.run(
+                [sys.executable, "concepts.py"],
+                cwd=tmp,
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+
+            self.assertFalse(os.path.exists(stale), "下线的概念留下的 SVG 该被删")
+            self.assertTrue(os.path.exists(keep_png), "PNG 不归 concepts.py 管")
+            self.assertTrue(
+                os.path.exists(os.path.join(svg_dir, "app-e6-loop-spiral.svg")),
+                "在用的概念照常生成",
+            )
 
 
 if __name__ == "__main__":

@@ -446,10 +446,12 @@ TRAY_OVERRIDES = {
 
 def main():
     os.makedirs(SVG_DIR, exist_ok=True)
+    keep = set()
     for slug, (label, fn) in CONCEPTS.items():
         g = fn()
         with open(os.path.join(SVG_DIR, f"app-{slug}.svg"), "w") as f:
             f.write(app_svg(g))
+        keep.add("app-%s.svg" % slug)
         override = TRAY_OVERRIDES.get(slug)
         if override is not None:
             tray = tray_svg(override())
@@ -459,7 +461,16 @@ def main():
             tray = tray_svg(g)
         with open(os.path.join(SVG_DIR, f"tray-{slug}.svg"), "w") as f:
             f.write(tray)
+        keep.add("tray-%s.svg" % slug)
         print("wrote", slug)
+
+    # 已经下线的概念留下的 SVG 要删掉。留着的话，页面要是还引用着那个旧名字，
+    # 构建脚本会拿旧设计渲染出旧图，而不是报错说源不存在——真相被生成物顶替了。
+    # 同目录下的 PNG 不归这里管（那些是 build_assets.py 渲染出来的产物）。
+    for name in sorted(os.listdir(SVG_DIR)):
+        if name.endswith(".svg") and name not in keep:
+            os.remove(os.path.join(SVG_DIR, name))
+            print("removed stale", name)
 
 
 if __name__ == "__main__":

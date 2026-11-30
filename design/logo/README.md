@@ -38,6 +38,13 @@
 构建脚本就从 HTML 里读出来反推，不另维护一份清单。两边对不上时，
 `scripts/verify-design-assets.sh` 会拦下（破图或死文件都跑不掉）。
 
+反推出的那几张之外的旧 PNG，**构建脚本会顺手删掉** —— 砍掉一个概念之后
+不用再手工 `git rm`，跑一次命令就干净了（删掉的会出现在 `git status` 里，
+跟着提交即可）。
+
+同理，`concepts.py` 会删掉**已经下线的概念**留下的 SVG。留着的话，页面要是
+还引用着那个旧名字，构建脚本会拿旧设计渲染出旧图，而不是报错说源不存在。
+
 ### 三份图标资源的关系
 
 `icon.png` 是**唯一真相**，其余两份由它生成 —— `build_assets.py` 在同一次运行里
@@ -121,6 +128,9 @@ bash scripts/verify-design-assets.sh
 它查三件事：HTML 引用的本地文件都在、`design/logo/svg/` 下没有被跟踪的 SVG、
 `design/logo/svg/` 下每个 PNG 都真的被引用到。CI 的 ubuntu runner 上跑，
 它自己的测试在 `scripts/verify-design-assets_test.sh`。
+
+预览图集合的推导逻辑（文件名结尾的 `-<数字>` 是尺寸还是 slug 的一部分、
+旧预览图删干净了没有）另有单元测试：`python3 design/logo/design_assets_test.py`。
 
 预览对比页：
 
