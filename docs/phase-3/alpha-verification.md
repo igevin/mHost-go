@@ -9,7 +9,7 @@
 1. 下载产物并解压，里面是 `.dmg`、`SHA256SUMS` 与 `build-metadata.txt`（正式 tag 下则从 Release 的 Assets 区下载 `.dmg`、`mHost-go.app.zip` 等文件）。
 2. 挂载 DMG，把 `mHost-go.app` 复制到独立测试目录（artifact 不含裸 `.app`：artifact 打包不保留可执行位，解压出来的 app 跑不起来）：
    ```sh
-   hdiutil attach mhost-*-arm64.dmg
+   hdiutil attach mhost-go-*-arm64.dmg
    ls /Volumes                                   # 卷名默认取 mygo.json 的 name（这里是 mHost-go）
    cp "/Volumes/mHost-go/mHost-go.app" /tmp/mHost-go.app
    hdiutil detach "/Volumes/mHost-go"

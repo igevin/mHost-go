@@ -145,7 +145,13 @@ if [ "$ci_mode" = true ]; then
   # codesign 只在钥匙串搜索列表里找 identity，新建的钥匙串不在列表里就
   # 签不了（报找不到指定的 identity）。CI 里没有别的东西要用，把列表换成
   # 只有这个钥匙串。
+  #
+  # 注意列表换了之后不恢复：打包那一步（mygo build -sign）紧接着就要用这把
+  # 私钥签，钥匙串不在搜索列表里就签不了。CI 的 runner 是一次性的，本机
+  # 误用 --ci 的话按提示手动恢复原来的列表。
   security list-keychains -d user -s "$keychain" >&2
+  printf '提示：钥匙串搜索列表已换成 %s；本机上用过 --ci 的话，用完记得恢复原来的列表\n' \
+    "$keychain" >&2
   security set-keychain-settings -t 3600 "$keychain" >&2
   security unlock-keychain -p "$password" "$keychain" >&2
   target="$keychain"

@@ -89,7 +89,7 @@ go run ./cmd/storage-probe -root fixtures/storage/mixed-invalid
 ./scripts/build-darwin-arm64.sh
 ```
 
-脚本先交叉构建 `resources/darwin-arm64/bin/mhost-dns-proxy`，再执行 `go tool mygo build -platform darwin/arm64`。macOS runner 还会验证架构、代码签名、包内 proxy 自检与产物里的图标，并生成 DMG、`SHA256SUMS` 与构建元数据。CI 上会先导入仓库的自签名证书（`MACOS_SIGNING_P12`），用它的 identity 签名，app 与 DMG 都带着这张证书；本地没有证书时退回 mygo 默认的 ad-hoc 签名。
+脚本先交叉构建 `resources/darwin-arm64/bin/mhost-dns-proxy`，再执行 `go tool mygo build -platform darwin/arm64`。macOS runner 还会验证架构、代码签名、包内 proxy 自检与产物里的图标，并生成 DMG、`SHA256SUMS` 与构建元数据。CI 上会先导入仓库的自签名证书（`MACOS_SIGNING_P12`），用它的 identity 签名：app 与 DMG 都被签上这张证书，校验脚本会把 app 签名里的证书抠出来跟公开证书比指纹，对不上就当次构建失败；本地没有证书时退回 mygo 默认的 ad-hoc 签名。
 
 日常开发（调试、测试、打包）推荐直接使用 `make`，命令清单见 `Makefile`，详细说明见 [docs/development.md](docs/development.md)。
 
@@ -100,7 +100,7 @@ Alpha 构建产物用于 M 系列 Mac 真机验证。artifact 里是 `.dmg`、`S
 ```sh
 # 挂载 DMG，取出 app。卷名默认取 mygo.json 的 name（这里是 mHost-go），挂载后用
 # ls /Volumes 确认
-hdiutil attach mhost-*-arm64.dmg
+hdiutil attach mhost-go-*-arm64.dmg
 ls /Volumes
 cp "/Volumes/mHost-go/mHost-go.app" /tmp/
 hdiutil detach "/Volumes/mHost-go"
