@@ -154,12 +154,23 @@ macOS 首次运行时需在「系统设置 → 隐私与安全性」放行自签
 | `MACOS_SIGNING_P12` | P12（私钥 + 证书）的 base64 |
 | `MACOS_SIGNING_PASSWORD` | P12 的密码 |
 
-P12 必须用**经典 PKCS#12 格式**（SHA-1 MAC + 3DES）：OpenSSL 3 默认导出的是
-AES-256 + PBKDF2 + SHA-256，macOS 的 `security import` 读不了，会报
-`SecKeychainItemImport: Unknown format in import`。`scripts/create-signing-cert.sh`
-已经按经典格式导出，测试里也有断言。
+P12 用**经典 PKCS#12 格式**导出（SHA-1 MAC + 3DES，`scripts/create-signing-cert.sh`
+里写死了参数）：OpenSSL 3+ 默认导出的是 AES-256 + PBKDF2 + SHA-256，macOS 的
+`security import` 读不了，会报 `SecKeychainItemImport: Unknown format in import`。
+也不能用 `-legacy`（RC2-40）：那种老格式要额外的 legacy provider 才读得开，
+CI 的 runner 上没有这个 provider，P12 就拆不开。
 
-CI（`release.yml` 与 `phase-2.yml`）先跑 `scripts/import-signing-cert.sh --ci`：把 P12 导入一个临时钥匙串，核对导入的证书与仓库里公开的那张是同一张（比对指纹），然后把 identity 名字写进 `MACOS_SIGNING_IDENTITY`。`scripts/build-darwin-arm64.sh` 看到这个变量就用它签（`mygo build -sign`），app 与 DMG 都带着这张证书。
+导入脚本还会**在用它的那台 macOS 上重新打包一次**再导入：PKCS#12 v1 的加密细节
+各版本 openssl 不一样（KDF 用的哈希、袋子的加密算法都可能不同），别的机器打出来
+的 P12 在 macOS 上就是读不了。所以在本地用本地 openssl 把袋子拆开、按同样的经典
+格式重新打一遍，`security import` 才认。
+
+导入脚本最后会**试签一个空文件**：导入成功不代表能签名，钥匙串授权没配好时
+codesign 会一直等人在对话框里点确认（CI 里没人能点）。试签先用证书名字，认不
+出来就改用证书的 SHA-1 指纹，两种都签不动就当场失败，别等到打包时才挂。所以
+`MACOS_SIGNING_IDENTITY` 可能是证书名（`mHost-go Code Signing`），也可能是指纹。
+
+CI（`release.yml` 与 `phase-2.yml`）先跑 `scripts/import-signing-cert.sh --ci`：把 P12 导入一个临时钥匙串，核对导入的证书与仓库里公开的那张是同一张（比对指纹），然后把 identity 名字写进 `MACOS_SIGNING_IDENTITY`。`scripts/build-darwin-arm64.sh` 看到这个变量就用它签（`mygo build -sign`），app 与 DMG 都带着这张证书。`scripts/verify-darwin-arm64.sh` 再把签名里的证书抠出来算指纹，跟仓库公开的那张逐位比对——不是看 `codesign -dv` 打印的 Authority 字符串，那是签发者名字，写法差一点就会误判。
 
 > `mygo build -sign` 在 mygo v0.10.0 里是有的（`cmd/mygo/build.go` 注册的旗标，参数是 identity 名字）；不传时用 `mygo.json` 的 `macos.signingIdentity`，本仓库写的是 `-`，也就是 ad-hoc 签名。
 
@@ -178,12 +189,20 @@ scripts/create-signing-cert.sh --force     # 重新生成，写到 build/signing
 ### 本地出带证书的包
 
 ```sh
-MACOS_SIGNING_P12_FILE=build/signing/mhost-go-code-signing.p12 \
-MACOS_SIGNING_PASSWORD="$(cat build/signing/mhost-go-code-signing.password)" \
-  scripts/import-signing-cert.sh            # 导入默认钥匙串，打印 identity 名字
+# 导入默认钥匙串，脚本会把 identity 名字打印到 stdout
+identity=$(
+  MACOS_SIGNING_P12_FILE=build/signing/mhost-go-code-signing.p12 \
+  MACOS_SIGNING_PASSWORD="$(cat build/signing/mhost-go-code-signing.password)" \
+    scripts/import-signing-cert.sh
+)
 
-MACOS_SIGNING_IDENTITY="mHost-go Code Signing" scripts/build-darwin-arm64.sh
+MACOS_SIGNING_IDENTITY="$identity" scripts/build-darwin-arm64.sh
+scripts/verify-darwin-arm64.sh
 ```
+
+导入脚本会在本机把 P12 重新打包成这台 macOS 认得的格式，所以本地出的包与 CI 出来
+的是同一张证书签的。identity 有时是证书名、有时是证书指纹（见上面「代码签名」
+一节），直接用脚本打印出来的那个就行。
 
 ### 从 CI 获取正式产物
 

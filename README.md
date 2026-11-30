@@ -55,7 +55,7 @@ Phase 0 已完成技术验证和行为基线，报告见 [Phase 0 报告](docs/p
 - MyGo：`v0.10.0`
 - Go：`1.27.3+`，以 MyGo 的工具链要求为准
 - 目标平台：仅 `darwin/arm64`，不支持 Intel 或 universal 构建
-- 签名方式：ad-hoc 签名，不使用 Apple 开发者账号、Developer ID、公证或 stapling
+- 签名方式：项目自己的**自签名代码签名证书**（公开证书随 Release 一起发布），不使用 Apple 开发者账号、Developer ID、公证或 stapling；没有证书时退回 ad-hoc 签名
 
 Phase 0 期间固定上述验证版本。确需调整时，必须在验证报告中记录原因和影响。
 
