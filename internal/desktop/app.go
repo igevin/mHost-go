@@ -8,6 +8,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	app "github.com/igevin/mHost-go/internal/app"
+	"github.com/igevin/mHost-go/internal/app/appname"
 )
 
 // AppModel is what App requires of a workbench model. Both the storage
@@ -26,6 +27,19 @@ type AppModel interface {
 type TitledModel interface {
 	Title() string
 }
+
+// windowTitle 返回窗口与托盘用的标题。模型能给出自己的标题就用它的
+// （不同阶段的窗口标题不一样），否则退回应用名——窗口标题里写着别的
+// 应用名，用户会以为是另一个软件。
+func windowTitle(model AppModel) string {
+	if titled, ok := model.(TitledModel); ok {
+		return titled.Title()
+	}
+	return appname.Name
+}
+
+// trayOpenLabel 是托盘菜单里「打开窗口」那一项的文案。
+func trayOpenLabel() string { return "Open " + appname.Name }
 
 type App struct {
 	Model  AppModel
@@ -124,15 +138,12 @@ func (a *App) shouldHideOnClose() bool {
 }
 
 func (a *App) ready() {
-	title := "mHost"
-	if titled, ok := a.Model.(TitledModel); ok {
-		title = titled.Title()
-	}
+	title := windowTitle(a.Model)
 	// Dock 图标：打包后的 .app 由 Info.plist 提供，但 `go run` 与 dlv 调试
 	// 跑的是裸可执行文件，不在 bundle 里，Dock 只能显示通用占位图。
 	// 这里显式设一次，三种启动方式的 Dock 图标就一致了。
 	if err := mygo.App.Dock.SetIcon(dockIcon()); err != nil {
-		log.Printf("mHost: 设置 Dock 图标失败: %v", err)
+		log.Printf("%s: 设置 Dock 图标失败: %v", appname.Name, err)
 	}
 	a.window = mygo.NewWindow(mygo.WindowOptions{
 		Title:   title,
@@ -162,7 +173,7 @@ func (a *App) ready() {
 		IconIsTemplate: true,
 		ToolTip:        title,
 		Menu: mygo.NewMenu([]*mygo.MenuItem{
-			{Label: "Open mHost", Click: func(*mygo.MenuItem, *mygo.Window) { a.showWindow() }},
+			{Label: trayOpenLabel(), Click: func(*mygo.MenuItem, *mygo.Window) { a.showWindow() }},
 			mygo.Separator(),
 			{Role: mygo.RoleQuit},
 		}),

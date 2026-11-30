@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	app "github.com/igevin/mHost-go/internal/app"
+	"github.com/igevin/mHost-go/internal/app/appname"
 	"github.com/igevin/mHost-go/internal/elevate"
 )
 
@@ -282,7 +283,7 @@ func (m *HostsWorkbenchModel) chromeHeader(c *ui.Context, theme *ui.Theme) {
 	ui.Row(c).Gap(12).Padding(16, 20).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
 		ui.Column(c).Grow(1).Gap(3).Children(func() {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "mHost").FontSize(22).Bold()
+				ui.Text(c, appname.Name).FontSize(22).Bold()
 				ui.Badge(c, "Phase 2 · Hosts Rewrite Workbench")
 				if m.DemoMode {
 					ui.Badge(c, "Demo service · no /etc/hosts writes")

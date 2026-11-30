@@ -7,6 +7,7 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/igevin/mHost-go/internal/app/alphaboot"
+	"github.com/igevin/mHost-go/internal/app/appname"
 	"github.com/igevin/mHost-go/internal/app/demo"
 	"github.com/igevin/mHost-go/internal/app/version"
 	"github.com/igevin/mHost-go/internal/desktop"
@@ -20,7 +21,7 @@ import (
 //   - MHOST_WORKBENCH=hosts：Hosts Rewrite Workbench（内存 Demo，不写 /etc/hosts）
 //   - MHOST_DATA_DIR / MHOST_HOSTS_PATH：覆盖数据目录与系统 hosts 路径（测试/开发）
 func main() {
-	mygo.App.SetName("mHost")
+	mygo.App.SetName(appname.Name)
 	mygo.App.SetVersion(version.Version)
 
 	var model desktop.AppModel

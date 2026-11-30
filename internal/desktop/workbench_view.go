@@ -7,6 +7,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	app "github.com/igevin/mHost-go/internal/app"
+	"github.com/igevin/mHost-go/internal/app/appname"
 )
 
 var workbenchTabs = []string{"Overview", "Profiles", "Snapshots", "Settings & AdBlock", "Issues"}
@@ -17,7 +18,7 @@ func (m *WorkbenchModel) View(c *ui.Context) {
 		ui.Row(c).Gap(12).Padding(16, 20).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
 			ui.Column(c).Grow(1).Gap(3).Children(func() {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "mHost").FontSize(22).Bold()
+					ui.Text(c, appname.Name).FontSize(22).Bold()
 					ui.Badge(c, "Phase 1 · Storage Workbench")
 					if m.DemoMode {
 						ui.Badge(c, "Demo service · no filesystem writes")

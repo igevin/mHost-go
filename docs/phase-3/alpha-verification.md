@@ -6,24 +6,41 @@
 
 ## 安装前
 
-1. 下载产物并解压，里面是 `.dmg`、`SHA256SUMS` 与 `build-metadata.txt`（正式 tag 下则从 Release 的 Assets 区下载 `.dmg`、`mHost.app.zip` 等文件）。
-2. 挂载 DMG，把 `mHost.app` 复制到独立测试目录（artifact 不含裸 `.app`：artifact 打包不保留可执行位，解压出来的 app 跑不起来）：
+1. 下载产物并解压，里面是 `.dmg`、`SHA256SUMS` 与 `build-metadata.txt`（正式 tag 下则从 Release 的 Assets 区下载 `.dmg`、`mHost-go.app.zip` 等文件）。
+2. 挂载 DMG，把 `mHost-go.app` 复制到独立测试目录（artifact 不含裸 `.app`：artifact 打包不保留可执行位，解压出来的 app 跑不起来）：
    ```sh
-   hdiutil attach mhost-*-arm64.dmg
-   ls /Volumes                                   # 卷名默认取 mygo.json 的 name（这里是 mHost）
-   cp "/Volumes/mHost/mHost.app" /tmp/mHost.app
-   hdiutil detach "/Volumes/mHost"
+   hdiutil attach mhost-go-*-arm64.dmg
+   ls /Volumes                                   # 卷名默认取 mygo.json 的 name（这里是 mHost-go）
+   cp "/Volumes/mHost-go/mHost-go.app" /tmp/mHost-go.app
+   hdiutil detach "/Volumes/mHost-go"
    ```
 3. 自签名应用首次运行需移除隔离属性：
    ```sh
-   xattr -dr com.apple.quarantine "/tmp/mHost.app"
+   xattr -dr com.apple.quarantine "/tmp/mHost-go.app"
    ```
+4. 正式 tag 的 Release 里带公开签名证书 `mHost-go-code-signing.cer`。装上它并设为「始终信任」之后，macOS 认得这个开发者，升级到新版本不会把你当成另一个应用、之前授过的系统权限不丢：
+   ```sh
+   # 双击 .cer 也可以走图形界面装进钥匙串；命令行装法：
+   security add-trusted-cert -d -k ~/Library/Keychains/login.keychain-db \
+     mHost-go-code-signing.cer
+   # 装完核对指纹，与 Release 说明里写的一致
+   security find-certificate -c "mHost-go Code Signing" -Z ~/Library/Keychains/login.keychain-db
+   ```
+   证书丢了或换了版本，重新从 Release 下载即可（证书本身不会随版本变化）。
+
+## 首次启动
+
+- [ ] 双击下载的 app：系统提示「Apple 无法验证…」或「无法验证开发者」——**这是预期的**，没有 Apple 公证的应用第一次打开都会被拦
+- [ ] 放行一次之后能正常打开：控制键点击 app → 「打开」，或「系统设置 → 隐私与安全性 → 仍要打开」
+- [ ] 装上公开证书并信任之后，再打开不再提示「无法验证开发者」
+- [ ] 菜单栏与应用窗口标题显示的是 `mHost-go`（不是 `mHost`）
+- [ ] 访达里的应用名是 `mHost-go.app`，图标正常
 
 ## 图标
 
 应用图标是「环-旋」：蓝色圆角方块里两段白色双向弧，中心一个绿点。菜单栏托盘图标是同一个造型的纯黑单色版（macOS template 图标，系统按明暗菜单栏自动反色）。
 
-- [ ] 访达里 `mHost.app` 显示 mHost 图标，不是 macOS 的通用占位图
+- [ ] 访达里 `mHost-go.app` 显示 mHost 图标，不是 macOS 的通用占位图
 - [ ] Dock 里是同一个图标，拖到最小尺寸也不糊成方块
 - [ ] 访达图标视图（16×16）下仍看得出中心绿点与环形的轮廓，不是纯色圆角方块（16px 下弧线本就发碎，不要求锐利）
 - [ ] 菜单栏托盘图标：浅色菜单栏下是黑色单色，深色菜单栏下自动反白；两段弧的箭头方向清楚，能看出是双向循环而不是一个实心圆

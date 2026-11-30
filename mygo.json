@@ -1,6 +1,6 @@
 {
-  "name": "mHost",
-  "slug": "mhost",
+  "name": "mHost-go",
+  "slug": "mhost-go",
   "identifier": "com.github.igevin.mhost",
   "version": "0.1.0-alpha",
   "main": "./cmd/mhost",

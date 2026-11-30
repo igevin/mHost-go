@@ -55,7 +55,7 @@ Phase 0 已完成技术验证和行为基线，报告见 [Phase 0 报告](docs/p
 - MyGo：`v0.10.0`
 - Go：`1.27.3+`，以 MyGo 的工具链要求为准
 - 目标平台：仅 `darwin/arm64`，不支持 Intel 或 universal 构建
-- 签名方式：ad-hoc 签名，不使用 Apple 开发者账号、Developer ID、公证或 stapling
+- 签名方式：项目自己的**自签名代码签名证书**（公开证书随 Release 一起发布），不使用 Apple 开发者账号、Developer ID、公证或 stapling；没有证书时退回 ad-hoc 签名
 
 Phase 0 期间固定上述验证版本。确需调整时，必须在验证报告中记录原因和影响。
 
@@ -89,7 +89,7 @@ go run ./cmd/storage-probe -root fixtures/storage/mixed-invalid
 ./scripts/build-darwin-arm64.sh
 ```
 
-脚本先交叉构建 `resources/darwin-arm64/bin/mhost-dns-proxy`，再执行 `go tool mygo build -platform darwin/arm64`。macOS runner 还会验证架构、ad-hoc 签名、包内 proxy 自检与产物里的图标，并生成 DMG、`SHA256SUMS` 与构建元数据。
+脚本先交叉构建 `resources/darwin-arm64/bin/mhost-dns-proxy`，再执行 `go tool mygo build -platform darwin/arm64`。macOS runner 还会验证架构、代码签名、包内 proxy 自检与产物里的图标，并生成 DMG、`SHA256SUMS` 与构建元数据。CI 上会先导入仓库的自签名证书（`MACOS_SIGNING_P12`），用它的 identity 签名：app 与 DMG 都被签上这张证书，校验脚本会把 app 与 DMG 签名里的证书抠出来跟公开证书比指纹，对不上就当次构建失败；本地没有证书时退回 mygo 默认的 ad-hoc 签名。
 
 日常开发（调试、测试、打包）推荐直接使用 `make`，命令清单见 `Makefile`，详细说明见 [docs/development.md](docs/development.md)。
 
@@ -98,20 +98,22 @@ go run ./cmd/storage-probe -root fixtures/storage/mixed-invalid
 Alpha 构建产物用于 M 系列 Mac 真机验证。artifact 里是 `.dmg`、`SHA256SUMS` 与构建元数据（不含裸 `.app`：artifact 打包不保留可执行位，解压出来的 app 跑不起来）。先挂载 DMG 把 app 取出，再在“隐私与安全性”中显式允许打开，或仅对测试包移除 quarantine 属性：
 
 ```sh
-# 挂载 DMG，取出 app。卷名默认取 mygo.json 的 name（这里是 mHost），挂载后用
+# 挂载 DMG，取出 app。卷名默认取 mygo.json 的 name（这里是 mHost-go），挂载后用
 # ls /Volumes 确认
-hdiutil attach mhost-*-arm64.dmg
+hdiutil attach mhost-go-*-arm64.dmg
 ls /Volumes
-cp "/Volumes/mHost/mHost.app" /tmp/
-hdiutil detach "/Volumes/mHost"
+cp "/Volumes/mHost-go/mHost-go.app" /tmp/
+hdiutil detach "/Volumes/mHost-go"
 
 # 移除隔离属性
-xattr -dr com.apple.quarantine "/tmp/mHost.app"
+xattr -dr com.apple.quarantine "/tmp/mHost-go.app"
 ```
 
-发布版本的 app 在对应 Release 的 `mHost.app.zip` 里，解压即可用。
+发布版本的 app 在对应 Release 的 `mHost-go.app.zip` 里，解压即可用。
 
-ad-hoc 签名不代表通过 Apple 公证，Gatekeeper 提示属于预期行为，不以 `spctl` 通过作为验收条件。
+签名：发布包用仓库自己的自签名证书签名（公开证书 `resources/signing/mHost-go-code-signing.cer`，随 Release 一起发布）。装上并信任这张证书后，macOS 认得这个开发者，升级到新版本也不会把你当成另一个应用、之前授过的系统权限不丢。没有 Apple 公证，第一次打开仍会被 Gatekeeper 拦一次，按上面的方式放行即可；这不是包有问题。
+
+签名与证书的细节见 [docs/development.md](docs/development.md#代码签名)。
 
 当前有两个可验证的 Workbench：默认主入口 Storage Workbench 使用真实磁盘服务（只读源检查、工作副本迁移、备份恢复），手动验证步骤见 [Storage Workbench 验证计划](docs/phase-1/storage-ui-validation.md)；`MHOST_WORKBENCH=hosts` 启动的 Hosts Rewrite Workbench 由内存演示服务驱动，改写流程、冲突、失败与回滚全部发生在内存中，不会写入 `/etc/hosts`，验证步骤见 [Hosts Rewrite Workbench 验证计划](docs/phase-2/hosts-rewrite-ui-validation.md)。Phase 0 的历史验证记录仍保留在 [Phase 0 报告](docs/phase-0/report.md)。
 

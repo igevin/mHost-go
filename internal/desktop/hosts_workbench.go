@@ -9,6 +9,7 @@ import (
 
 	"github.com/egoist/mygo/ui/editor"
 	app "github.com/igevin/mHost-go/internal/app"
+	"github.com/igevin/mHost-go/internal/app/appname"
 )
 
 type HostsPhase string
@@ -116,7 +117,9 @@ func NewHostsWorkbenchModel(service app.HostsService) *HostsWorkbenchModel {
 }
 
 // Title 是窗口与托盘标题。
-func (m *HostsWorkbenchModel) Title() string { return "mHost Phase 2 · Hosts Rewrite Workbench" }
+func (m *HostsWorkbenchModel) Title() string {
+	return appname.Name + " Phase 2 · Hosts Rewrite Workbench"
+}
 
 // SetDispatch, SetOnSafeToQuit and SetProblem wire the model into App; they
 // satisfy desktop.AppModel together with View/RequestQuit/CancelQuit/Close.

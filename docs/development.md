@@ -82,7 +82,7 @@ make debug-mhost   # 仅 macOS
 
 ## 本地编译 mac 版
 
-目标产物：`build/darwin-arm64/mHost.app`（以及 macOS 上的 `.dmg`）。仅支持 `darwin/arm64`，ad-hoc 自签名，不走 Apple 开发者账号。
+目标产物：`build/darwin-arm64/mHost-go.app`（以及 macOS 上的 `.dmg`）。仅支持 `darwin/arm64`。签名用项目自己的自签名证书（见下面「代码签名」），不走 Apple 开发者账号；没有证书时退回 mygo 默认的 ad-hoc 签名。
 
 ### 在 Linux 上交叉编译（产出 .app）
 
@@ -105,10 +105,11 @@ make package-darwin    # = build-darwin-arm64 + verify-darwin-arm64
 
 `verify-darwin-arm64.sh` 校验两份产物，缺一不可：
 
-**构建目录里的 `mHost.app`**
+**构建目录里的 `mHost-go.app`**
 
 - 主程序与包内 proxy 均为 arm64（`lipo -archs`）
-- ad-hoc 签名有效（`codesign --verify --strict`；app 另加 `--deep`，包内 proxy 是嵌套代码，不递归验的话它自己坏了也发现不了）
+- 签名有效（`codesign --verify --strict`；app 另加 `--deep`，包内 proxy 是嵌套代码，不递归验的话它自己坏了也发现不了）
+- 用证书签名时，签名身份必须就是那张证书（`codesign -dv --verbose=4` 里的 Authority）——悄悄退回 ad-hoc 的话，用户装上公开证书也没用
 - proxy 包内自检通过（`mhost-dns-proxy -check`）
 - `Info.plist` 的 `CFBundleShortVersionString` 与 `mygo.json` 的 `version` 一致——mygo 是把这份配置写进 Info.plist 的，对不上说明产物不是这份配置打出来的
 - 产物里的图标与仓库里那份 `resources/AppIcon.icns` 逐字节相同（`scripts/verify-app-icon.sh`）——mygo 的 `macos.icon` 配置一旦失效，打包**不会报错**，只会静默换成重采样过的 icns，那个版本没有 16×16，小尺寸下会糊
@@ -122,17 +123,94 @@ DMG 以往只查了文件在不在，里面装的是不是好包完全没验。�
 
 挑哪个 DMG：优先挑文件名带版本的（mygo 的命名是 `<slug>-<version>-<arch>.dmg`）；但文件名是 mygo 的约定而不是本仓库的约定，所以目录里只有一个 `.dmg` 时就用它，靠挂载后比对版本确认是不是这次的产物；多个又都匹配不上版本才算歧义，直接失败。
 
-校验通过后生成 `build-metadata.txt`（commit、tag、应用版本、Go/MyGo 版本、runner 架构、产物文件名）和 `SHA256SUMS`（DMG 校验和）。下游的 `scripts/publish-release.sh` 按 metadata 里记的文件名取产物，不再各自猜路径。
+校验通过后生成 `build-metadata.txt`（commit、tag、应用版本、Go/MyGo 版本、runner 架构、产物文件名、签名方式）和 `SHA256SUMS`（DMG 校验和）。下游的 `scripts/publish-release.sh` 按 metadata 里记的文件名取产物，不再各自猜路径。
 
 > `build-metadata.txt` 里的 `commit` 取 checkout 后的 `HEAD`，不是 `GITHUB_SHA`：手动触发（`workflow_dispatch`）时 `GITHUB_SHA` 是触发分支的 commit，不是 tag 指向的 commit，记下来会指错构建。
 
 macOS 首次运行时需在「系统设置 → 隐私与安全性」放行自签名应用。
 
+## 代码签名
+
+发布包用项目自己的**自签名代码签名证书**签名，不用 Apple Developer ID（那个要 $99/年），也不做 Apple 公证。
+
+为什么是自签名：
+
+- ad-hoc 签名（mygo 的默认）里没有证书，签名身份是「这一次构建的哈希」。每换一个版本，macOS 就当成另一个应用，用户在「隐私与安全性」里授过的权限全部作废。换成固定证书签名，签名身份只跟证书有关，升级不丢权限。
+- 私钥只放在 GitHub Secrets 里，仓库里只有公开证书。用户自己装上并信任它，macOS 就认得这个开发者。
+
+它**换不来**的是「完全不弹窗」：没有 Apple 公证，浏览器下载的包第一次打开仍会被 Gatekeeper 拦，这是系统的策略，跟包里有没有恶意代码无关。用户装好证书后仍会被要求确认一次，按 Release 说明里的第 4 步放行即可。
+
+### 仓库里的东西
+
+| 文件 | 说明 |
+| --- | --- |
+| `resources/signing/mHost-go-code-signing.cer` | 公开证书，随 Release 一起发给用户 |
+| `resources/signing/mHost-go-code-signing.sha1` | 公开证书的 SHA-1 指纹，用来核对装的是不是这张证书 |
+
+### GitHub Secrets
+
+| 名字 | 内容 |
+| --- | --- |
+| `MACOS_SIGNING_P12` | P12（私钥 + 证书）的 base64 |
+| `MACOS_SIGNING_PASSWORD` | P12 的密码 |
+
+P12 用**经典 PKCS#12 格式**导出（SHA-1 MAC + 3DES，`scripts/create-signing-cert.sh`
+里写死了参数）：OpenSSL 3+ 默认导出的是 AES-256 + PBKDF2 + SHA-256，macOS 的
+`security import` 读不了，会报 `SecKeychainItemImport: Unknown format in import`。
+也不能用 `-legacy`（RC2-40）：那种老格式要额外的 legacy provider 才读得开，
+CI 的 runner 上没有这个 provider，P12 就拆不开。
+
+导入脚本还会**在用它的那台 macOS 上重新打包一次**再导入：PKCS#12 v1 的加密细节
+各版本 openssl 不一样（KDF 用的哈希、袋子的加密算法都可能不同），别的机器打出来
+的 P12 在 macOS 上就是读不了。所以在本地用本地 openssl 把袋子拆开、按同样的经典
+格式重新打一遍，`security import` 才认。
+
+导入脚本最后会**试签一个空文件**：导入成功不代表能签名，钥匙串授权没配好时
+codesign 会一直等人在对话框里点确认（CI 里没人能点）。试签先用证书名字，认不
+出来就改用证书的 SHA-1 指纹，两种都签不动就当场失败，别等到打包时才挂。所以
+`MACOS_SIGNING_IDENTITY` 可能是证书名（`mHost-go Code Signing`），也可能是指纹。
+
+CI（`release.yml` 与 `phase-2.yml`）先跑 `scripts/import-signing-cert.sh --ci`：把 P12 导入一个临时钥匙串，核对导入的证书与仓库里公开的那张是同一张（比对指纹），然后把 identity 名字写进 `MACOS_SIGNING_IDENTITY`。`scripts/build-darwin-arm64.sh` 看到这个变量就用它签（`mygo build -sign`），app 与 DMG 都被签上这张证书。`scripts/verify-darwin-arm64.sh` 再把 app 与 DMG 签名里的证书抠出来算指纹，跟仓库公开的那张逐位比对——不是看 `codesign -dv` 打印的 Authority 字符串，那是签发者名字，写法差一点就会误判。
+
+> Gatekeeper 看的是 **app 的签名**：用户下载的是 DMG，系统校验的是装进去那个 app 的签名。所以「包被这张证书签了」不等于「第一次打开不再被拦」，没有 Apple 公证，第一次打开仍要按 Release 说明里的第 4 步确认一次。
+
+> `mygo build -sign` 在 mygo v0.10.0 里是有的（`cmd/mygo/build.go` 注册的旗标，参数是 identity 名字）；不传时用 `mygo.json` 的 `macos.signingIdentity`，本仓库写的是 `-`，也就是 ad-hoc 签名。
+
+仓库没配这两个 Secret 时，CI 退回 ad-hoc 签名，照样能发版；配了但导入失败（比如换了证书却没更新公开证书）则直接失败——不能悄悄发一个签名与信任对不上的包。
+
+### 换证书
+
+私钥丢了、或者想换一张时：
+
+```sh
+scripts/create-signing-cert.sh --force     # 重新生成，写到 build/signing/
+```
+
+然后把新的 `.cer` 与 `.sha1` 提交进仓库，重新设置两个 Secret，再发一个新版本。旧版本仍由旧证书签名，用户手里的旧证书继续有效（前提是证书没过期）。
+
+### 本地出带证书的包
+
+```sh
+# 导入默认钥匙串，脚本会把 identity 名字打印到 stdout
+identity=$(
+  MACOS_SIGNING_P12_FILE=build/signing/mhost-go-code-signing.p12 \
+  MACOS_SIGNING_PASSWORD="$(cat build/signing/mhost-go-code-signing.password)" \
+    scripts/import-signing-cert.sh
+)
+
+MACOS_SIGNING_IDENTITY="$identity" scripts/build-darwin-arm64.sh
+scripts/verify-darwin-arm64.sh
+```
+
+导入脚本会在本机把 P12 重新打包成这台 macOS 认得的格式，所以本地出的包与 CI 出来
+的是同一张证书签的。identity 有时是证书名、有时是证书指纹（见上面「代码签名」
+一节），直接用脚本打印出来的那个就行。
+
 ### 从 CI 获取正式产物
 
 master 或 PR 的 macOS CI（`.github/workflows/phase-2.yml`）会自动产出并上传 artifact，包含 `.dmg`、`build-metadata.txt`、`SHA256SUMS`，可作为本地构建的对照基线。
 
-artifact 里不放裸 `.app`：artifact 打包不保留符号链接与可执行位，解压出来的 `.app` 跑不起来，容易被误判成构建坏了。要拿可直接运行的 app 包，用 Release 里的 `mHost.app.zip`（`ditto` 打的，权限位与符号链接都在）。
+artifact 里不放裸 `.app`：artifact 打包不保留符号链接与可执行位，解压出来的 `.app` 跑不起来，容易被误判成构建坏了。要拿可直接运行的 app 包，用 Release 里的 `mHost-go.app.zip`（`ditto` 打的，权限位与符号链接都在）。
 
 ## 发布一个版本
 
@@ -143,7 +221,7 @@ git tag -a v0.1 -m "Release v0.1"
 git push origin v0.1
 ```
 
-工作流跑完，tag 下会出现一个**已发布的 prerelease**，资产包括 `.dmg`、`mHost.app.zip`、`SHA256SUMS`、`build-metadata.txt`。
+工作流跑完，tag 下会出现一个**已发布的 prerelease**，资产包括 `.dmg`、`mHost-go.app.zip`、`SHA256SUMS`、`build-metadata.txt`，用证书签名时还包括公开证书 `mHost-go-code-signing.cer`（用户要靠它把证书装进自己的钥匙串）。
 
 产物直接挂在 tag 页面上（`https://github.com/igevin/mHost-go/releases/tag/v0.1.0-alpha` 的 Assets 区），下载者不用去 Actions 里翻 artifact。Release 标成 prerelease 而不是正式版，是因为这还是 Alpha：版本号带 `-alpha`，页面明确写「预发布」，也不会被当成 Latest 版本。
 
