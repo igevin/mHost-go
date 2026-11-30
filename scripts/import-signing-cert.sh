@@ -135,11 +135,10 @@ fi
 
 # -T 把私钥的使用授权给 codesign 与 security：不加的话 codesign 会在
 # 钥匙串授权对话框上等人回答，CI 里没人能点，构��就卡死在那儿。
-# 导入内容。macOS 的 security 对 PKCS#12 的支持有限：不同系统版本读得懂
-# 的格式不一样，OpenSSL 3 默认导出的那套（AES-256 + PBKDF2 + SHA-256）
-# 就读不了，报 "SecKeychainItemImport: Unknown format in import"。
-# 所以先用 openssl 把 P12 拆成 PEM 的私钥与证书分别导入——PEM 是 security
-# 一直认得的格式；拆不开再退回直接导 P12。
+# 导入内容。先直接导 P12：私钥与证书在同一个包里，macOS 才会把它们配成
+# 一个 identity（分开导入的话，证书与私钥配不上对，find-identity 找不到
+# 带私钥的 identity）。拆成 PEM 单独导入留作兜底：macOS 的 security 对
+# PKCS#12 的支持有限，有些格式读不了。
 #
 # 诊断信息要打出来：导入失败时，security 只会说一句「格式不认识」，不打印
 # 文件长什么样、能不能被 openssl 解析，根本看不出是哪一步坏了。
@@ -155,29 +154,29 @@ if command -v openssl >/dev/null 2>&1; then
 fi
 
 imported=false
-key_pem="$tmpdir/signing-key.pem"
-cert_pem="$tmpdir/signing-cert.pem"
-if command -v openssl >/dev/null 2>&1 &&
-  openssl pkcs12 -in "$p12_file" -nocerts -nodes -passin "pass:$password" \
-  -out "$key_pem" >/dev/null 2>&1 &&
-  openssl pkcs12 -in "$p12_file" -clcerts -nokeys -passin "pass:$password" \
-  -out "$cert_pem" >/dev/null 2>&1; then
-  printf '拆成 PEM 后分别导入\n' >&2
-  # 先导私钥再导证书：证书会跟钥匙串里公钥相同的私钥配对，codesign 才认
-  # 这是一个带私钥的 identity。
-  if security import "$key_pem" -k "$target" \
-    -T /usr/bin/codesign -T /usr/bin/security &&
-    security import "$cert_pem" -k "$target" \
-      -T /usr/bin/codesign -T /usr/bin/security; then
-    imported=true
-  fi
+if security import "$p12_file" -k "$target" -P "$password" \
+  -T /usr/bin/codesign -T /usr/bin/security; then
+  printf '直接导入 P12 成功\n' >&2
+  imported=true
 fi
 if [ "$imported" != true ]; then
-  printf '直接导入 P12\n' >&2
-  security import "$p12_file" -k "$target" -P "$password" \
-    -T /usr/bin/codesign -T /usr/bin/security ||
-    die "导入证书失败"
+  key_pem="$tmpdir/signing-key.pem"
+  cert_pem="$tmpdir/signing-cert.pem"
+  if command -v openssl >/dev/null 2>&1 &&
+    openssl pkcs12 -in "$p12_file" -nocerts -nodes -passin "pass:$password" \
+    -out "$key_pem" >/dev/null 2>&1 &&
+    openssl pkcs12 -in "$p12_file" -clcerts -nokeys -passin "pass:$password" \
+    -out "$cert_pem" >/dev/null 2>&1; then
+    printf '拆成 PEM 后分别导入\n' >&2
+    if security import "$key_pem" -k "$target" \
+      -T /usr/bin/codesign -T /usr/bin/security &&
+      security import "$cert_pem" -k "$target" \
+        -T /usr/bin/codesign -T /usr/bin/security; then
+      imported=true
+    fi
+  fi
 fi
+[ "$imported" = true ] || die "导入证书失败"
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$target"
 security unlock-keychain -p "$password" "$target"
 
@@ -187,7 +186,16 @@ security unlock-keychain -p "$password" "$target"
 # 时收到 EPIPE 而非零退出，脚本开了 pipefail，整条命令就失败了。
 identities=$(security find-identity -v -p codesigning "$target")
 identity=$(printf '%s\n' "$identities" | sed -n '1s/.*"\(.*\)"$/\1/p')
-[ -n "$identity" ] || die "钥匙串里没有可用的代码签名 identity（导入的证书可能不是代码签名用途）"
+if [ -z "$identity" ]; then
+  # 钥匙串里没有带私钥的代码签名 identity。把钥匙串里到底有什么打出来：
+  # 只说「没有 identity」看不出是证书没导进去、私钥没配上对，还是证书的
+  # 用途不被 codesigning 这个策略认。
+  printf '钥匙串里的 identity（不限用途）：\n' >&2
+  security find-identity -v "$target" >&2 || true
+  printf '钥匙串里的证书：\n' >&2
+  security find-certificate -a -Z "$target" >&2 || true
+  die "钥匙串里没有可用的代码签名 identity（导入的证书可能不是代码签名用途）"
+fi
 
 # --- 核对证书是不是仓库里公开的那张 -----------------------------------------
 # secret 里换了证书、仓库里的公开证书没换的话，用户装的是另一张：签名与
