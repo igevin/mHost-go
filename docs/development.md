@@ -149,6 +149,11 @@ app 是 ad-hoc 签名，DMG 不签名。不用 Apple Developer ID（那个要 $9
 **要「完全零弹窗」只有一条路**：Apple Developer Program 的 Developer ID 证书 + Apple
 公证 + stapling。这需要付费账号，本项目目前没有。
 
+2026-11-30 真机验证（`v0.1.2-alpha`）：用户在 M 系列 Mac 上确认 Gatekeeper 的提示与
+mHost 同档，DMG 双击可直接挂载，提示里没有「恶意软件」字样。同一天实测了参照项目
+mHost v0.4.0 的产物——它的 app 是 ad-hoc 签名、DMG 未签名，我们现在的发布包与它
+姿态一致。这条结论是上面「不用证书」那几条的依据，别再改回去。
+
 ### 门禁：包不许带证书
 
 `scripts/check-signing-mode.sh` 是发布链路上的门禁：
