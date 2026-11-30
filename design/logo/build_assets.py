@@ -80,6 +80,32 @@ PREVIEW_BASE_SIZE = {
 }
 
 
+def _resolve_preview(stem):
+    """把 "app-e6-loop-spiral-32" 拆成 (kind, slug, size, 源 svg 相对路径)。
+
+    结尾的 -<数字> 看着像尺寸，但它也可能属于 slug 本身。所以两种读法都试，
+    取能对上源 SVG 的那种：既不怕 slug 以数字结尾，也不会把尺寸认错。
+    """
+    readings = []
+    m = re.match(r"^(.*)-(\d+)$", stem)
+    if m:
+        readings.append((m.group(1), int(m.group(2))))
+    readings.append((stem, None))
+
+    for base, size in readings:
+        for kind in ("app", "tray"):
+            if not base.startswith(kind + "-"):
+                continue
+            slug = base[len(kind) + 1:]
+            svg_rel = "svg/%s-%s.svg" % (kind, slug)
+            if not os.path.exists(os.path.join(HERE, svg_rel)):
+                continue
+            if size is None:
+                size = PREVIEW_BASE_SIZE[kind]
+            return kind, slug, size, svg_rel
+    raise SystemExit("预览图 %s 找不到对应的源 SVG" % stem)
+
+
 def preview_targets():
     """从对比页的 HTML 引用反推要渲染哪些预览图。
 
@@ -103,35 +129,39 @@ def preview_targets():
                 continue
             seen.add(ref)
             stem = os.path.basename(ref)[:-len(".png")]
-            # 结尾的 -<数字> 是像素尺寸，不是 slug 的一部分
-            m = re.match(r"^(.*)-(\d+)$", stem)
-            if m:
-                stem, size = m.group(1), int(m.group(2))
-            else:
-                size = None
-            for kind in ("app", "tray"):
-                if stem.startswith(kind + "-"):
-                    slug = stem[len(kind) + 1:]
-                    break
-            else:
-                raise SystemExit("看不出预览图属于哪一类: %s" % ref)
-            if size is None:
-                size = PREVIEW_BASE_SIZE[kind]
-            svg_rel = "svg/%s-%s.svg" % (kind, slug)
-            if not os.path.exists(os.path.join(HERE, svg_rel)):
-                raise SystemExit("预览图 %s 对应的源 %s 不存在" % (ref, svg_rel))
+            _, _, size, svg_rel = _resolve_preview(stem)
             targets.append((ref, svg_rel, size))
     return targets
 
 
-def render_previews():
+def render_previews(targets):
     """对比页用的预览渲染。
 
     也放在这里，是为了让"改设计 -> 跑一条命令 -> 页面与资源同步"成立。
     预览图不进成品资源，只服务于 design/logo/index.html。
     """
-    for png_rel, svg_rel, size in preview_targets():
+    for png_rel, svg_rel, size in targets:
         render(os.path.join(HERE, svg_rel), size, os.path.join(HERE, png_rel))
+
+
+def cleanup_previews(targets):
+    """删掉 svg/ 下已经没人引用的旧预览 PNG。
+
+    砍掉一个概念、或页面改了引用之后，旧 PNG 就成了没人用的死文件。留着
+    的话要么靠人手 git rm，要么让 CI 的死文件检查一直报错。顺手删掉，
+    "改设计 -> 跑一条命令 -> 页面与资源同步"才真的成立。
+
+    只动 PNG：同目录下的 SVG 是渲染输入（且不入库），不能碰。
+    """
+    keep = {os.path.abspath(os.path.join(HERE, png_rel)) for png_rel, _, _ in targets}
+    for name in sorted(os.listdir(SVG_DIR)):
+        if not name.endswith(".png"):
+            continue
+        path = os.path.abspath(os.path.join(SVG_DIR, name))
+        if path in keep:
+            continue
+        os.remove(path)
+        print("removed unused preview svg/%s" % name)
 
 
 def build_icns(png_by_size):
@@ -153,7 +183,9 @@ def main():
 
     # 概念稿先跑一遍，保证 svg/ 里的文件是最新的
     subprocess.run([sys.executable, os.path.join(HERE, "concepts.py")], check=True)
-    render_previews()
+    targets = preview_targets()
+    render_previews(targets)
+    cleanup_previews(targets)
 
     app_svg = os.path.join(SVG_DIR, f"app-{APP_SLUG}.svg")
     tray_svg = os.path.join(SVG_DIR, f"tray-{APP_SLUG}.svg")
