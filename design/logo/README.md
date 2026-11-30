@@ -126,8 +126,9 @@ bash scripts/verify-design-assets.sh
 ```
 
 它查三件事：HTML 引用的本地文件都在、`design/logo/svg/` 下没有被跟踪的 SVG、
-`design/logo/svg/` 下每个 PNG 都真的被引用到。CI 的 ubuntu runner 上跑，
-它自己的测试在 `scripts/verify-design-assets_test.sh`。
+`design/logo/svg/` 下每个 PNG 都真的被引用到。它是本地门禁，改完设计跑一次；
+它自己的测试在 `scripts/verify-design-assets_test.sh`（6 个场景，含"该报错时
+没报错"这种最危险的失败模式）。
 
 预览图集合的推导逻辑（文件名结尾的 `-<数字>` 是尺寸还是 slug 的一部分、
 旧预览图删干净了没有）另有单元测试：`python3 design/logo/design_assets_test.py`。
