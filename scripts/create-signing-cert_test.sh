@@ -81,14 +81,25 @@ if [ -f "$cert_dir/mHost-go-code-signing.cer" ]; then
   check "指纹是 40 位十六进制" "$(printf '%s' "$recorded" | grep -qE '^[0-9A-F]{40}$' && echo 0 || echo 1)"
 fi
 
-# 5. 重复生成必须被挡住：证书换了，之前发出去的包与用户装的那张就对不上
+# 5. P12 的加密算法必须是 macOS 读得懂的那套：SHA-1 MAC + 3DES。
+#    OpenSSL 3 默认导出 AES-256 + PBKDF2 + SHA-256，macOS 的 security
+#    import 直接报 "Unknown format in import"。
+if [ -f "$out_dir/mhost-go-code-signing.p12" ]; then
+  password=$(cat "$out_dir/mhost-go-code-signing.password" 2>/dev/null || echo "")
+  info=$(openssl pkcs12 -info -in "$out_dir/mhost-go-code-signing.p12" \
+    -passin "pass:$password" -nokeys -nocerts 2>&1 || true)
+  check "P12 不用 PBES2/AES" "$(printf '%s' "$info" | grep -qF 'PBES2' && echo 1 || echo 0)"
+  check "P12 的 MAC 是 sha1" "$(printf '%s' "$info" | grep -qF 'MAC: sha1' && echo 0 || echo 1)"
+fi
+
+# 6. 重复生成必须被挡住：证书换了，之前发出去的包与用户装的那张就对不上
 if run 1 "$script" --out-dir "$out_dir" --cert-dir "$cert_dir"; then
   check "重复生成要被挡住" 0
 else
   check "重复生成要被挡住" 1
 fi
 
-# 6. --force 时才允许覆盖
+# 7. --force 时才允许覆盖
 if run 0 "$script" --out-dir "$out_dir" --cert-dir "$cert_dir" --force; then
   check "--force 可以覆盖" 0
 else

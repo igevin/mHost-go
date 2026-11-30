@@ -133,9 +133,27 @@ if [ -z "$password" ]; then
   password=$(openssl rand -hex 16)
 fi
 
-openssl pkcs12 -export -out "$p12" -inkey "$key" -in "$cert_pem" \
-  -name "$identity" -passout "pass:$password" >/dev/null 2>&1 ||
-  die "导出 P12 失败"
+# P12 的加密算法要用经典那套：SHA-1 MAC + 3DES + PKCS#12 v1 的 KDF。
+# OpenSSL 3 默认用 AES-256 + PBKDF2 + SHA-256，macOS 的 security import
+# 读不了（报 "SecKeychainItemImport: Unknown format in import"）——
+# Security framework 只认经典格式。算法名在 OpenSSL 与 LibreSSL 上不一样，
+# 两套都试一遍。
+export_p12() {
+  if openssl pkcs12 -export -out "$p12" -inkey "$key" -in "$cert_pem" \
+    -name "$identity" -passout "pass:$password" \
+    -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 >/dev/null 2>&1; then
+    return 0
+  fi
+  if openssl pkcs12 -export -out "$p12" -inkey "$key" -in "$cert_pem" \
+    -name "$identity" -passout "pass:$password" \
+    -keypbe DES-EDE3-CBC -certpbe DES-EDE3-CBC -macalg sha1 >/dev/null 2>&1; then
+    return 0
+  fi
+  rm -f "$p12"
+  return 1
+}
+
+export_p12 || die "导出 P12 失败（要用 3DES + SHA-1 的经典 PKCS#12 格式，macOS 才读得了）"
 
 openssl x509 -in "$cert_pem" -outform DER -out "$public_cer" ||
   die "导出公开证书失败"

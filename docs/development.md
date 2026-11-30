@@ -154,6 +154,11 @@ macOS 首次运行时需在「系统设置 → 隐私与安全性」放行自签
 | `MACOS_SIGNING_P12` | P12（私钥 + 证书）的 base64 |
 | `MACOS_SIGNING_PASSWORD` | P12 的密码 |
 
+P12 必须用**经典 PKCS#12 格式**（SHA-1 MAC + 3DES）：OpenSSL 3 默认导出的是
+AES-256 + PBKDF2 + SHA-256，macOS 的 `security import` 读不了，会报
+`SecKeychainItemImport: Unknown format in import`。`scripts/create-signing-cert.sh`
+已经按经典格式导出，测试里也有断言。
+
 CI（`release.yml` 与 `phase-2.yml`）先跑 `scripts/import-signing-cert.sh --ci`：把 P12 导入一个临时钥匙串，核对导入的证书与仓库里公开的那张是同一张（比对指纹），然后把 identity 名字写进 `MACOS_SIGNING_IDENTITY`。`scripts/build-darwin-arm64.sh` 看到这个变量就用它签（`mygo build -sign`），app 与 DMG 都带着这张证书。
 
 仓库没配这两个 Secret 时，CI 退回 ad-hoc 签名，照样能发版；配了但导入失败（比如换了证书却没更新公开证书）则直接失败——不能悄悄发一个签名与信任对不上的包。
