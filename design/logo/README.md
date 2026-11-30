@@ -77,6 +77,13 @@ python3 design/logo/build_assets.py          # 重新生成上面全部成品资
 cd design/logo && python3 concepts.py         # 只重画 svg/*.svg
 ```
 
+> **改了设计就只跑 `build_assets.py`。** `concepts.py` 只重画 SVG，不碰任何产物 ——
+> 只跑它的话，`git status` 里只会看到 SVG 变了，而 app 的图标、菜单栏图标、
+> Dock 图标都还是旧的，看起来像"改了设计"但应用里没变化。
+>
+> `internal/desktop/icon_test.go` 会拿产物与 `design/logo/png/` 下的留档逐字节
+> 比对，只更新一边会被它拦下（并提示重跑 `build_assets.py`）。
+
 `concepts.py` 里每个 `glyph_*()` 返回一段 1024 坐标系内的 SVG；
 `app_svg()` 加 macOS squircle 容器，`tray_svg()` 转成纯黑 template 图标。
 `build_assets.py` 会顺带把对比页与成品图用的预览 PNG 一起重渲染，
