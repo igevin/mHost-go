@@ -17,11 +17,13 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-# 在 C 区域下匹配：[^ -~[:space:]] 就是「非 ASCII 的可见字符」。注释里的 $
-# 不会被展开，不算问题，跳过。
+# 在 C 区域下匹配：[^ -~[:space:]] 就是「非 ASCII 的可见字符」。
+#
+# 注释里的 $ 不会被展开，不算问题：只放过「整行是注释」的行（行首就是 #），
+# 代码行里恰好出现 ":#" 的照样要查出来。
 matches=$(LC_ALL=C grep -rnE '\$[A-Za-z_][A-Za-z0-9_]*[^ -~[:space:]]' \
-  --include='*.sh' --include='*.yml' scripts .github 2>/dev/null |
-  grep -vE ':[[:space:]]*#' || true)
+  --include='*.sh' --include='*.yml' scripts tools .github 2>/dev/null |
+  grep -vE ':[0-9]+:[[:space:]]*#' || true)
 
 if [ -n "$matches" ]; then
   printf '变量引用后面紧跟了非 ASCII 字符，要写成 ${var}（macOS 的 bash 3.2 会误判）：\n%s\n' \
