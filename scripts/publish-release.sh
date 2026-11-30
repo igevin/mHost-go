@@ -182,6 +182,12 @@ cmd_prepare() {
       die "构建用的是签名证书，但找不到公开证书 $cert_asset"
     cert_row="| \`mHost-go-code-signing.cer\` | 公开签名证书，装进钥匙串后 macOS 认得这个开发者 |
 "
+    # 公开证书也进校验和：指纹核对验的是「是不是这张证书」，校验和验的是
+    # 「文件有没有被改过」，两件事。Release 的 asset 都在同一个目录里，用户
+    # 下载后跑一次 shasum -a 256 -c SHA256SUMS 就能一起验。
+    cert_sum=$(sha256_of "$cert_asset" | awk '{print $1}')
+    [ -n "$cert_sum" ] || die "算不出公开证书的校验和：$cert_asset"
+    printf '%s  %s\n' "$cert_sum" "$(basename "$cert_asset")" >>"$output/SHA256SUMS"
     install_section=$(cat <<EOF
 1. 下载 \`$(basename "$dmg")\`。
 2. 双击挂载，把 \`mHost-go.app\` 拖到 \`Applications\`。
@@ -231,7 +237,7 @@ EOF
 | --- | --- |
 | \`$(basename "$dmg")\` | 安装镜像，Apple silicon（arm64） |
 | \`mHost-go.app.zip\` | 应用包，免挂载 DMG 直接解压 |
-| \`SHA256SUMS\` | 上面两个二进制的 SHA-256 校验和 |
+| \`SHA256SUMS\` | 下载文件的 SHA-256 校验和（\`shasum -a 256 -c SHA256SUMS\`） |
 | \`build-metadata.txt\` | 构建元数据（commit、Go/MyGo 版本、runner 架构、签名方式） |
 ${cert_row}
 ### 安装

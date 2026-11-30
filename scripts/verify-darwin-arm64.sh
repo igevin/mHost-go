@@ -204,7 +204,7 @@ fi
 # 出去的镜像带着这张证书」这件事要有据可查，不能只在文档里写一句。
 if [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
   dmg_cert=$(extract_signing_cert "$dmg" "$tmpdir/dmg-cert") ||
-    fail "DMG 的签名里抠不出证书"
+    fail "DMG 的签名里抠不出证书（mygo 没给 DMG 签，或签的不是同一张证书）"
   dmg_fp=$(openssl x509 -inform DER -in "$dmg_cert" -noout -fingerprint -sha1 2>/dev/null |
     sed 's/.*=//' | tr -d ':\r\n ' | tr '[:lower:]' '[:upper:]')
   [ -n "$dmg_fp" ] || fail "算不出 DMG 签名证书的指纹"
