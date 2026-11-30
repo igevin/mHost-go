@@ -115,17 +115,47 @@ func TestDockIconIsColoredAppIcon(t *testing.T) {
 
 // Dock 图标必须是应用图标 512 版的同一份渲染。
 //
-// 三份图标资源（resources/icon.png、resources/AppIcon.icns、
-// assets/dock-icon.png）由 design/logo/build_assets.py 从同一个 SVG 渲染，
-// 改了设计只更新其中一份就会漂移 —— Dock、访达、菜单栏三处显示不同的图。
-// 这里拿留档的 512 版做基准逐字节比对，任何一边被单独改过都会被抓到。
-func TestDockIconMatchesAppIconAt512(t *testing.T) {
-	reference := filepath.Join("..", "..", "design", "logo", "png", "icon-512.png")
-	want, err := os.ReadFile(reference)
+// 图标产物必须与设计留档逐字节一致。
+//
+// 图标有三份产物：resources/icon.png（访达显示、也是 icns 的源）、
+// assets/dock-icon.png（Dock，运行时设置）、assets/tray-icon.png（菜单栏
+// template 图标）。它们与留档 design/logo/png/ 下的同名尺寸都由
+// design/logo/build_assets.py 从同一张设计稿渲染。
+//
+// 只更新其中一边，访达、Dock、菜单栏三处就会显示不同的图，而且没有任何检查
+// 会报错。这里拿留档做基准逐字节比对，任何一边被单独改过都会被抓到。
+func TestShippedIconsMatchDesignArchive(t *testing.T) {
+	cases := []struct {
+		name      string
+		shipped   func() []byte
+		reference string
+	}{
+		{"应用主图", func() []byte { return repoFile(t, "resources", "icon.png") }, "icon-1024.png"},
+		{"Dock 图标", dockIcon, "icon-512.png"},
+		{"菜单栏图标", trayIcon, "tray-44.png"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reference := filepath.Join("..", "..", "design", "logo", "png", tc.reference)
+			want, err := os.ReadFile(reference)
+			if err != nil {
+				t.Fatalf("read %s: %v", reference, err)
+			}
+			if got := tc.shipped(); !bytes.Equal(got, want) {
+				t.Errorf("产物与留档 %s 不一致：重新跑 python3 design/logo/build_assets.py", tc.reference)
+			}
+		})
+	}
+}
+
+// repoFile 读仓库根下的一个文件。测试跑在 internal/desktop/ 里，仓库根在
+// 上两级。
+func repoFile(t *testing.T, parts ...string) []byte {
+	t.Helper()
+	path := filepath.Join(append([]string{"..", ".."}, parts...)...)
+	data, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("read %s: %v", reference, err)
+		t.Fatalf("read %s: %v", path, err)
 	}
-	if !bytes.Equal(dockIcon(), want) {
-		t.Errorf("dock icon differs from %s: rerun python3 design/logo/build_assets.py", reference)
-	}
+	return data
 }
