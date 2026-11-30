@@ -1,0 +1,83 @@
+# 临时探针：在 macOS runner 上把 security import 的各种组合试一遍。
+# 只为定位「Unknown format in import」的真正原因，用完即删。
+name: Signing probe (temporary)
+
+on:
+  push:
+    branches:
+      - feat/issue-53-signing-and-rename
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Probe security import
+        env:
+          MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+        run: |
+          set +e
+          work=$(mktemp -d)
+          p12="$work/cert.p12"
+          printf '%s' "$MACOS_SIGNING_P12" | base64 --decode > "$p12" 2>/dev/null ||
+            printf '%s' "$MACOS_SIGNING_P12" | base64 -D > "$p12"
+          echo "=== 文件 ==="
+          ls -l "$p12"
+          od -An -tx1 -N8 "$p12"
+          echo "=== openssl 版本与解析 ==="
+          openssl version
+          openssl pkcs12 -info -in "$p12" -passin "pass:$MACOS_SIGNING_PASSWORD" -nokeys -nocerts 2>&1 | head -8
+
+          new_kc() {
+            security delete-keychain probe.keychain >/dev/null 2>&1
+            security create-keychain -p "$MACOS_SIGNING_PASSWORD" probe.keychain
+            security list-keychain-settings -d user -s probe.keychain >/dev/null 2>&1
+            security list-keychains -d user -s probe.keychain
+            security unlock-keychain -p "$MACOS_SIGNING_PASSWORD" probe.keychain
+          }
+
+          try() {
+            local label="$1"
+            shift
+            echo "----- $label -----"
+            new_kc
+            "$@" 2>&1
+            echo "exit=$?"
+            echo "find-identity:"
+            security find-identity -v probe.keychain 2>&1
+          }
+
+          try "A: -P 只给文件密码" security import "$p12" -k probe.keychain -P "$MACOS_SIGNING_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          try "B: -p 只给钥匙串密码" security import "$p12" -k probe.keychain -p "$MACOS_SIGNING_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          try "C: -P -p 都给" security import "$p12" -k probe.keychain -P "$MACOS_SIGNING_PASSWORD" -p "$MACOS_SIGNING_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          try "D: -A 允许所有应用" security import "$p12" -k probe.keychain -A
+          try "E: 不给密码" security import "$p12" -k probe.keychain
+
+          echo "===== PEM 路线 ====="
+          openssl pkcs12 -in "$p12" -nocerts -nodes -passin "pass:$MACOS_SIGNING_PASSWORD" -out "$work/key.pem" 2>&1 | head -3
+          openssl pkcs12 -in "$p12" -clcerts -nokeys -passin "pass:$MACOS_SIGNING_PASSWORD" -out "$work/cert.pem" 2>&1 | head -3
+          ls -l "$work"
+
+          new_kc
+          echo "----- F: 先私钥后证书 -----"
+          security import "$work/key.pem" -k probe.keychain -T /usr/bin/codesign -T /usr/bin/security 2>&1
+          security import "$work/cert.pem" -k probe.keychain -T /usr/bin/codesign -T /usr/bin/security 2>&1
+          security find-identity -v probe.keychain 2>&1
+
+          new_kc
+          echo "----- G: 先证书后私钥 -----"
+          security import "$work/cert.pem" -k probe.keychain -T /usr/bin/codesign -T /usr/bin/security 2>&1
+          security import "$work/key.pem" -k probe.keychain -T /usr/bin/codesign -T /usr/bin/security 2>&1
+          security find-identity -v probe.keychain 2>&1
+
+          echo "----- H: 用 runner 自己的 openssl 重新导出 P12 再导入 -----"
+          openssl pkcs12 -export -out "$work/native.p12" -inkey "$work/key.pem" -in "$work/cert.pem" \
+            -name "mHost-go Code Signing" -passout "pass:$MACOS_SIGNING_PASSWORD" 2>&1 | head -3
+          openssl pkcs12 -info -in "$work/native.p12" -passin "pass:$MACOS_SIGNING_PASSWORD" -nokeys -nocerts 2>&1 | head -6
+          new_kc
+          security import "$work/native.p12" -k probe.keychain -P "$MACOS_SIGNING_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security 2>&1
+          security find-identity -v probe.keychain 2>&1
