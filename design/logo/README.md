@@ -16,6 +16,28 @@
 | `internal/desktop/assets/tray-icon.png` | 菜单栏 template 图标，44×44 纯黑 + alpha |
 | `design/logo/png/` | 终选各尺寸 PNG（16/32/64/128/256/512/1024）与托盘 44px |
 
+### 目录里什么入库、什么不入库
+
+| 路径 | 内容 | 入库 |
+|---|---|---|
+| `design/logo/concepts.py` | **几何的唯一真相**，每个 `glyph_*()` 定义 1024 坐标系内的图形 | ✅ |
+| `design/logo/svg/*.svg` | `concepts.py` 生成的中间格式，只喂给 `rsvg-convert` | ❌ `.gitignore` |
+| `design/logo/svg/*.png` | 对比页预览图，60 张 | ✅ |
+| `design/logo/png/*.png` | 终选留档，9 张 | ✅ |
+| `design/logo/*.html` | 对比页与成品展示页 | ✅ |
+
+**SVG 不入库是有意的。** 几何写在 `concepts.py` 里，SVG 只是渲染的中间产物；
+入库 39 个 SVG 会让"改一行几何"在 diff 里变成几百行 SVG 噪音，而这些文件
+本来也不该手改。跑一次 `build_assets.py` 就重新生成好了。
+
+`design/logo/png/dock-512.png` 不被任何 HTML 引用，但它是 Dock 图标的留档 ——
+`internal/desktop/icon_test.go` 拿它和 `internal/desktop/assets/dock-icon.png`
+逐字节比对，所以必须留着。
+
+`design/logo/svg/` 下的 PNG 按 `index.html` 的引用渲染：对比页需要哪几张，
+构建脚本就从 HTML 里读出来反推，不另维护一份清单。两边对不上时，
+`scripts/verify-design-assets.sh` 会拦下（破图或死文件都跑不掉）。
+
 ### 三份图标资源的关系
 
 `icon.png` 是**唯一真相**，其余两份由它生成 —— `build_assets.py` 在同一次运行里
@@ -74,20 +96,31 @@ error: resource resources/AppIcon.icns would replace the app's own AppIcon.icns
 
 ```bash
 python3 design/logo/build_assets.py          # 重新生成上面全部成品资源
-cd design/logo && python3 concepts.py         # 只重画 svg/*.svg
+cd design/logo && python3 concepts.py         # 只重画 svg/*.svg（本地中间产物，不入库）
 ```
 
 > **改了设计就只跑 `build_assets.py`。** `concepts.py` 只重画 SVG，不碰任何产物 ——
-> 只跑它的话，`git status` 里只会看到 SVG 变了，而 app 的图标、菜单栏图标、
-> Dock 图标都还是旧的，看起来像"改了设计"但应用里没变化。
+> 只跑它的话，`git status` 里只会看到 SVG 变了（而 SVG 不入库，`git status` 干脆是空的），
+> 而 app 的图标、菜单栏图标、Dock 图标都还是旧的，看起来像"改了设计"但应用里没变化。
 >
 > `internal/desktop/icon_test.go` 会拿产物与 `design/logo/png/` 下的留档逐字节
 > 比对，只更新一边会被它拦下（并提示重跑 `build_assets.py`）。
 
 `concepts.py` 里每个 `glyph_*()` 返回一段 1024 坐标系内的 SVG；
 `app_svg()` 加 macOS squircle 容器，`tray_svg()` 转成纯黑 template 图标。
-`build_assets.py` 会顺带把对比页与成品图用的预览 PNG 一起重渲染，
+`build_assets.py` 会顺带把对比页与成品图用的预览 PNG 一起重渲染
+（按 `index.html` 的引用清单来，不另维护一份"该出哪几张"的表），
 保证"改设计 -> 跑一条命令 -> 页面与资源同步"。
+
+改完跑一次目录自洽检查，确认对比页没破图、仓库里没留下死文件：
+
+```bash
+bash scripts/verify-design-assets.sh
+```
+
+它查三件事：HTML 引用的本地文件都在、`design/logo/svg/` 下没有被跟踪的 SVG、
+`design/logo/svg/` 下每个 PNG 都真的被引用到。CI 的 ubuntu runner 上跑，
+它自己的测试在 `scripts/verify-design-assets_test.sh`。
 
 预览对比页：
 
@@ -171,7 +204,7 @@ E3 环-精（缺口过大，视觉上像只画了左半边）。
 环形结构里的中心点在菜单栏会与环身粘连成一团灰，所以托盘版去掉了它，
 只剩两段带箭头的弧，方向语义仍然读得出来。
 
-复现 22px 实测：
+复现 22px 实测（`svg/*.svg` 是本地生成物、仓库里没有，先跑一次 `python3 concepts.py`）：
 
 ```bash
 cd design/logo

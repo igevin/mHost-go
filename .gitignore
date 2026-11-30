@@ -40,3 +40,7 @@ go.work.sum
 # Python 字节码
 __pycache__/
 *.pyc
+
+# design/logo 下的 SVG 是 concepts.py 的生成物（几何的唯一真相是 concepts.py，
+# SVG 只是喂给 rsvg-convert 的中间格式），不入库。渲染完的 PNG 才进仓库。
+design/logo/svg/*.svg

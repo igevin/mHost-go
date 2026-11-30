@@ -10,12 +10,17 @@
   resources/AppIcon.icns              手工封装的多尺寸 icns（macos.icon 用它）
   internal/desktop/assets/tray-icon.png  菜单栏 template 图标（纯黑 + alpha）
   design/logo/png/                    各尺寸 PNG，供预览与留档
+  design/logo/svg/*.png               对比页预览图（按 index.html 的引用渲染）
+
+design/logo/svg/ 下的 SVG 是中间格式，不入库：几何的唯一真相是
+concepts.py，SVG 只是喂给 rsvg-convert 的输入。渲染完的 PNG 才进仓库。
 
 macOS 的 iconutil/sips 本机没有，icns 按 Apple 的容器格式手写：
 'icns' + 总长度，随后每项是 类型(4) + 长度(4, 含头) + 数据。
 """
 
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -24,10 +29,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 SVG_DIR = os.path.join(HERE, "svg")
 PNG_DIR = os.path.join(HERE, "png")
-
-sys.dont_write_bytecode = True  # 别在 design/logo 下留 __pycache__
-sys.path.insert(0, HERE)
-import concepts  # noqa: E402
 
 APP_SLUG = "e6-loop-spiral"
 
@@ -71,20 +72,66 @@ def render(svg_path, size, out_path):
         return f.read()
 
 
-def render_previews(slugs):
+# 对比页主图与菜单栏实尺寸预览的默认像素尺寸。文件名带 -<数字> 后缀的
+# 用后缀里的数字（app-xxx-32.png 就是 32px）。
+PREVIEW_BASE_SIZE = {
+    "app": 512,
+    "tray": 22,
+}
+
+
+def preview_targets():
+    """从对比页的 HTML 引用反推要渲染哪些预览图。
+
+    返回 (png 相对路径, 源 svg 相对路径, 像素尺寸) 三元组列表。
+
+    这里刻意不维护"每个概念该出哪几张图"的手工清单：清单和页面一旦对不上，
+    轻则对比页破图，重则仓库里躺着一堆没人引用的死文件——正是 #60 要收拾的
+    那些东西。让页面当唯一真相，scripts/verify-design-assets.sh 再兜一层。
+    """
+    targets = []
+    seen = set()
+    for name in sorted(os.listdir(HERE)):
+        if not name.endswith(".html"):
+            continue
+        with open(os.path.join(HERE, name), encoding="utf-8") as f:
+            content = f.read()
+        for ref in sorted(set(re.findall(r'(?:src|href)="([^"]+)"', content))):
+            if not ref.startswith("svg/") or not ref.endswith(".png"):
+                continue
+            if ref in seen:
+                continue
+            seen.add(ref)
+            stem = os.path.basename(ref)[:-len(".png")]
+            # 结尾的 -<数字> 是像素尺寸，不是 slug 的一部分
+            m = re.match(r"^(.*)-(\d+)$", stem)
+            if m:
+                stem, size = m.group(1), int(m.group(2))
+            else:
+                size = None
+            for kind in ("app", "tray"):
+                if stem.startswith(kind + "-"):
+                    slug = stem[len(kind) + 1:]
+                    break
+            else:
+                raise SystemExit("看不出预览图属于哪一类: %s" % ref)
+            if size is None:
+                size = PREVIEW_BASE_SIZE[kind]
+            svg_rel = "svg/%s-%s.svg" % (kind, slug)
+            if not os.path.exists(os.path.join(HERE, svg_rel)):
+                raise SystemExit("预览图 %s 对应的源 %s 不存在" % (ref, svg_rel))
+            targets.append((ref, svg_rel, size))
+    return targets
+
+
+def render_previews():
     """对比页用的预览渲染。
 
     也放在这里，是为了让"改设计 -> 跑一条命令 -> 页面与资源同步"成立。
     预览图不进成品资源，只服务于 design/logo/index.html。
     """
-    for slug in slugs:
-        app = os.path.join(SVG_DIR, f"app-{slug}.svg")
-        base = os.path.join(SVG_DIR, f"app-{slug}")
-        render(app, 512, base + ".png")
-        render(app, 128, base + "-128.png")
-        render(app, 32, base + "-32.png")
-        tray = os.path.join(SVG_DIR, f"tray-{slug}.svg")
-        render(tray, 22, os.path.join(SVG_DIR, f"tray-{slug}.png"))
+    for png_rel, svg_rel, size in preview_targets():
+        render(os.path.join(HERE, svg_rel), size, os.path.join(HERE, png_rel))
 
 
 def build_icns(png_by_size):
@@ -106,7 +153,7 @@ def main():
 
     # 概念稿先跑一遍，保证 svg/ 里的文件是最新的
     subprocess.run([sys.executable, os.path.join(HERE, "concepts.py")], check=True)
-    render_previews(sorted(concepts.CONCEPTS))
+    render_previews()
 
     app_svg = os.path.join(SVG_DIR, f"app-{APP_SLUG}.svg")
     tray_svg = os.path.join(SVG_DIR, f"tray-{APP_SLUG}.svg")
