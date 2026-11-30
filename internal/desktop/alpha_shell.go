@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/app/alphaboot"
+	"github.com/igevin/mHost-go/internal/app/appname"
 	"github.com/igevin/mHost-go/internal/hostsfile"
 	"github.com/igevin/mHost-go/internal/storage"
 )
@@ -91,7 +92,7 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 // DirectoryPicker 让 App 给原生选择器挂父窗口（与存储 Workbench 同机制）。
 func (m *AlphaModel) DirectoryPicker() app.DirectoryPicker { return m.Hosts.Picker }
 
-func (m *AlphaModel) Title() string { return "mHost Alpha" }
+func (m *AlphaModel) Title() string { return appname.Name + " Alpha" }
 
 // Start 在窗口就绪后自动加载 profile（Alpha 是产品形态，无手动 Load 按钮）。
 func (m *AlphaModel) Start() {

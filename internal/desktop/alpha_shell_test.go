@@ -13,6 +13,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/app/alphaboot"
+	"github.com/igevin/mHost-go/internal/app/appname"
 	"github.com/igevin/mHost-go/internal/app/hostssvc"
 	"github.com/igevin/mHost-go/internal/storage"
 )
@@ -382,7 +383,7 @@ func TestAlphaModelNavComingSoon(t *testing.T) {
 	svc, _ := newRealHostsService(t)
 	boot := &alphaboot.Result{Service: svc}
 	model := NewAlphaModel(boot, nil)
-	if model.Title() != "mHost Alpha" {
+	if model.Title() != appname.Name+" Alpha" {
 		t.Fatalf("title = %q", model.Title())
 	}
 	for nav := 1; nav < len(alphaNavTabs); nav++ {

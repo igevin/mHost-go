@@ -26,6 +26,20 @@ jobs:
           go-version-file: go.mod
       - name: Verify Apple silicon runner
         run: test "$(uname -m)" = arm64
+      # PR 上也走一遍证书签名：证书过期、Secret 丢了、公开证书与 Secret 对
+      # 不上，都要在这里就发现，而不是等到发版那天。
+      # fork 来的 PR 拿不到 Secret，退回 ad-hoc 签名，照样能验证打包链路。
+      - name: Import signing certificate
+        env:
+          MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+        run: |
+          if [ -z "$MACOS_SIGNING_P12" ]; then
+            echo "::notice::没有签名证书，本次用 ad-hoc 签名"
+            exit 0
+          fi
+          identity=$(./scripts/import-signing-cert.sh --ci)
+          echo "MACOS_SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
       - name: Build arm64 app and DNS proxy
         run: ./scripts/build-darwin-arm64.sh
       - name: Verify packaged app

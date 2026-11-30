@@ -8,6 +8,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	app "github.com/igevin/mHost-go/internal/app"
+	"github.com/igevin/mHost-go/internal/app/appname"
 )
 
 type Phase string
@@ -80,7 +81,7 @@ func NewWorkbenchModel(service app.StorageService, picker app.DirectoryPicker) *
 }
 
 // Title 是窗口与托盘标题。
-func (m *WorkbenchModel) Title() string { return "mHost Phase 1 · Storage Workbench" }
+func (m *WorkbenchModel) Title() string { return appname.Name + " Phase 1 · Storage Workbench" }
 
 // SetDispatch, SetOnSafeToQuit and SetProblem wire the model into App; they
 // satisfy desktop.AppModel together with View/RequestQuit/CancelQuit/Close.

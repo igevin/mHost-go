@@ -3,6 +3,7 @@ package desktop
 import (
 	"github.com/egoist/mygo/ui"
 	app "github.com/igevin/mHost-go/internal/app"
+	"github.com/igevin/mHost-go/internal/app/appname"
 )
 
 // StartupErrorModel 在启动准备失败时给用户一个可见的错误窗口，
@@ -18,7 +19,7 @@ func NewStartupErrorModel(err error) *StartupErrorModel {
 	return &StartupErrorModel{Err: err}
 }
 
-func (m *StartupErrorModel) Title() string { return "mHost · Startup Error" }
+func (m *StartupErrorModel) Title() string { return appname.Name + " · Startup Error" }
 
 func (m *StartupErrorModel) View(c *ui.Context) {
 	theme := c.Theme()

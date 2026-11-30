@@ -4,7 +4,7 @@ set -euo pipefail
 # 校验 darwin/arm64 的打包产物。
 #
 # 校验对象有两份，缺一不可：
-#   1. build/darwin-arm64/mHost.app —— 构建目录里的 app 包；
+#   1. build/darwin-arm64/mHost-go.app —— 构建目录里的 app 包；
 #   2. build/darwin-arm64/*.dmg      —— 用户真正下载的东西。
 # DMG 以往只查了文件在不在，里面装的是不是好包完全没验。现在挂载 DMG，把
 # 里面的 app 取出来再走一遍同样的检查。
@@ -14,7 +14,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 output="$root/build/darwin-arm64"
-app="$output/mHost.app"
+app="$output/mHost-go.app"
 
 fail() {
   printf 'verify-darwin-arm64: %s\n' "$*" >&2
@@ -43,6 +43,20 @@ verify_app() {
   codesign --verify --strict "$bundle_proxy" || fail "$label 的包内 proxy 签名无效"
   # --deep：proxy 是 .app 里的嵌套代码，不递归验的话它自己坏了也发现不了
   codesign --verify --deep --strict "$bundle" || fail "$label 的签名无效"
+
+  # 签名身份要对：CI 用自签名证书签的包，签名身份必须就是那张证书。
+  # 悄悄退回 ad-hoc 的话签名里没有证书，用户装上公开证书也没用。
+  if [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
+    local authorities
+    # codesign -dv 把信息写在 stderr 上。Authority 是签发者：自签名证书
+    # 的签发者就是它自己，名字是证书的 CN。
+    authorities=$(codesign -dv --verbose=4 "$bundle" 2>&1 | sed -n 's/^Authority=//p' || true)
+    [ -n "$authorities" ] || fail "$label 没有签名身份（签名是 ad-hoc 的？）：$bundle"
+    case "$authorities" in
+    *"$MACOS_SIGNING_IDENTITY"*) ;;
+    *) fail "$label 的签名身份不对：期望 ${MACOS_SIGNING_IDENTITY}，实际 ${authorities}" ;;
+    esac
+  fi
 
   "$bundle_proxy" -check >/dev/null || fail "$label 的包内 proxy 自检失败"
 
@@ -147,6 +161,21 @@ if [ -z "$tag" ]; then
   tag=$(git -C "$root" tag --points-at HEAD 2>/dev/null | head -n 1 || true)
 fi
 mygo_version=$(go list -m -f '{{.Version}}' github.com/egoist/mygo 2>/dev/null || echo unknown)
+
+# 签名信息要记进 metadata：下游的发布脚本按它决定要不要把公开证书一起发出去，
+# 发布说明里也要写清楚这个包是用什么签的。
+signing=adhoc
+signing_identity=""
+signing_cert_sha1=""
+if [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
+  signing=certificate
+  signing_identity="$MACOS_SIGNING_IDENTITY"
+  cert_sha1_file="$root/resources/signing/mHost-go-code-signing.sha1"
+  [ -f "$cert_sha1_file" ] ||
+    fail "用了签名证书但找不到公开证书指纹 $cert_sha1_file"
+  signing_cert_sha1=$(tr -d ' \r\n:' <"$cert_sha1_file")
+fi
+
 {
   printf 'commit=%s\n' "$commit"
   printf 'tag=%s\n' "$tag"
@@ -156,6 +185,9 @@ mygo_version=$(go list -m -f '{{.Version}}' github.com/egoist/mygo 2>/dev/null |
   printf 'mygo_version=%s\n' "$mygo_version"
   printf 'app=%s\n' "$(basename "$app")"
   printf 'dmg=%s\n' "$(basename "$dmg")"
+  printf 'signing=%s\n' "$signing"
+  printf 'signing_identity=%s\n' "$signing_identity"
+  printf 'signing_cert_sha1=%s\n' "$signing_cert_sha1"
 } >"$output/build-metadata.txt"
 (
   cd "$output"

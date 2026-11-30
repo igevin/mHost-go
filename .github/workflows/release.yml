@@ -58,6 +58,24 @@ jobs:
       - name: Verify Apple silicon runner
         run: test "$(uname -m)" = arm64
 
+      # 导入自签名证书。导入成功才用证书签名：签出来的 app 与 DMG 都带着
+      # 这张证书，用户装上随 Release 发布的公开证书后，macOS 才认得这个
+      # 开发者（ad-hoc 签名里没有证书，装了也没用）。
+      #
+      # 仓库没配证书时退回 ad-hoc 签名，照样能发版；配了但导入失败（多半是
+      # 换了证书却没更新公开证书）就直接失败，不能悄悄发一个签名对不上的包。
+      - name: Import signing certificate
+        env:
+          MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+        run: |
+          if [ -z "$MACOS_SIGNING_P12" ]; then
+            echo "::notice::仓库没有配置签名证书，本次用 ad-hoc 签名"
+            exit 0
+          fi
+          identity=$(./scripts/import-signing-cert.sh --ci)
+          echo "MACOS_SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
+
       - name: Build arm64 app and DNS proxy
         run: ./scripts/build-darwin-arm64.sh
 

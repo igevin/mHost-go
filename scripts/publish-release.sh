@@ -67,8 +67,8 @@ resolve_artifact() {
       name=$(read_meta app)
       if [ -n "$name" ] && [ -d "$output/$name" ]; then
         printf '%s' "$output/$name"
-      elif [ -d "$output/mHost.app" ]; then
-        printf '%s' "$output/mHost.app"
+      elif [ -d "$output/mHost-go.app" ]; then
+        printf '%s' "$output/mHost-go.app"
       fi
       ;;
     dmg)
@@ -138,13 +138,13 @@ cmd_prepare() {
 
   local app
   app=$(resolve_artifact app)
-  [ -n "$app" ] && [ -d "$app" ] || die "缺少应用包 mHost.app"
+  [ -n "$app" ] && [ -d "$app" ] || die "缺少应用包 mHost-go.app"
 
   local dmg
   dmg=$(resolve_artifact dmg)
   [ -n "$dmg" ] && [ -f "$dmg" ] || die "找不到 .dmg 安装镜像"
 
-  local zip_path="$output/mHost.app.zip"
+  local zip_path="$output/mHost-go.app.zip"
   zip_app "$app" "$zip_path"
   [ -f "$zip_path" ] || die "压缩 $zip_path 失败"
 
@@ -167,8 +167,61 @@ cmd_prepare() {
   app_version=$(read_meta app_version)
   [ -n "$app_version" ] || app_version="未知"
 
+  # 签名方式也由 verify 脚本记进 metadata：用自签名证书签的包要把公开
+  # 证书一起发出去，用户才有证书可装；ad-hoc 签的没有这一步。
+  local signing signing_identity signing_cert_sha1
+  signing=$(read_meta signing)
+  [ -n "$signing" ] || signing=adhoc
+  signing_identity=$(read_meta signing_identity)
+  signing_cert_sha1=$(read_meta signing_cert_sha1)
+
+  local cert_asset="" cert_row="" install_section=""
+  if [ "$signing" = certificate ]; then
+    cert_asset="$root/resources/signing/mHost-go-code-signing.cer"
+    [ -f "$cert_asset" ] ||
+      die "构建用的是签名证书，但找不到公开证书 $cert_asset"
+    cert_row="| \`mHost-go-code-signing.cer\` | 公开签名证书，装进钥匙串后 macOS 认得这个开发者 |
+"
+    install_section=$(cat <<EOF
+1. 下载 \`$(basename "$dmg")\`。
+2. 双击挂载，把 \`mHost-go.app\` 拖到 \`Applications\`。
+3. **先装签名证书**（装一次就够，之后每个版本都不用重复）：
+   - 下载本 Release 里的 \`mHost-go-code-signing.cer\`，双击它，按提示装进钥匙串。
+   - 打开「钥匙串访问」，找到 \`mHost-go Code Signing\`，双击 → 「信任」→
+     「使用此证书时始终信任」。
+   - 核对它的 SHA-1 指纹是 \`$signing_cert_sha1\`，确认装的是我们这张证书。
+4. 首次打开仍被系统拦时（这个包没有经过 Apple 公证，macOS 对「从网上下载、
+   没有 Apple 公证」的应用一律要你确认一次）：
+   - 先打开一次 app 被拦，去「系统设置 → 隐私与安全性」点「仍要打开」；
+   - 或者按住 Control 点击 app → 「打开」→ 再点一次「打开」；
+   - 或者在终端里去掉隔离属性：
+
+   \`\`\`bash
+   xattr -dr com.apple.quarantine "/Applications/mHost-go.app"
+   \`\`\`
+
+> 包是用项目自己的自签名证书（\`$signing_identity\`）签的。它解决的是「签名
+> 身份固定」：macOS 认得这张证书之后，你升级到新版本不会被当成另一个应用，
+> 之前授过的系统权限不丢。第一次打开仍要按上面第 4 步确认一次——没有 Apple
+> 公证的应用绕不开这一步，跟包里有没有恶意代码无关。
+EOF
+)
+  else
+    install_section=$(cat <<EOF
+1. 下载 \`$(basename "$dmg")\`。
+2. 双击挂载，把 \`mHost-go.app\` 拖到 \`Applications\`。
+3. 首次启动：应用是 ad-hoc 自签名、未经过 Apple 公证，Gatekeeper 会拦截。
+   选「右键 → 打开」，或执行：
+
+   \`\`\`bash
+   xattr -dr com.apple.quarantine "/Applications/mHost-go.app"
+   \`\`\`
+EOF
+)
+  fi
+
   cat >"$notes_file" <<EOF
-## mHost ${tag}（darwin/arm64）
+## mHost-go ${tag}（darwin/arm64）
 
 由 tag \`$tag\` 触发，在 macOS Apple silicon runner 上构建。
 
@@ -177,20 +230,13 @@ cmd_prepare() {
 | 文件 | 说明 |
 | --- | --- |
 | \`$(basename "$dmg")\` | 安装镜像，Apple silicon（arm64） |
-| \`mHost.app.zip\` | 应用包，免挂载 DMG 直接解压 |
+| \`mHost-go.app.zip\` | 应用包，免挂载 DMG 直接解压 |
 | \`SHA256SUMS\` | 上面两个二进制的 SHA-256 校验和 |
-| \`build-metadata.txt\` | 构建元数据（commit、Go/MyGo 版本、runner 架构） |
-
+| \`build-metadata.txt\` | 构建元数据（commit、Go/MyGo 版本、runner 架构、签名方式） |
+${cert_row}
 ### 安装
 
-1. 下载 \`$(basename "$dmg")\`。
-2. 双击挂载，把 \`mHost.app\` 拖到 \`Applications\`。
-3. 首次启动：应用是 ad-hoc 自签名、未经过 Apple 公证，Gatekeeper 会拦截。
-   选「右键 → 打开」，或执行：
-
-   \`\`\`bash
-   xattr -dr com.apple.quarantine /Applications/mHost.app
-   \`\`\`
+${install_section}
 
 ### 校验
 
@@ -203,17 +249,19 @@ shasum -a 256 -c SHA256SUMS
 - tag：\`$tag\`
 - commit：\`${commit:-未知}\`
 - 应用包版本（mygo.json）：\`$app_version\`
+- 签名方式：\`$signing\`${signing_identity:+（$signing_identity）}
 - runner 架构：\`${runner_arch:-未知}\`
 - Go：\`${go_version:-未知}\`
 - MyGo：\`${mygo_version:-未知}\`
 
-> 本 Release 为预发布（prerelease）：产物是 ad-hoc 自签名、未公证的 Alpha，
+> 本 Release 为预发布（prerelease）：产物是自签名、未公证的 Alpha，
 > 下载后请按 docs/phase-3/alpha-verification.md 在 M 系列 Mac 真机验证。
 EOF
 
   if [ "$dry_run" = true ]; then
     printf 'DRY RUN: 将准备以下 asset（不访问 GitHub）\n'
-    printf '  %s\n' "$(basename "$dmg")" "mHost.app.zip" "SHA256SUMS" "build-metadata.txt"
+    printf '  %s\n' "$(basename "$dmg")" "mHost-go.app.zip" "SHA256SUMS" "build-metadata.txt"
+    [ -n "$cert_asset" ] && printf '  %s\n' "$(basename "$cert_asset")"
     printf '\n--- %s ---\n' "$notes_file"
     cat "$notes_file"
   else
@@ -265,6 +313,7 @@ upload_assets() {
   #
   # 只删本项目产物的命名形态，不碰 GitHub 自己生成的源码包：
   #   *.dmg / *.zip    安装镜像与应用包
+  #   *.cer            公开签名证书（换了证书时清掉旧的那张）
   #   SHA256SUMS       校验和
   #   build-metadata.txt  构建元数据
   #
@@ -277,7 +326,7 @@ upload_assets() {
     [ -n "$candidate" ] || continue
     candidates+=("$candidate")
   done < <(gh api "repos/{owner}/{repo}/releases/$release_id/assets" --paginate \
-    --jq '.[] | select(.name | test("^[^/]+\\.(dmg|zip)$|^SHA256SUMS$|^build-metadata\\.txt$")) | "\(.id) \(.name)"')
+    --jq '.[] | select(.name | test("^[^/]+\\.(dmg|zip|cer)$|^SHA256SUMS$|^build-metadata\\.txt$")) | "\(.id) \(.name)"')
 
   # 空数组在 bash 3.2（macOS 自带）下用 set -u 展开会报 unbound variable
   # 并直接中断脚本。runner 上跑的就是 bash 3.2，所以这里用
@@ -310,7 +359,7 @@ cmd_publish() {
   # Release 说明是 prepare 生成的，标题里的 tag 必须跟这次要发布的 tag 一致。
   # 不一致说明 prepare 和 publish 说的不是同一个版本，发出去会是个标题写 v0.2、
   # 正文与资产却是 v0.1 的 Release。
-  expected_head="## mHost ${tag}（darwin/arm64）"
+  expected_head="## mHost-go ${tag}（darwin/arm64）"
   actual_head=$(head -n 1 "$notes_file")
   [ "$actual_head" = "$expected_head" ] ||
     die "Release 说明的标题是 '$actual_head'，跟要发布的 tag '$tag' 对不上，请先用 $tag 重新 prepare"
@@ -325,12 +374,23 @@ cmd_publish() {
   dmg=$(resolve_artifact dmg)
   [ -n "$dmg" ] && [ -f "$dmg" ] || die "找不到 .dmg 安装镜像"
 
-  local assets=("$dmg" "$output/mHost.app.zip" "$output/SHA256SUMS" "$output/build-metadata.txt")
+  local assets=("$dmg" "$output/mHost-go.app.zip" "$output/SHA256SUMS" "$output/build-metadata.txt")
+  # 用自签名证书签的包，把公开证书一起发出去：用户得先装它，macOS 才认得
+  # 这个开发者。ad-hoc 签的没有证书可发。
+  local signing
+  signing=$(read_meta signing)
+  [ -n "$signing" ] || signing=adhoc
+  if [ "$signing" = certificate ]; then
+    local cert_asset="$root/resources/signing/mHost-go-code-signing.cer"
+    [ -f "$cert_asset" ] ||
+      die "构建用的是签名证书，但找不到公开证书 $cert_asset"
+    assets+=("$cert_asset")
+  fi
   for asset in "${assets[@]}"; do
     [ -f "$asset" ] || die "缺少 asset $asset"
   done
 
-  local title="mHost $tag"
+  local title="mHost-go $tag"
 
   if [ "$dry_run" = true ]; then
     printf 'DRY RUN: 将创建 prerelease Release %s\n' "$tag"
