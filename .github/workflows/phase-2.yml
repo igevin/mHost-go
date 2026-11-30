@@ -71,8 +71,17 @@ jobs:
       - name: Dry-run the release preparation
         run: |
           version=$(sed -n 's/^app_version=//p' build/darwin-arm64/build-metadata.txt | head -n 1)
-          # 版本读不到就别演练了：tag 会退化成 "v"，那是个合法但没意义的
-          # tag，演练会「通过」却没测到任何真实版本。
-          [ -n "$version" ] || { echo "读不到 app_version，演练没意义"; exit 1; }
-          ./scripts/publish-release.sh prepare "v${version}" --dry-run
-          ./scripts/publish-release.sh publish "v${version}" --dry-run
+          built_tag=$(sed -n 's/^tag=//p' build/darwin-arm64/build-metadata.txt | head -n 1)
+          # 演练用的 tag 优先用构建时记下来的那个：真发版发的就是它，
+          # publish 里「构建的 tag 要跟要发布的 tag 对得上」的校验才过得去。
+          # PR 上的构建没有 tag，退回应用版本号。
+          tag="$built_tag"
+          [ -n "$tag" ] || tag="v${version}"
+          # 两个都读不到就别演练了：空 tag 也能通过脚本的校验，演练会
+          # 「通过」却没测到任何真实版本。
+          if [ -z "$version" ] && [ -z "$built_tag" ]; then
+            echo "读不到构建 tag 与 app_version，演练没意义"
+            exit 1
+          fi
+          ./scripts/publish-release.sh prepare "$tag" --dry-run
+          ./scripts/publish-release.sh publish "$tag" --dry-run
