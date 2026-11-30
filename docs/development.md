@@ -208,7 +208,10 @@ codesign 会一直等人在对话框里点确认（CI 里没人能点）。试�
 scripts/create-signing-cert.sh --force     # 重新生成，写到 build/signing/
 ```
 
-然后把新的 `.cer` 与 `.sha1` 提交进仓库，重新设置两个 Secret，再发一个新版本。
+然后把新的 `.cer` 与 `.sha1` 提交进仓库。**若要恢复「用证书签名并发布」这条链路**，
+还得重新创建两个 GitHub Secret（`MACOS_SIGNING_P12`、`MACOS_SIGNING_PASSWORD`，
+当前已删除），并把 `release.yml` 的证书导入步骤接回去——但注意：那条链路会让用户
+看到「Apple 无法检查是否包含恶意软件」的提示，不是我们想要的默认状态。
 
 本地出带证书的包：
 
@@ -220,16 +223,17 @@ identity=$(
     scripts/import-signing-cert.sh
 )
 
-MACOS_SIGNING_IDENTITY="$identity" scripts/build-darwin-arm64.sh
-scripts/verify-darwin-arm64.sh
+# --sign 必须显式传：发布链路一律 ad-hoc，环境变量 MACOS_SIGNING_IDENTITY
+# 也不再被构建脚本读取（设了会当场报错，免得拿到 ad-hoc 包却以为签了证书）
+scripts/build-darwin-arm64.sh --sign "$identity"
 ```
 
-导入脚本会在本机把 P12 重新打包成这台 macOS 认得的格式，所以本地出的包与 CI 出来
-的是同一张证书签的。identity 有时是证书名、有时是证书指纹（见上面「代码签名」
-一节），直接用脚本打印出来的那个就行。
+导入脚本会在本机把 P12 重新打包成这台 macOS 认得的格式。identity 有时是证书名、
+有时是证书指纹（见上面「代码签名」一节），直接用脚本打印出来的那个就行。
 
 注意：这条路径出来的包会被 Gatekeeper 按「未公证的第三方应用」拦截，提示里带
-「恶意软件」字样。现在发布链路不走它，只是留个工具。
+「恶意软件」字样；`scripts/verify-darwin-arm64.sh` 也会按发布链路口径把它拦下。
+现在发布链路不走它，只是留个工具。
 
 </details>
 
