@@ -55,3 +55,33 @@ jobs:
             build/darwin-arm64/build-metadata.txt
             build/darwin-arm64/SHA256SUMS
           if-no-files-found: error
+
+      # 发布流程的本地部分在 macOS 上先演练一遍：压缩 .app、算校验和、生成
+      # 发布说明。这一段是发布流水线里唯一靠 shell 展开拼文案的地方，macOS
+      # 自带的 bash 3.2 与 Linux 的 bash 5 行为不同，写法不慎就会在打 tag
+      # 之后才炸——v0.1.1-alpha 就是这么翻的车：打包与校验都过了，生成发布
+      # 说明时报 unbound variable，Release 没发出去。
+      #
+      # 放在上传 artifact 之后：演练会往构建目录里写 zip、SHA256SUMS、
+      # RELEASE_NOTES.md，不该覆盖刚传上去的那份产物元数据。
+      #
+      # prepare 与 publish 两步都演练：publish 的 dry-run 分支之前还有一串
+      # 校验（Release 说明的标题要跟 tag 对得上、构建的 tag 要跟要发布的
+      # tag 对得上、每个 asset 都要在），这些以前只有真发版时才会跑到。
+      - name: Dry-run the release preparation
+        run: |
+          version=$(sed -n 's/^app_version=//p' build/darwin-arm64/build-metadata.txt | head -n 1)
+          built_tag=$(sed -n 's/^tag=//p' build/darwin-arm64/build-metadata.txt | head -n 1)
+          # 演练用的 tag 优先用构建时记下来的那个：真发版发的就是它，
+          # publish 里「构建的 tag 要跟要发布的 tag 对得上」的校验才过得去。
+          # PR 上的构建没有 tag，退回应用版本号。
+          tag="$built_tag"
+          [ -n "$tag" ] || tag="v${version}"
+          # 两个都读不到就别演练了：空 tag 也能通过脚本的校验，演练会
+          # 「通过」却没测到任何真实版本。
+          if [ -z "$version" ] && [ -z "$built_tag" ]; then
+            echo "读不到构建 tag 与 app_version，演练没意义"
+            exit 1
+          fi
+          ./scripts/publish-release.sh prepare "$tag" --dry-run
+          ./scripts/publish-release.sh publish "$tag" --dry-run
