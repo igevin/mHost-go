@@ -89,7 +89,7 @@ go run ./cmd/storage-probe -root fixtures/storage/mixed-invalid
 ./scripts/build-darwin-arm64.sh
 ```
 
-脚本先交叉构建 `resources/darwin-arm64/bin/mhost-dns-proxy`，再执行 `go tool mygo build -platform darwin/arm64`。macOS runner 还会验证架构、ad-hoc 签名和包内 proxy 自检，并生成 DMG、`SHA256SUMS` 与构建元数据。
+脚本先交叉构建 `resources/darwin-arm64/bin/mhost-dns-proxy`，再执行 `go tool mygo build -platform darwin/arm64`。macOS runner 还会验证架构、ad-hoc 签名、包内 proxy 自检与产物里的图标，并生成 DMG、`SHA256SUMS` 与构建元数据。
 
 日常开发（调试、测试、打包）推荐直接使用 `make`，命令清单见 `Makefile`，详细说明见 [docs/development.md](docs/development.md)。
 

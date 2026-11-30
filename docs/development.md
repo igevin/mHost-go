@@ -26,6 +26,8 @@ make vet                 # 静态检查
 make fmt / make fmt-check
 make build               # 编译全部 cmd 到 build/local/
 make clean               # 清理 build/ 与覆盖率报告
+
+python3 design/logo/build_assets.py   # 改了图标设计后重新生成全部图标资源
 ```
 
 ## 本地调试
@@ -109,6 +111,7 @@ make package-darwin    # = build-darwin-arm64 + verify-darwin-arm64
 - ad-hoc 签名有效（`codesign --verify --strict`；app 另加 `--deep`，包内 proxy 是嵌套代码，不递归验的话它自己坏了也发现不了）
 - proxy 包内自检通过（`mhost-dns-proxy -check`）
 - `Info.plist` 的 `CFBundleShortVersionString` 与 `mygo.json` 的 `version` 一致——mygo 是把这份配置写进 Info.plist 的，对不上说明产物不是这份配置打出来的
+- 产物里的图标与仓库里那份 `resources/AppIcon.icns` 逐字节相同（`scripts/verify-app-icon.sh`）——mygo 的 `macos.icon` 配置一旦失效，打包**不会报错**，只会静默换成重采样过的 icns，那个版本没有 16×16，小尺寸下会糊
 
 **`*.dmg` 镜像**（用户真正下载的东西）
 
@@ -218,6 +221,10 @@ scripts/publish-release.sh publish v0.1 --dry-run
 | `build/local/` | `make build` 的本地二进制输出 |
 | `build/darwin-arm64/` | mac 打包产物（.app / .dmg / 校验文件） |
 | `resources/darwin-arm64/bin/mhost-dns-proxy` | 打进 .app 包内的 proxy 二进制 |
+| `resources/icon.png` | 应用图标源图（1024×1024），mygo 自动识别 |
+| `resources/AppIcon.icns` | 手工封装的多尺寸 icns，`mygo.json` 的 `macos.icon` 指向它 |
+| `internal/desktop/assets/` | 菜单栏与 Dock 图标，`go:embed` 进二进制 |
+| `design/logo/` | 图标设计稿与生成脚本；改设计后跑 `python3 design/logo/build_assets.py` |
 | `53` | DNS proxy 默认监听端口，需 root，仅产品形态使用 |
 | `1053` | 桌面端内置 DNS 服务端口，勿与残留进程冲突 |
 | `15353` / `11053` | 本地调试约定的 proxy 监听 / 目标高位端口 |
