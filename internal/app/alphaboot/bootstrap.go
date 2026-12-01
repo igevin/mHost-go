@@ -191,6 +191,7 @@ func importLegacyData(store *storage.Store, legacyDirs []string, target string) 
 
 	states := readImportStates(target)
 	var notices []app.StorageIssue
+	var importIssues []app.StorageIssue
 	var sources []string
 
 	seen := make(map[string]bool, len(legacyDirs))
@@ -209,11 +210,11 @@ func importLegacyData(store *storage.Store, legacyDirs []string, target string) 
 				// 读不出来的目录：提示一次，但下次启动仍然重试（权限
 				// 恢复、挂载回来之后数据还是能迁过来）。
 				alreadyWarned := states[dir] == importStatusUnreadable
-				if stateErr := writeImportState(target, dir, importStatusUnreadable); stateErr != nil {
-					notices = append(notices, importIssue(dir, stateErr)[0])
-					continue
-				}
 				if !alreadyWarned {
+					if stateErr := writeImportState(target, dir, importStatusUnreadable); stateErr != nil {
+						notices = append(notices, importIssue(dir, stateErr)[0])
+						continue
+					}
 					notices = append(notices, app.StorageIssue{
 						Code:        "legacy_unreadable",
 						Severity:    app.SeverityWarning,
@@ -228,6 +229,10 @@ func importLegacyData(store *storage.Store, legacyDirs []string, target string) 
 				continue
 			}
 			// 有文件但不是存储目录：用户必须知道，否则他只会以为数据丢了。
+			// 提示一次即可；源应用之后补上 manifest，仍能正常导入。
+			if states[dir] == importStatusNotStorage {
+				continue
+			}
 			if err := writeImportState(target, dir, importStatusNotStorage); err != nil {
 				notices = append(notices, importIssue(dir, err)[0])
 				continue
@@ -268,11 +273,18 @@ func importLegacyData(store *storage.Store, legacyDirs []string, target string) 
 			continue
 		}
 		imported, issues := importFromSource(store, source, target, states[source])
-		if imported != "" || len(issues) > 0 {
-			return imported, append(notices, issues...)
+		if imported != "" {
+			return imported, append(notices, append(importIssues, issues...)...)
+		}
+		// 这个候选没能导入：记下问题，继续试后面的候选——不能让一个
+		// 失败的候选把后面的真数据饿死。
+		importIssues = append(importIssues, issues...)
+		if dirHasUserData(target) {
+			// 数据目录已经有数据，后面的候选也都会被跳过，没必要再试
+			break
 		}
 	}
-	return "", notices
+	return "", append(notices, importIssues...)
 }
 
 // importFromSource 把一个来源目录的数据导入目标目录。来源目录已经
@@ -313,7 +325,7 @@ func importFromSource(store *storage.Store, source, target, state string) (strin
 	// 一致）留在原地，搬进来会让后续写入解码失败。
 	tmp := target + importTempSuffix
 	if err := os.RemoveAll(tmp); err != nil {
-		return "", importFailed(source, target, err)
+		return "", failWithBackup(source, target, backupPath, err)
 	}
 	if err := store.CopyEntries(source, tmp, storage.ImportEntries); err != nil {
 		_ = os.RemoveAll(tmp)
@@ -423,7 +435,7 @@ const (
 // 提示。pending（失败待重试）与 unreadable（读不出来）都还可以再试。
 func importStateTerminal(status string) bool {
 	switch status {
-	case importStatusImported, importStatusSkipped, importStatusNotStorage, importStatusRejected:
+	case importStatusImported, importStatusSkipped, importStatusRejected:
 		return true
 	}
 	return false

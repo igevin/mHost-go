@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/igevin/mHost-go/internal/storage"
@@ -845,6 +846,71 @@ func TestImportLegacyDataRetriesUnreadableDir(t *testing.T) {
 	}
 	if importStateTerminal(state) {
 		t.Fatalf("state %q must stay retryable", state)
+	}
+}
+
+// #66 review：一个候选失败不能把后面的候选饿死——Linux 上
+// ~/.config/mHost 复制失败时，~/.local/share/mHost 里的真数据仍要能导入。
+func TestImportLegacyDataContinuesAfterFailingCandidate(t *testing.T) {
+	base := t.TempDir()
+	broken := filepath.Join(base, "mHost")
+	copyFixtureInto(t, "v2-full", broken)
+	good := filepath.Join(base, "mHost-data")
+	copyFixtureInto(t, "v2-full", good)
+	target := filepath.Join(base, "mHost-go")
+
+	// 只让第一个候选的复制失败
+	faulty := storage.NewStore(storage.NewFaultyVolume(storage.NewOSVolume(), storage.Faults{
+		FailCopy: func(dst, src string) bool {
+			return strings.HasPrefix(src, broken+string(os.PathSeparator))
+		},
+	}))
+	imported, issues := importLegacyData(faulty, []string{broken, good}, target)
+	if imported != good {
+		t.Fatalf("imported = %q, want %q (issues=%v)", imported, good, issues)
+	}
+	if _, err := os.Stat(filepath.Join(target, storage.FileManifest)); err != nil {
+		t.Fatalf("manifest missing after import: %v", err)
+	}
+	found := false
+	for _, issue := range issues {
+		if issue.Code == "legacy_import_failed" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("issues = %v, want a notice about the failing candidate", issues)
+	}
+}
+
+// #66 review：历史目录当时没有 manifest（源应用还没写），之后补上了
+// 仍要能导入——提示只出现一次，不影响重试。
+func TestImportLegacyDataRetriesNonStorageDirAfterManifestAppears(t *testing.T) {
+	base := t.TempDir()
+	legacy := filepath.Join(base, "mHost")
+	if err := os.MkdirAll(legacy, 0o700); err != nil {
+		t.Fatalf("mkdir legacy: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(legacy, "profiles.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatalf("write profiles: %v", err)
+	}
+	target := filepath.Join(base, "mHost-go")
+
+	_, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{legacy}, target)
+	if len(issues) == 0 || issues[0].Code != "legacy_not_storage" {
+		t.Fatalf("issues = %v, want a not-storage notice", issues)
+	}
+	// 第二次不再提示
+	_, issues = importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{legacy}, target)
+	if len(issues) != 0 {
+		t.Fatalf("issues = %v, want none on the second launch", issues)
+	}
+
+	// 源应用后来补上了 manifest：这时应该能导入
+	copyFixtureInto(t, "v2-full", legacy)
+	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{legacy}, target)
+	if imported != legacy {
+		t.Fatalf("imported = %q, want %q (issues=%v)", imported, legacy, issues)
 	}
 }
 
