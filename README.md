@@ -117,6 +117,16 @@ xattr -dr com.apple.quarantine "/tmp/mHost-go.app"
 
 当前有两个可验证的 Workbench：默认主入口 Storage Workbench 使用真实磁盘服务（只读源检查、工作副本迁移、备份恢复），手动验证步骤见 [Storage Workbench 验证计划](docs/phase-1/storage-ui-validation.md)；`MHOST_WORKBENCH=hosts` 启动的 Hosts Rewrite Workbench 由内存演示服务驱动，改写流程、冲突、失败与回滚全部发生在内存中，不会写入 `/etc/hosts`，验证步骤见 [Hosts Rewrite Workbench 验证计划](docs/phase-2/hosts-rewrite-ui-validation.md)。Phase 0 的历史验证记录仍保留在 [Phase 0 报告](docs/phase-0/report.md)。
 
+## 数据存放位置
+
+mHost-go 的数据放在**自己独占**的目录里：macOS 是 `~/Library/Application Support/mHost-go`，Linux 是 `~/.config/mHost-go`。
+
+源项目 mHost 的数据目录是 `~/Library/Application Support/mHost`（macOS）。0.1.2-alpha 之前的 mHost-go 也往那个目录里写数据，两个应用会互相覆盖对方的内容（[#66](https://github.com/igevin/mHost-go/issues/66)）；现在两者分开，互不影响。
+
+首次启动时，如果 mHost-go 的目录还是空的、而历史共享目录里有数据，会把那份数据**复制**一份过来（源目录保持原样，源项目照常可用），并在启动横幅里写明来源。
+
+删除 mHost.app 不会删除这些数据：数据在 `~/Library/Application Support` 下，不在 `.app` 包里。覆盖数据目录的方式见 [docs/development.md](docs/development.md#数据目录)。
+
 ## 安全边界
 
 - 当前主入口（Storage Workbench）只读取用户显式选择的目录；所有写入发生在独立工作副本，且均为先备份、原子替换、读回验证；测试只写隔离临时目录。

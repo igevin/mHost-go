@@ -44,6 +44,8 @@
 ## 启动与数据兼容
 
 - [ ] 应用启动后自动进入 Hosts 页，profile 列表非空（源项目有数据时应列出原 profile；空数据时自动创建「默认」）
+- [ ] 数据目录是 mHost-go 自己的目录（macOS `~/Library/Application Support/mHost-go`），不是源项目的 `mHost` 目录；两个应用各写各的，互不覆盖（#66）
+- [ ] 自己的目录为空、而 `~/Library/Application Support/mHost` 里有数据时：启动横幅提示「Existing data imported from …」，源项目目录内容原样未变
 - [ ] 用源项目（mHost v0.4.2）的 v1 数据目录启动：横幅提示「Data upgraded from v1 to v2」，数据不丢失
 - [ ] 设置页显示正确的数据目录与系统 hosts 路径
 

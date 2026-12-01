@@ -80,6 +80,74 @@ VS Code 在 `.vscode/launch.json` 中添加配置即可图形化调试（属本�
 make debug-mhost   # 仅 macOS
 ```
 
+## 数据目录
+
+mHost-go 把自己的数据放在**自己独占**的目录里：
+
+| 平台 | 路径 |
+| --- | --- |
+| macOS | `~/Library/Application Support/mHost-go` |
+| Linux | `~/.config/mHost-go` |
+
+目录名与应用名同源（`internal/app/datadir` 的 `DirName` = `appname.Name`），改名时两边一起改，测试盯着它们不漂移。
+
+### 为什么不跟源项目 mHost 共用一个目录
+
+源项目 mHost（Rust）的数据目录是 `dirs::data_dir()/mHost`：
+
+| 平台 | 源项目 mHost | 旧版 mHost-go |
+| --- | --- | --- |
+| macOS | `~/Library/Application Support/mHost` | 同左 |
+| Linux | `$XDG_DATA_HOME/mHost`（默认 `~/.local/share/mHost`） | `~/.config/mHost` |
+
+0.1.2-alpha 之前的 mHost-go 用的是第二个目录，两个应用同时写同一份 manifest 与 profile，后写的覆盖先写的（#66）。现在 mHost-go 只写自己的目录，源项目继续用它的，两边互不影响。
+
+**删掉 mHost.app 不会删掉 mHost-go 的数据**：数据在 `~/Library/Application Support` 下，不在 `.app` 包里，删应用与删数据是两件事。
+
+### 历史数据的一次性导入
+
+自己的目录还是空的、而历史共享目录里有 `manifest.json` 时，首次启动会把共享目录里的数据**复制**一份到 mHost-go 的目录，并在启动横幅里写明来源。历史目录按上表的候选顺序找（macOS 一个，Linux 两个），取第一个本应用读得懂的。
+
+- 只复制，不移动、不删除——源目录保持原样，源项目照常能用。
+- 只搬本应用认识的条目：`manifest.json`、`profiles/`、`snapshots/`、`settings.json`、`adblock.json`。来源目录里的备份目录（`backups/`、`apply-backups/`）留在原地——它们的索引格式未必一致，搬进来会让后续写入解码失败。
+- 只做一次：自己的目录里已经有数据时不再导入，也不会覆盖用户现有数据；这次跳过会在横幅里提示一次，之后不再刷屏。
+- 导入的是 v1 数据时，紧接着完成 v1→v2 迁移（迁移只发生在自己的目录里）。
+- 拷过来的数据不是本应用认得的存储目录（源应用正在写文件、或版本不认识）时，副本会被丢弃，数据目录保持干净，下次启动继续重试；源目录里的数据一个字节都没动。
+- 失败待重试的那一轮里，如果用户已经在自己的目录里建了 profile，重试导入前会先把旧数据挪到 `<数据目录>.backup-<时间戳>`，绝不直接删除；横幅里会写明备份位置。
+- 共享目录里有文件但没有 `manifest.json`（布局对不上）时，会提示「不是存储目录、什么都没导入」——避免用户看着空的 profile 列表以为数据丢了。这条提示也只出现一次。
+- 某个候选目录自己都读不成存储目录时，提示一次并记下来：版本不受支持是终态（重试也不会变好），读取/解析失败、目录读不出来、当时还没有 manifest 都按可重试处理（源应用正在写文件、权限/挂载恢复、之后补上 manifest），下次启动再试。
+- 一个候选导入失败不会挡住后面的候选：Linux 上 `~/.config/mHost` 复制失败时，`~/.local/share/mHost` 里的真数据仍会被导入。
+
+处理结论记在数据目录里的 `.import-state`（点开头，不参与存储扫描），按来源目录分别记录：`imported` 表示已导入，`skipped` 表示因为目标目录已有数据而跳过，`not_storage` 表示当时不是存储目录（可重试），`unreadable` 表示读不出来（可重试），`rejected` 表示版本读不了（终态），`pending` 表示失败待重试。状态让提示只出现一次，也保证导入成功后的后续启动不会再提示「没有导入」；导入会替换整个数据目录，这些结论会合并写回，别的候选的提示不会因此重来一遍。
+
+「目标目录里已有数据」只认本应用的数据条目（`manifest.json`、`profiles/` 等）：`.DS_Store` 这类系统残留不算——否则在 Finder 里点进目录就会让导入被永久跳过。
+
+备份之后如果导入失败，备份会被装回数据目录；装不回去时提示里会写明备份路径（`<数据目录>.backup-<时间戳>`），用户的数据不会因为一次导入失败就消失得无声无息。
+
+导入过程中的临时目录是 `<数据目录>.importing`，启动时会顺手清掉上次中断留下的残留。
+
+### 覆盖数据目录（开发与测试）
+
+| 环境变量 | 作用 |
+| --- | --- |
+| `MHOST_DATA_DIR` | 指定数据目录。**指定后不做历史导入**：显式选择优先。 |
+| `MHOST_LEGACY_DATA_DIR` | 指定历史共享目录（导入来源）。可用路径分隔符给多个候选。 |
+
+例：
+
+```sh
+MHOST_DATA_DIR=/tmp/mhost-sandbox \
+MHOST_LEGACY_DATA_DIR=/tmp/mhost-legacy \
+go run ./cmd/mhost
+```
+
+手动迁移也随时可以做（先退出两个应用）：
+
+```sh
+cp -R "$HOME/Library/Application Support/mHost" \
+      "$HOME/Library/Application Support/mHost-go"
+```
+
 ## 本地编译 mac 版
 
 目标产物：`build/darwin-arm64/mHost-go.app`（以及 macOS 上的 `.dmg`）。仅支持 `darwin/arm64`。一律 ad-hoc 签名（见下面「代码签名」），不走 Apple 开发者账号。
