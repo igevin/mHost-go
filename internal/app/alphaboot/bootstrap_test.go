@@ -790,6 +790,64 @@ func TestImportLegacyDataReportsUnreadableDirOnce(t *testing.T) {
 	}
 }
 
+// #66 review：备份之后失败，必须把备份装回去——否则用户的 profile
+// 滞留在备份目录里，提示又不指向备份，用户看着就是数据没了。
+func TestImportLegacyDataRestoresBackupWhenCopyFails(t *testing.T) {
+	base := t.TempDir()
+	legacy := filepath.Join(base, "mHost")
+	copyFixtureInto(t, "v2-full", legacy)
+	target := filepath.Join(base, "mHost-go")
+	if err := os.MkdirAll(filepath.Join(target, storage.DirProfiles, "hosts"), 0o700); err != nil {
+		t.Fatalf("mkdir profiles: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(target, storage.FileManifest), []byte("{\n  \"version\": 2\n}\n"), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	userProfile := filepath.Join(target, storage.DirProfiles, "hosts", "mine.json")
+	if err := os.WriteFile(userProfile, []byte("{}"), 0o600); err != nil {
+		t.Fatalf("write profile: %v", err)
+	}
+	// 上一轮导入失败，等着重试
+	if err := writeImportState(target, legacy, importStatusPending); err != nil {
+		t.Fatalf("write state: %v", err)
+	}
+
+	// 复制失败（备份已经建立）
+	faulty := storage.NewStore(storage.NewFaultyVolume(storage.NewOSVolume(), storage.Faults{
+		FailCopy: func(string, string) bool { return true },
+	}))
+	if _, issues := importLegacyData(faulty, []string{legacy}, target); len(issues) == 0 {
+		t.Fatal("expected an issue for the failed import")
+	}
+	// 用户的数据还在数据目录里
+	if _, err := os.Stat(userProfile); err != nil {
+		t.Fatalf("user profile lost after the failed import: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(target, storage.FileManifest)); err != nil {
+		t.Fatalf("manifest lost after the failed import: %v", err)
+	}
+}
+
+// #66 review：读不出来的历史目录是可重试的（权限恢复后还能导入），
+// 只是提示不重复刷屏。
+func TestImportLegacyDataRetriesUnreadableDir(t *testing.T) {
+	base := t.TempDir()
+	legacy := filepath.Join(base, "mHost")
+	if err := os.WriteFile(legacy, []byte("not a directory"), 0o600); err != nil {
+		t.Fatalf("write legacy file: %v", err)
+	}
+	target := filepath.Join(base, "mHost-go")
+
+	importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{legacy}, target)
+	state := readImportStates(target)[legacy]
+	if state != importStatusUnreadable {
+		t.Fatalf("import state = %q, want %q", state, importStatusUnreadable)
+	}
+	if importStateTerminal(state) {
+		t.Fatalf("state %q must stay retryable", state)
+	}
+}
+
 // #66 review：用不了的候选不能一直挡着后面的候选（Linux 上
 // ~/.config/mHost 坏了，~/.local/share/mHost 里的数据仍要能导入）。
 func TestImportLegacyDataSkipsUnusableCandidate(t *testing.T) {

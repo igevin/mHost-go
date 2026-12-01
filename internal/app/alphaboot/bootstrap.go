@@ -193,29 +193,35 @@ func importLegacyData(store *storage.Store, legacyDirs []string, target string) 
 	var notices []app.StorageIssue
 	var sources []string
 
+	seen := make(map[string]bool, len(legacyDirs))
 	for _, dir := range legacyDirs {
-		if dir == "" || dir == target {
+		if dir == "" || dir == target || seen[dir] {
 			continue
 		}
-		// 已经处理过的来源不再重复提示，也不再尝试导入。
-		if state, known := states[dir]; known && state != importStatusPending {
+		seen[dir] = true
+		// 已经处理完的来源不再重复提示，也不再尝试导入。
+		if state, known := states[dir]; known && importStateTerminal(state) {
 			continue
 		}
 		if !manifestExists(dir) {
 			files, err := dirHasFiles(dir)
 			if err != nil {
-				// 读不出来的目录：记下来，别每次启动都刷同一句
+				// 读不出来的目录：提示一次，但下次启动仍然重试（权限
+				// 恢复、挂载回来之后数据还是能迁过来）。
+				alreadyWarned := states[dir] == importStatusUnreadable
 				if stateErr := writeImportState(target, dir, importStatusUnreadable); stateErr != nil {
 					notices = append(notices, importIssue(dir, stateErr)[0])
 					continue
 				}
-				notices = append(notices, app.StorageIssue{
-					Code:        "legacy_unreadable",
-					Severity:    app.SeverityWarning,
-					Path:        dir,
-					Message:     fmt.Sprintf("Cannot read %s: %v. Nothing was imported.", dir, err),
-					Recoverable: true,
-				})
+				if !alreadyWarned {
+					notices = append(notices, app.StorageIssue{
+						Code:        "legacy_unreadable",
+						Severity:    app.SeverityWarning,
+						Path:        dir,
+						Message:     fmt.Sprintf("Cannot read %s: %v. Nothing was imported; it will be retried on the next launch.", dir, err),
+						Recoverable: true,
+					})
+				}
 				continue
 			}
 			if !files {
@@ -311,13 +317,13 @@ func importFromSource(store *storage.Store, source, target, state string) (strin
 	}
 	if err := store.CopyEntries(source, tmp, storage.ImportEntries); err != nil {
 		_ = os.RemoveAll(tmp)
-		return "", importFailed(source, target, err)
+		return "", failWithBackup(source, target, backupPath, err)
 	}
 	// 导入的内容必须是自己认得的存储目录：源应用正在写文件时可能
 	// 拷到一半。校验不过就丢掉副本，保留下次重试的机会。
 	if _, err := store.Scan(tmp); err != nil {
 		_ = os.RemoveAll(tmp)
-		return "", importFailed(source, target, fmt.Errorf("the copied data is not a usable storage directory: %w", err))
+		return "", failWithBackup(source, target, backupPath, fmt.Errorf("the copied data is not a usable storage directory: %w", err))
 	}
 	if backupPath == "" {
 		if err := os.RemoveAll(target); err != nil {
@@ -327,20 +333,7 @@ func importFromSource(store *storage.Store, source, target, state string) (strin
 	}
 	if err := os.Rename(tmp, target); err != nil {
 		_ = os.RemoveAll(tmp)
-		if backupPath != "" {
-			// 装回去：不能因为导入失败就把用户的数据留在备份里。
-			// 装不回去时要把备份路径告诉用户，否则数据在哪没人知道。
-			if restoreErr := restoreBackup(backupPath, target); restoreErr != nil {
-				return "", append(importFailed(source, target, err), app.StorageIssue{
-					Code:        "legacy_import_restore_failed",
-					Severity:    app.SeverityWarning,
-					Path:        backupPath,
-					Message:     fmt.Sprintf("Cannot restore %s into %s (%v); your previous data is still in %s.", backupPath, target, restoreErr, backupPath),
-					Recoverable: true,
-				})
-			}
-		}
-		return "", importFailed(source, target, err)
+		return "", failWithBackup(source, target, backupPath, err)
 	}
 	// 导入成功：记下结论，下次启动静默（不再提示「没有导入」）。
 	states[source] = importStatusImported
@@ -382,6 +375,25 @@ func backupDataDir(target string) (string, error) {
 	return backup, nil
 }
 
+// failWithBackup 处理「已经备份过数据目录」之后的失败：把备份装回
+// 数据目录，装不回去时把备份路径写进 issue——用户原来的数据不能
+// 因为一次导入失败就消失得无声无息。
+func failWithBackup(source, target, backupPath string, err error) []app.StorageIssue {
+	if backupPath == "" {
+		return importFailed(source, target, err)
+	}
+	if restoreErr := restoreBackup(backupPath, target); restoreErr != nil {
+		return append(importFailed(source, target, err), app.StorageIssue{
+			Code:        "legacy_import_restore_failed",
+			Severity:    app.SeverityWarning,
+			Path:        backupPath,
+			Message:     fmt.Sprintf("Cannot restore %s into %s (%v); your previous data is still in %s.", backupPath, target, restoreErr, backupPath),
+			Recoverable: true,
+		})
+	}
+	return importFailed(source, target, err)
+}
+
 // restoreBackup 把备份目录挪回数据目录。装不回去时把错误带出去：
 // 用户原来的数据滞留在备份目录里，必须让他知道路径。
 func restoreBackup(backupPath, target string) error {
@@ -406,6 +418,16 @@ const (
 	importStatusRejected   = "rejected"
 	importStatusPending    = "pending"
 )
+
+// importStateTerminal 判断状态是否终态：终态的来源不再重试，也不再
+// 提示。pending（失败待重试）与 unreadable（读不出来）都还可以再试。
+func importStateTerminal(status string) bool {
+	switch status {
+	case importStatusImported, importStatusSkipped, importStatusNotStorage, importStatusRejected:
+		return true
+	}
+	return false
+}
 
 // importStates 是各历史目录的处理结论（来源目录 → 状态）。
 type importStates map[string]string
