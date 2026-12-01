@@ -260,6 +260,11 @@ func importLegacyData(store *storage.Store, legacyDirs []string, target string) 
 // importFromSource 把一个来源目录的数据导入目标目录。来源目录已经
 // 确认是本应用读得懂的存储目录。
 func importFromSource(store *storage.Store, source, target, state string) (string, []app.StorageIssue) {
+	// 导入会替换整个数据目录：先记住各来源目录已有的结论（备份会
+	// 把数据目录改名走，那时就读不到了），替换后合并写回，否则别的
+	// 候选的「已提示过」会被一起删掉，提示就会每次启动都刷一遍。
+	states := readImportStates(target)
+
 	// 目标目录里已经有数据：不覆盖用户现有数据。上一次导入失败待
 	// 重试时例外——但那时也要先把旧数据挪到备份目录，绝不直接删掉
 	// 用户自己的 profile。
@@ -283,11 +288,6 @@ func importFromSource(store *storage.Store, source, target, state string) (strin
 		}
 		backupPath = backup
 	}
-
-	// 导入会替换整个数据目录：先记住各来源目录已有的结论，替换后
-	// 合并写回，否则别的候选的「已提示过」会被一起删掉，提示就会
-	// 每次启动都刷一遍。
-	states := readImportStates(target)
 
 	// 先复制到临时目录，再改名到位：中途被杀不会留下半个数据目录
 	// （半个目录里有 manifest，下一次启动就不会再导入了）。
@@ -316,8 +316,17 @@ func importFromSource(store *storage.Store, source, target, state string) (strin
 	if err := os.Rename(tmp, target); err != nil {
 		_ = os.RemoveAll(tmp)
 		if backupPath != "" {
-			// 装回去：不能因为导入失败就把用户的数据留在备份里
-			_ = os.Rename(backupPath, target)
+			// 装回去：不能因为导入失败就把用户的数据留在备份里。
+			// 装不回去时要把备份路径告诉用户，否则数据在哪没人知道。
+			if restoreErr := restoreBackup(backupPath, target); restoreErr != nil {
+				return "", append(importFailed(source, target, err), app.StorageIssue{
+					Code:        "legacy_import_restore_failed",
+					Severity:    app.SeverityWarning,
+					Path:        backupPath,
+					Message:     fmt.Sprintf("Cannot restore %s into %s (%v); your previous data is still in %s.", backupPath, target, restoreErr, backupPath),
+					Recoverable: true,
+				})
+			}
 		}
 		return "", importFailed(source, target, err)
 	}
@@ -359,6 +368,12 @@ func backupDataDir(target string) (string, error) {
 		return "", err
 	}
 	return backup, nil
+}
+
+// restoreBackup 把备份目录挪回数据目录。装不回去时把错误带出去：
+// 用户原来的数据滞留在备份目录里，必须让他知道路径。
+func restoreBackup(backupPath, target string) error {
+	return os.Rename(backupPath, target)
 }
 
 // importTempSuffix 是导入过程中的临时目录后缀。

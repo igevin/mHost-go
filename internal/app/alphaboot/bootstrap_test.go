@@ -650,6 +650,77 @@ func TestImportLegacyDataKeepsOtherSourceStates(t *testing.T) {
 	}
 }
 
+// #66 review：备份路径上各来源的结论不能丢（备份会把数据目录改名
+// 走，那时状态就读不到了）。
+func TestImportLegacyDataKeepsStatesWhenBackingUp(t *testing.T) {
+	base := t.TempDir()
+	broken := filepath.Join(base, "mHost")
+	if err := os.MkdirAll(broken, 0o700); err != nil {
+		t.Fatalf("mkdir broken: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(broken, storage.FileManifest), []byte("{\n  \"version\": 3\n}\n"), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	good := filepath.Join(base, "mHost-data")
+	copyFixtureInto(t, "v2-full", good)
+	target := filepath.Join(base, "mHost-go")
+
+	// 第一轮：坏候选被判终态，好候选导入失败（模拟复制失败）
+	faulty := storage.NewStore(storage.NewFaultyVolume(storage.NewOSVolume(), storage.Faults{
+		FailCopy: func(string, string) bool { return true },
+	}))
+	if _, issues := importLegacyData(faulty, []string{broken, good}, target); len(issues) == 0 {
+		t.Fatal("expected issues from the failed import")
+	}
+	if got := readImportStates(target)[broken]; got != importStatusRejected {
+		t.Fatalf("state = %q, want %q", got, importStatusRejected)
+	}
+	if got := readImportStates(target)[good]; got != importStatusPending {
+		t.Fatalf("state = %q, want %q", got, importStatusPending)
+	}
+
+	// 第二轮：好候选重试成功（此时目标目录里已有数据 → 走备份路径）
+	// 失败那轮之后应用照常启动，在数据目录里写了 manifest 与 profile
+	if err := os.WriteFile(filepath.Join(target, storage.FileManifest), []byte("{\n  \"version\": 2\n}\n"), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	profileDir := filepath.Join(target, storage.DirProfiles, "hosts")
+	if err := os.MkdirAll(profileDir, 0o700); err != nil {
+		t.Fatalf("mkdir profiles: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(profileDir, "mine.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatalf("write profile: %v", err)
+	}
+	if _, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{broken, good}, target); len(issues) == 0 {
+		t.Fatal("expected a backup notice")
+	}
+	// 坏候选的结论没丢
+	if got := readImportStates(target)[broken]; got != importStatusRejected {
+		t.Fatalf("state = %q, want %q", got, importStatusRejected)
+	}
+}
+
+// 备份装不回去时必须把备份路径告诉用户，否则数据在哪没人知道。
+func TestRestoreBackupReportsFailure(t *testing.T) {
+	base := t.TempDir()
+	backup := filepath.Join(base, "data.backup-20260101-000000")
+	if err := os.MkdirAll(backup, 0o700); err != nil {
+		t.Fatalf("mkdir backup: %v", err)
+	}
+	target := filepath.Join(base, "data")
+	// 目标位置被文件占着，目录挪不回去
+	if err := os.WriteFile(target, []byte("occupied"), 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+
+	if err := restoreBackup(backup, target); err == nil {
+		t.Fatal("expected an error when the backup cannot be restored")
+	}
+	if _, err := os.Stat(filepath.Join(backup, "keep")); err == nil {
+		t.Fatal("backup should stay in place when the restore fails")
+	}
+}
+
 // #66 review：用不了的候选不能一直挡着后面的候选（Linux 上
 // ~/.config/mHost 坏了，~/.local/share/mHost 里的数据仍要能导入）。
 func TestImportLegacyDataSkipsUnusableCandidate(t *testing.T) {
