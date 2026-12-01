@@ -598,6 +598,58 @@ func TestImportLegacyDataCopiesOnlyKnownEntries(t *testing.T) {
 	}
 }
 
+// #66 review：导入会替换整个数据目录，别把别的来源目录已有的
+// 结论一起删掉——否则它们的提示每次启动都会重来一遍。
+func TestImportLegacyDataKeepsOtherSourceStates(t *testing.T) {
+	base := t.TempDir()
+	broken := filepath.Join(base, "mHost")
+	if err := os.MkdirAll(broken, 0o700); err != nil {
+		t.Fatalf("mkdir broken: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(broken, storage.FileManifest), []byte("{\n  \"version\": 3\n}\n"), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	good := filepath.Join(base, "mHost-data")
+	copyFixtureInto(t, "v2-full", good)
+	target := filepath.Join(base, "mHost-go")
+
+	// 第一次启动：坏候选被判为终态（提示一次），好候选导入成功
+	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{broken, good}, target)
+	if imported != good {
+		t.Fatalf("imported = %q, want %q", imported, good)
+	}
+	found := false
+	for _, issue := range issues {
+		if issue.Code == "legacy_unusable" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("issues = %v, want a notice about the unusable candidate", issues)
+	}
+	if got := readImportStates(target)[broken]; got != importStatusRejected {
+		t.Fatalf("state = %q, want %q", got, importStatusRejected)
+	}
+
+	// 第二次启动：坏候选已经被记为终态，不再提示
+	imported, issues = importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{broken, good}, target)
+	if imported != "" {
+		t.Fatalf("imported = %q, want empty on the second launch", imported)
+	}
+	for _, issue := range issues {
+		if issue.Code == "legacy_unusable" {
+			t.Fatalf("unusable candidate warned again: %v", issue)
+		}
+	}
+	// 坏候选的结论没被替换数据目录的动作抹掉
+	if got := readImportStates(target)[broken]; got != importStatusRejected {
+		t.Fatalf("state = %q, want %q", got, importStatusRejected)
+	}
+	if got := readImportStates(target)[good]; got != importStatusImported {
+		t.Fatalf("state = %q, want %q", got, importStatusImported)
+	}
+}
+
 // #66 review：用不了的候选不能一直挡着后面的候选（Linux 上
 // ~/.config/mHost 坏了，~/.local/share/mHost 里的数据仍要能导入）。
 func TestImportLegacyDataSkipsUnusableCandidate(t *testing.T) {

@@ -184,6 +184,10 @@ func importLegacyData(store *storage.Store, legacyDirs []string, target string) 
 	if target == "" {
 		return "", nil
 	}
+	// 清掉上次中断留下的临时目录（里面是一份历史数据的副本，留着
+	// 既占地方又不容易被用户发现）。
+	_ = os.RemoveAll(target + importTempSuffix)
+
 	states := readImportStates(target)
 	var notices []app.StorageIssue
 	var sources []string
@@ -280,6 +284,11 @@ func importFromSource(store *storage.Store, source, target, state string) (strin
 		backupPath = backup
 	}
 
+	// 导入会替换整个数据目录：先记住各来源目录已有的结论，替换后
+	// 合并写回，否则别的候选的「已提示过」会被一起删掉，提示就会
+	// 每次启动都刷一遍。
+	states := readImportStates(target)
+
 	// 先复制到临时目录，再改名到位：中途被杀不会留下半个数据目录
 	// （半个目录里有 manifest，下一次启动就不会再导入了）。
 	// 只搬本应用认识的条目：来源目录里的备份目录（索引格式未必
@@ -313,7 +322,8 @@ func importFromSource(store *storage.Store, source, target, state string) (strin
 		return "", importFailed(source, target, err)
 	}
 	// 导入成功：记下结论，下次启动静默（不再提示「没有导入」）。
-	if err := writeImportState(target, source, importStatusImported); err != nil {
+	states[source] = importStatusImported
+	if err := writeImportStates(target, states); err != nil {
 		return source, importIssue(source, err)
 	}
 	if backupPath != "" {
@@ -391,11 +401,16 @@ func readImportStates(target string) importStates {
 // writeImportState 记录某个来源目录的处理结论（失败不致命：状态文件
 // 只是提示与重试的依据，丢了最坏是重复提示一次）。
 func writeImportState(target, source, status string) error {
+	states := readImportStates(target)
+	states[source] = status
+	return writeImportStates(target, states)
+}
+
+// writeImportStates 写入各来源目录的处理结论。
+func writeImportStates(target string, states importStates) error {
 	if err := os.MkdirAll(target, 0o700); err != nil {
 		return err
 	}
-	states := readImportStates(target)
-	states[source] = status
 	data, err := json.Marshal(states)
 	if err != nil {
 		return err
