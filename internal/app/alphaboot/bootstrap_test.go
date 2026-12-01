@@ -380,7 +380,7 @@ func TestImportLegacyDataKeepsTargetIntactOnFailure(t *testing.T) {
 }
 
 // #66 review：共享目录里有文件但不是存储目录时，必须让用户看见，
-// 否则他只会以为数据丢了。
+// 否则他只会以为数据丢了；提示只出现一次，不在每次启动时刷屏。
 func TestImportLegacyDataReportsNonStorageDir(t *testing.T) {
 	base := t.TempDir()
 	legacy := filepath.Join(base, "mHost")
@@ -401,6 +401,38 @@ func TestImportLegacyDataReportsNonStorageDir(t *testing.T) {
 	}
 	if issues[0].Code != "legacy_not_storage" {
 		t.Fatalf("issue code = %q", issues[0].Code)
+	}
+
+	// 第二次不再提示
+	_, issues = importLegacyData(storage.NewStore(storage.NewOSVolume()), legacy, target)
+	if len(issues) != 0 {
+		t.Fatalf("issues = %v, want none on the second launch", issues)
+	}
+}
+
+// #66 review：导入成功之后，下一次启动不能再提示「没有导入」——
+// 用户明明已经导入过了，横幅说没导入是错的。
+func TestImportLegacyDataStaysSilentAfterSuccessfulImport(t *testing.T) {
+	base := t.TempDir()
+	legacy := filepath.Join(base, "mHost")
+	copyFixtureInto(t, "v1-full", legacy)
+	target := filepath.Join(base, "mHost-go")
+
+	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), legacy, target)
+	if imported != legacy {
+		t.Fatalf("imported = %q, want %q", imported, legacy)
+	}
+	if len(issues) != 0 {
+		t.Fatalf("issues = %v", issues)
+	}
+
+	// 第二次启动：既不重复导入，也不提示「没有导入」
+	imported, issues = importLegacyData(storage.NewStore(storage.NewOSVolume()), legacy, target)
+	if imported != "" {
+		t.Fatalf("imported = %q, want empty on the second launch", imported)
+	}
+	if len(issues) != 0 {
+		t.Fatalf("issues = %v, want none on the second launch", issues)
 	}
 }
 

@@ -181,12 +181,21 @@ func importLegacyData(store *storage.Store, legacy, target string) (string, []ap
 	if legacy == "" || target == "" || legacy == target {
 		return "", nil
 	}
-	// 源目录里没有 manifest 就不是存储目录：里面可能躺着用户的
+	state, hasState := readImportState(target)
+	handled := hasState && state.Source == legacy
+
+	// 共享目录里没有 manifest 就不是存储目录：里面可能躺着用户的
 	// profiles，但布局对不上。这种情况必须让用户看见，否则他只会
-	// 以为数据丢了。
-	if _, err := os.Stat(filepath.Join(legacy, storage.FileManifest)); err != nil {
+	// 以为数据丢了。提示一次即可，不在每次启动时刷屏。
+	if !manifestExists(legacy) {
 		if dirEmptyOrMissing(legacy) {
 			return "", nil
+		}
+		if handled && state.Status == importStatusNotStorage {
+			return "", nil
+		}
+		if err := writeImportState(target, legacy, importStatusNotStorage); err != nil {
+			return "", importIssue(legacy, err)
 		}
 		return "", []app.StorageIssue{{
 			Code:        "legacy_not_storage",
@@ -197,21 +206,17 @@ func importLegacyData(store *storage.Store, legacy, target string) (string, []ap
 		}}
 	}
 
-	state, hasState := readImportState(target)
-	if hasState && state.Source == legacy {
+	// 这个共享目录已经处理过了：不再重复提示，也不再重复导入。
+	if handled {
 		switch state.Status {
-		case importStatusImported:
-			// 已经导入过：不再重复提示，也不再重复导入。
-			return "", nil
-		case importStatusSkipped:
-			// 上一轮因为目标目录已有数据而跳过，提示过一次即可。
+		case importStatusImported, importStatusSkipped:
 			return "", nil
 		}
 	}
 
 	// 目标目录里已经有数据：不覆盖用户现有数据（除非上一次导入
 	// 失败待重试）。
-	if !dirEmptyOrMissing(target) && !(hasState && state.Status == importStatusPending) {
+	if dirHasUserData(target) && !(handled && state.Status == importStatusPending) {
 		if err := writeImportState(target, legacy, importStatusSkipped); err != nil {
 			return "", importIssue(legacy, err)
 		}
@@ -249,8 +254,10 @@ func importLegacyData(store *storage.Store, legacy, target string) (string, []ap
 		_ = os.RemoveAll(tmp)
 		return "", importFailed(legacy, target, err)
 	}
-	// 导入成功：状态文件随目录一起换掉（副本里没有它）。
-	_ = os.Remove(filepath.Join(target, importStateFile))
+	// 导入成功：记下结论，下次启动静默（不再提示「没有导入」）。
+	if err := writeImportState(target, legacy, importStatusImported); err != nil {
+		return legacy, importIssue(legacy, err)
+	}
 	return legacy, nil
 }
 
@@ -259,14 +266,16 @@ const importTempSuffix = ".importing"
 
 // importStateFile 记录共享目录的处理结论，放在数据目录里（点开头，
 // 不参与存储扫描）。有了它，「已经导入过」「因为目标已有数据而
-// 跳过」「失败待重试」三种状态才能跨启动保留。
+// 跳过」「不是存储目录」「失败待重试」四种状态才能跨启动保留，
+// 一次性提示才不会变成每次启动都刷屏。
 const importStateFile = ".import-state"
 
 // 导入状态取值。
 const (
-	importStatusImported = "imported"
-	importStatusSkipped  = "skipped"
-	importStatusPending  = "pending"
+	importStatusImported   = "imported"
+	importStatusSkipped    = "skipped"
+	importStatusNotStorage = "not_storage"
+	importStatusPending    = "pending"
 )
 
 // importState 是共享目录的处理结论。
@@ -333,6 +342,28 @@ func dirEmptyOrMissing(dir string) bool {
 		return os.IsNotExist(err)
 	}
 	return len(entries) == 0
+}
+
+// dirHasUserData 判断目录里有没有用户数据。本应用自己的状态文件
+// 不算用户数据：它只记录「共享目录处理到哪一步了」。
+func dirHasUserData(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.Name() == importStateFile {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// manifestExists 判断目录里有没有 manifest.json（是存储目录的标志）。
+func manifestExists(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, storage.FileManifest))
+	return err == nil
 }
 
 func boolPtr(v bool) *bool { return &v }
