@@ -357,8 +357,13 @@ func TestImportLegacyDataKeepsTargetIntactOnFailure(t *testing.T) {
 	if _, issues := importLegacyData(faulty, legacy, target); len(issues) == 0 {
 		t.Fatal("expected an issue when the import fails")
 	}
-	if !dirEmptyOrMissing(target) {
-		t.Fatalf("failed import left data in %s", target)
+	// 失败的导入不能把数据留在数据目录里（只留重试状态）
+	if _, err := os.Stat(filepath.Join(target, storage.FileManifest)); err == nil {
+		t.Fatal("failed import left a manifest in the data directory")
+	}
+	state, ok := readImportState(target)
+	if !ok || state.Status != importStatusPending {
+		t.Fatalf("import state = %+v ok=%v", state, ok)
 	}
 
 	// 下一次启动（复制正常）仍能导入成功
@@ -371,5 +376,93 @@ func TestImportLegacyDataKeepsTargetIntactOnFailure(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(target, storage.FileManifest)); err != nil {
 		t.Fatalf("manifest missing after retry: %v", err)
+	}
+}
+
+// #66 review：共享目录里有文件但不是存储目录时，必须让用户看见，
+// 否则他只会以为数据丢了。
+func TestImportLegacyDataReportsNonStorageDir(t *testing.T) {
+	base := t.TempDir()
+	legacy := filepath.Join(base, "mHost")
+	if err := os.MkdirAll(legacy, 0o700); err != nil {
+		t.Fatalf("mkdir legacy: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(legacy, "profiles.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatalf("write profiles: %v", err)
+	}
+	target := filepath.Join(base, "mHost-go")
+
+	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), legacy, target)
+	if imported != "" {
+		t.Fatalf("imported = %q, want empty", imported)
+	}
+	if len(issues) == 0 {
+		t.Fatal("expected an issue when the legacy directory is not a storage directory")
+	}
+	if issues[0].Code != "legacy_not_storage" {
+		t.Fatalf("issue code = %q", issues[0].Code)
+	}
+}
+
+// #66 review：共享目录有数据、但自己的目录已经有数据时，跳过要
+// 可见；提示只出现一次，不在每次启动时刷屏。
+func TestImportLegacyDataReportsSkipOnce(t *testing.T) {
+	base := t.TempDir()
+	legacy := filepath.Join(base, "mHost")
+	copyFixtureInto(t, "v1-full", legacy)
+	target := filepath.Join(base, "mHost-go")
+	copyFixtureInto(t, "v2-full", target)
+
+	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), legacy, target)
+	if imported != "" {
+		t.Fatalf("imported = %q, want empty", imported)
+	}
+	if len(issues) == 0 {
+		t.Fatal("expected an issue when the import is skipped")
+	}
+	if issues[0].Code != "legacy_import_skipped" {
+		t.Fatalf("issue code = %q", issues[0].Code)
+	}
+
+	// 第二次不再提示
+	_, issues = importLegacyData(storage.NewStore(storage.NewOSVolume()), legacy, target)
+	if len(issues) != 0 {
+		t.Fatalf("issues = %v, want none on the second launch", issues)
+	}
+}
+
+// #66 review：拷过来的数据不是自己认得的存储目录时，不能把它
+// 留在数据目录里（否则用户只能手动删目录才能恢复），下次启动要
+// 能重试。
+func TestImportLegacyDataRejectsUnusableCopy(t *testing.T) {
+	base := t.TempDir()
+	legacy := filepath.Join(base, "mHost")
+	if err := os.MkdirAll(legacy, 0o700); err != nil {
+		t.Fatalf("mkdir legacy: %v", err)
+	}
+	// manifest 在，但版本不是本应用支持的（v1/v2）
+	if err := os.WriteFile(filepath.Join(legacy, storage.FileManifest), []byte("{\n  \"version\": 3\n}\n"), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	target := filepath.Join(base, "mHost-go")
+
+	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), legacy, target)
+	if imported != "" {
+		t.Fatalf("imported = %q, want empty", imported)
+	}
+	if len(issues) == 0 {
+		t.Fatal("expected an issue when the copied data is not usable")
+	}
+	if issues[0].Code != "legacy_import_failed" {
+		t.Fatalf("issue code = %q", issues[0].Code)
+	}
+	if _, err := os.Stat(filepath.Join(target, storage.FileManifest)); err == nil {
+		t.Fatal("unusable copy must not stay in the data directory")
+	}
+
+	// 下次启动仍然会尝试导入（状态是 pending）
+	state, ok := readImportState(target)
+	if !ok || state.Status != importStatusPending {
+		t.Fatalf("import state = %+v ok=%v", state, ok)
 	}
 }

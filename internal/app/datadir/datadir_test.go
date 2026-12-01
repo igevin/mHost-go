@@ -30,7 +30,11 @@ func TestDefaultUsesAppOwnDirectory(t *testing.T) {
 	if want := filepath.Join(base, "mHost-go"); got != want {
 		t.Fatalf("default = %q, want %q", got, want)
 	}
-	if got == LegacyDirName {
+	legacy, err := Legacy()
+	if err != nil {
+		t.Fatalf("legacy: %v", err)
+	}
+	if got == legacy {
 		t.Fatal("default directory must not be the legacy shared directory")
 	}
 }

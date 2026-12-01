@@ -174,43 +174,146 @@ func Prepare(ctx context.Context, opts Options) (*Result, error) {
 // （#66）。只复制，不移动、不删除：源项目 mHost 还在用那个目录，
 // 删掉它等于删掉别人的数据。
 //
-// 复制成功返回来源目录；没有可导入的数据时返回空串与空 issue；
-// 复制失败返回 warning issue（数据仍在源目录里，不会丢）。
+// 复制成功返回来源目录；没有可导入的数据时返回空串；跳过或失败时
+// 返回一条可见的 warning issue（用户不该在毫无提示的情况下看到
+// 一个空的 profile 列表）。
 func importLegacyData(store *storage.Store, legacy, target string) (string, []app.StorageIssue) {
 	if legacy == "" || target == "" || legacy == target {
 		return "", nil
 	}
-	// 源目录里没有 manifest 就不是存储目录，没什么可导入的
+	// 源目录里没有 manifest 就不是存储目录：里面可能躺着用户的
+	// profiles，但布局对不上。这种情况必须让用户看见，否则他只会
+	// 以为数据丢了。
 	if _, err := os.Stat(filepath.Join(legacy, storage.FileManifest)); err != nil {
-		return "", nil
+		if dirEmptyOrMissing(legacy) {
+			return "", nil
+		}
+		return "", []app.StorageIssue{{
+			Code:        "legacy_not_storage",
+			Severity:    app.SeverityWarning,
+			Path:        legacy,
+			Message:     fmt.Sprintf("Found files in %s but no manifest.json; nothing was imported. This app stores its data in %s.", legacy, target),
+			Recoverable: true,
+		}}
 	}
-	// 目标目录里已经有东西：不覆盖用户现有数据
-	if !dirEmptyOrMissing(target) {
-		return "", nil
+
+	state, hasState := readImportState(target)
+	if hasState && state.Source == legacy {
+		switch state.Status {
+		case importStatusImported:
+			// 已经导入过：不再重复提示，也不再重复导入。
+			return "", nil
+		case importStatusSkipped:
+			// 上一轮因为目标目录已有数据而跳过，提示过一次即可。
+			return "", nil
+		}
 	}
+
+	// 目标目录里已经有数据：不覆盖用户现有数据（除非上一次导入
+	// 失败待重试）。
+	if !dirEmptyOrMissing(target) && !(hasState && state.Status == importStatusPending) {
+		if err := writeImportState(target, legacy, importStatusSkipped); err != nil {
+			return "", importIssue(legacy, err)
+		}
+		return "", []app.StorageIssue{{
+			Code:        "legacy_import_skipped",
+			Severity:    app.SeverityWarning,
+			Path:        legacy,
+			Message:     fmt.Sprintf("Found existing data in %s, but it was not imported: %s already contains data. Both directories stay untouched.", legacy, target),
+			Recoverable: true,
+		}}
+	}
+
 	// 先复制到临时目录，再改名到位：中途被杀不会留下半个数据目录
 	// （半个目录里有 manifest，下一次启动就不会再导入了）。
 	tmp := target + importTempSuffix
 	if err := os.RemoveAll(tmp); err != nil {
-		return "", importIssue(legacy, err)
+		return "", importFailed(legacy, target, err)
 	}
 	if err := store.CopyTree(legacy, tmp); err != nil {
 		_ = os.RemoveAll(tmp)
-		return "", importIssue(legacy, err)
+		return "", importFailed(legacy, target, err)
 	}
-	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+	// 导入的内容必须是自己认得的存储目录：源应用正在写文件时可能
+	// 拷到一半，manifest 也可能不是本应用支持的版本。校验不过就
+	// 丢掉副本，保留下次重试的机会。
+	if _, err := store.Scan(tmp); err != nil {
 		_ = os.RemoveAll(tmp)
-		return "", importIssue(legacy, err)
+		return "", importFailed(legacy, target, fmt.Errorf("the copied data is not a usable storage directory: %w", err))
+	}
+	if err := os.RemoveAll(target); err != nil {
+		_ = os.RemoveAll(tmp)
+		return "", importFailed(legacy, target, err)
 	}
 	if err := os.Rename(tmp, target); err != nil {
 		_ = os.RemoveAll(tmp)
-		return "", importIssue(legacy, err)
+		return "", importFailed(legacy, target, err)
 	}
+	// 导入成功：状态文件随目录一起换掉（副本里没有它）。
+	_ = os.Remove(filepath.Join(target, importStateFile))
 	return legacy, nil
 }
 
 // importTempSuffix 是导入过程中的临时目录后缀。
 const importTempSuffix = ".importing"
+
+// importStateFile 记录共享目录的处理结论，放在数据目录里（点开头，
+// 不参与存储扫描）。有了它，「已经导入过」「因为目标已有数据而
+// 跳过」「失败待重试」三种状态才能跨启动保留。
+const importStateFile = ".import-state"
+
+// 导入状态取值。
+const (
+	importStatusImported = "imported"
+	importStatusSkipped  = "skipped"
+	importStatusPending  = "pending"
+)
+
+// importState 是共享目录的处理结论。
+type importState struct {
+	Source string `json:"source"`
+	Status string `json:"status"`
+}
+
+// readImportState 读取导入状态；没有状态文件时返回 false。
+func readImportState(target string) (importState, bool) {
+	data, err := os.ReadFile(filepath.Join(target, importStateFile))
+	if err != nil {
+		return importState{}, false
+	}
+	var state importState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return importState{}, false
+	}
+	return state, true
+}
+
+// writeImportState 记录导入状态（失败不致命：状态文件只是提示与
+// 重试的依据，丢了最坏是重复提示一次）。
+func writeImportState(target, source, status string) error {
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		return err
+	}
+	data, err := json.Marshal(importState{Source: source, Status: status})
+	if err != nil {
+		return err
+	}
+	return storage.NewOSVolume().WriteAtomic(filepath.Join(target, importStateFile), data, storage.FilePerm)
+}
+
+// importFailed 标记「失败待重试」，并返回可见的 warning issue。
+func importFailed(legacy, target string, err error) []app.StorageIssue {
+	if stateErr := writeImportState(target, legacy, importStatusPending); stateErr != nil {
+		err = fmt.Errorf("%w (also cannot record the retry state: %v)", err, stateErr)
+	}
+	return []app.StorageIssue{{
+		Code:        "legacy_import_failed",
+		Severity:    app.SeverityWarning,
+		Path:        legacy,
+		Message:     fmt.Sprintf("Cannot import existing data from %s: %v. The data is still there; it will be imported on the next launch.", legacy, err),
+		Recoverable: true,
+	}}
+}
 
 // importIssue 把导入失败包装成可见的 warning issue。
 func importIssue(legacy string, err error) []app.StorageIssue {
