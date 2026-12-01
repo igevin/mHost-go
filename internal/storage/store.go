@@ -25,6 +25,17 @@ const (
 	FileBackupIndex   = "backups/index.json"
 )
 
+// ImportEntries 是导入历史数据时搬运的条目：只有本应用认识的数据
+// 文件与目录。备份目录（backups/、apply-backups/）不在其中——它们的
+// 索引格式与来源应用不一定一致，搬进工作副本会让后续写入解码失败。
+var ImportEntries = []string{
+	FileManifest,
+	DirProfiles,
+	DirSnapshots,
+	FileAdBlock,
+	FileSettings,
+}
+
 // Issue code 常量，供扫描与写入路径共用，服务层原样映射到 UI。
 const (
 	CodeInvalidJSON    = "invalid_json"
@@ -292,6 +303,16 @@ func (s *Store) scanSettings(root string, result *ScanResult) {
 // CopyTree 把 src 目录树完整复制到 dst（dst 必须不存在或为空），
 // 目录 0700、文件 0600，保持相对结构。返回前校验 src 仍是目录。
 func (s *Store) CopyTree(src, dst string) error {
+	return s.CopyEntries(src, dst, nil)
+}
+
+// CopyEntries 把 src 目录树里列出的条目复制到 dst（dst 必须不存在或
+// 为空）；entries 为 nil 表示整棵树。目录 0700、文件 0600。
+//
+// 只复制列出的条目：来源目录里本应用不认识的目录（备份目录、缓存
+// 等）留在原地，不搬进工作副本——它们的索引格式可能与本应用不兼容，
+// 搬进来会让后续写入解码失败。
+func (s *Store) CopyEntries(src, dst string, entries []string) error {
 	srcInfo, err := os.Stat(src)
 	if err != nil {
 		return fmt.Errorf("stat copy source: %w", err)
@@ -299,11 +320,45 @@ func (s *Store) CopyTree(src, dst string) error {
 	if !srcInfo.IsDir() {
 		return fmt.Errorf("copy source %q is not a directory", src)
 	}
-	if entries, err := os.ReadDir(dst); err == nil && len(entries) > 0 {
+	if existing, err := os.ReadDir(dst); err == nil && len(existing) > 0 {
 		return fmt.Errorf("destination %q is not empty", dst)
 	} else if err != nil && !IsNotExist(err) {
 		return fmt.Errorf("read destination %q: %w", dst, err)
 	}
+	if entries == nil {
+		return s.copyTree(src, dst)
+	}
+	for _, name := range entries {
+		from := filepath.Join(src, name)
+		info, err := os.Stat(from)
+		if err != nil {
+			if IsNotExist(err) {
+				// 来源目录没有这一项：跳过，不算错误
+				continue
+			}
+			return fmt.Errorf("stat %s: %w", name, err)
+		}
+		to := filepath.Join(dst, name)
+		if info.IsDir() {
+			if err := s.copyTree(from, to); err != nil {
+				return err
+			}
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			// 符号链接等非普通文件不复制，避免把逃逸链接带进工作副本。
+			continue
+		}
+		if err := s.vol.Copy(to, from, FilePerm); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// copyTree 把 src 目录树复制到 dst（目录 0700、文件 0600，符号链接
+// 等非普通文件不复制）。
+func (s *Store) copyTree(src, dst string) error {
 	return filepath.WalkDir(src, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr

@@ -148,6 +148,60 @@ func TestCopyTreeRejectsNonEmptyDestination(t *testing.T) {
 	}
 }
 
+// CopyEntries 只搬列出的条目：来源目录里本应用不认识的目录留在原地。
+func TestCopyEntriesCopiesOnlyListedEntries(t *testing.T) {
+	store := newTestStore()
+	src := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(src, DirProfiles, string(ModeHosts)), DirPerm); err != nil {
+		t.Fatal(err)
+	}
+	profile := filepath.Join(src, DirProfiles, string(ModeHosts), "a.json")
+	if err := os.WriteFile(profile, []byte(`{"id":"a","name":"a","rules":[]}`), FilePerm); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, FileManifest), []byte(`{"version":2}`), FilePerm); err != nil {
+		t.Fatal(err)
+	}
+	// 不在白名单里的目录
+	if err := os.MkdirAll(filepath.Join(src, DirBackups), DirPerm); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, DirBackups, "index.json"), []byte(`{"legacy":true}`), FilePerm); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "work")
+
+	if err := store.CopyEntries(src, dst, []string{FileManifest, DirProfiles}); err != nil {
+		t.Fatalf("copy entries: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, FileManifest)); err != nil {
+		t.Fatalf("manifest missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, DirProfiles, string(ModeHosts), "a.json")); err != nil {
+		t.Fatalf("profile missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, DirBackups)); err == nil {
+		t.Fatal("backups must not be copied when it is not listed")
+	}
+}
+
+// 白名单里的条目在来源目录中不存在时不算错误。
+func TestCopyEntriesSkipsMissingEntries(t *testing.T) {
+	store := newTestStore()
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, FileManifest), []byte(`{"version":2}`), FilePerm); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "work")
+
+	if err := store.CopyEntries(src, dst, ImportEntries); err != nil {
+		t.Fatalf("copy entries: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, FileManifest)); err != nil {
+		t.Fatalf("manifest missing: %v", err)
+	}
+}
+
 func TestValidateDestinationBoundaries(t *testing.T) {
 	base := t.TempDir()
 	source := filepath.Join(base, "source")
