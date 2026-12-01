@@ -20,6 +20,8 @@ import (
 //   - MHOST_WORKBENCH=storage：Storage Workbench（迁移/验证工具台）
 //   - MHOST_WORKBENCH=hosts：Hosts Rewrite Workbench（内存 Demo，不写 /etc/hosts）
 //   - MHOST_DATA_DIR / MHOST_HOSTS_PATH：覆盖数据目录与系统 hosts 路径（测试/开发）
+//   - MHOST_LEGACY_DATA_DIR：覆盖历史共享目录（默认 os.UserConfigDir()/mHost，
+//     首次启动时把里面的数据复制到本应用自己的目录）
 func main() {
 	mygo.App.SetName(appname.Name)
 	mygo.App.SetVersion(version.Version)
@@ -34,8 +36,9 @@ func main() {
 		model = hosts
 	default:
 		boot, err := alphaboot.Prepare(context.Background(), alphaboot.Options{
-			DataDir:   os.Getenv("MHOST_DATA_DIR"),
-			HostsPath: os.Getenv("MHOST_HOSTS_PATH"),
+			DataDir:       os.Getenv("MHOST_DATA_DIR"),
+			LegacyDataDir: os.Getenv("MHOST_LEGACY_DATA_DIR"),
+			HostsPath:     os.Getenv("MHOST_HOSTS_PATH"),
 		})
 		if err != nil {
 			// 启动失败给用户可见窗口（GUI 下 stderr 不可见），

@@ -6,11 +6,13 @@ package alphaboot
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
 	app "github.com/igevin/mHost-go/internal/app"
+	"github.com/igevin/mHost-go/internal/app/datadir"
 	"github.com/igevin/mHost-go/internal/app/hostssvc"
 	"github.com/igevin/mHost-go/internal/app/version"
 	"github.com/igevin/mHost-go/internal/storage"
@@ -26,11 +28,17 @@ type Result struct {
 	Service   *hostssvc.Service  // 真实 HostsService
 	Migration *app.WriteReceipt  // 非 nil 表示本次启动完成了 v1→v2 迁移
 	Issues    []app.StorageIssue // 扫描/迁移产生的 informational issue
+	// ImportedFrom 非空表示本次启动把该目录里的历史数据复制到了
+	// 自己的数据目录（#66：一次性导入历史共享目录）。
+	ImportedFrom string
 }
 
 // Options 覆盖启动默认值（测试注入临时目录与 hosts 文件）。
 type Options struct {
-	DataDir       string // 默认 os.UserConfigDir()/mHost
+	DataDir string // 默认 os.UserConfigDir()/mHost-go
+	// LegacyDataDir 是历史共享目录（默认 os.UserConfigDir()/mHost）。
+	// 只在用默认数据目录时做一次性导入，源目录只读、不写。
+	LegacyDataDir string
 	HostsPath     string // 默认 /etc/hosts；MHOST_HOSTS_PATH 环境变量优先
 	SkipMigration bool
 }
@@ -47,11 +55,11 @@ const defaultProfileName = "默认"
 func Prepare(ctx context.Context, opts Options) (*Result, error) {
 	dataDir := opts.DataDir
 	if dataDir == "" {
-		base, err := os.UserConfigDir()
+		base, err := datadir.Default()
 		if err != nil {
 			return nil, &app.UIError{Kind: app.ErrorInvalidPath, Message: "Cannot locate the user config directory", Cause: err}
 		}
-		dataDir = filepath.Join(base, "mHost")
+		dataDir = base
 	}
 	hostsPath := opts.HostsPath
 	if hostsPath == "" {
@@ -65,11 +73,26 @@ func Prepare(ctx context.Context, opts Options) (*Result, error) {
 		return nil, &app.UIError{Kind: app.ErrorPermission, Message: "Cannot create the data directory", Path: dataDir, Cause: err}
 	}
 
-	storageService := storage.NewService()
 	var migration *app.WriteReceipt
 	var issues []app.StorageIssue
+	var importedFrom string
 
 	if !opts.SkipMigration {
+		// #66：只在使用默认数据目录时导入一次历史共享目录的数据。
+		// 显式指定 MHOST_DATA_DIR 的用户不需要这份导入。
+		if opts.DataDir == "" {
+			legacyDir := opts.LegacyDataDir
+			if legacyDir == "" {
+				legacy, err := datadir.Legacy()
+				if err != nil {
+					return nil, &app.UIError{Kind: app.ErrorInvalidPath, Message: "Cannot locate the user config directory", Cause: err}
+				}
+				legacyDir = legacy
+			}
+			importedFrom, issues = importLegacyData(storage.NewStore(storage.NewOSVolume()), legacyDir, dataDir)
+		}
+
+		storageService := storage.NewService()
 		// 无 manifest = 全新安装，跳过存储检查与迁移
 		if _, err := os.Stat(filepath.Join(dataDir, storage.FileManifest)); err == nil {
 			workspace, err := storageService.InspectWritable(ctx, dataDir)
@@ -95,7 +118,7 @@ func Prepare(ctx context.Context, opts Options) (*Result, error) {
 					}
 					if err != nil {
 						// 迁移失败：回执已带出问题明细，整体失败由 UI 决定重试/退出
-						return &Result{DataDir: dataDir, HostsPath: hostsPath, Migration: migration, Issues: issues}, err
+						return &Result{DataDir: dataDir, HostsPath: hostsPath, Migration: migration, Issues: issues, ImportedFrom: importedFrom}, err
 					}
 				}
 			}
@@ -138,12 +161,75 @@ func Prepare(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	return &Result{
-		DataDir:   dataDir,
-		HostsPath: hostsPath,
-		Service:   hostsService,
-		Migration: migration,
-		Issues:    issues,
+		DataDir:      dataDir,
+		HostsPath:    hostsPath,
+		Service:      hostsService,
+		Migration:    migration,
+		Issues:       issues,
+		ImportedFrom: importedFrom,
 	}, nil
+}
+
+// importLegacyData 把历史共享目录里的数据复制到本应用自己的目录
+// （#66）。只复制，不移动、不删除：源项目 mHost 还在用那个目录，
+// 删掉它等于删掉别人的数据。
+//
+// 复制成功返回来源目录；没有可导入的数据时返回空串与空 issue；
+// 复制失败返回 warning issue（数据仍在源目录里，不会丢）。
+func importLegacyData(store *storage.Store, legacy, target string) (string, []app.StorageIssue) {
+	if legacy == "" || target == "" || legacy == target {
+		return "", nil
+	}
+	// 源目录里没有 manifest 就不是存储目录，没什么可导入的
+	if _, err := os.Stat(filepath.Join(legacy, storage.FileManifest)); err != nil {
+		return "", nil
+	}
+	// 目标目录里已经有东西：不覆盖用户现有数据
+	if !dirEmptyOrMissing(target) {
+		return "", nil
+	}
+	// 先复制到临时目录，再改名到位：中途被杀不会留下半个数据目录
+	// （半个目录里有 manifest，下一次启动就不会再导入了）。
+	tmp := target + importTempSuffix
+	if err := os.RemoveAll(tmp); err != nil {
+		return "", importIssue(legacy, err)
+	}
+	if err := store.CopyTree(legacy, tmp); err != nil {
+		_ = os.RemoveAll(tmp)
+		return "", importIssue(legacy, err)
+	}
+	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+		_ = os.RemoveAll(tmp)
+		return "", importIssue(legacy, err)
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.RemoveAll(tmp)
+		return "", importIssue(legacy, err)
+	}
+	return legacy, nil
+}
+
+// importTempSuffix 是导入过程中的临时目录后缀。
+const importTempSuffix = ".importing"
+
+// importIssue 把导入失败包装成可见的 warning issue。
+func importIssue(legacy string, err error) []app.StorageIssue {
+	return []app.StorageIssue{{
+		Code:        "legacy_import_failed",
+		Severity:    app.SeverityWarning,
+		Path:        legacy,
+		Message:     fmt.Sprintf("Cannot import existing data from %s: %v", legacy, err),
+		Recoverable: true,
+	}}
+}
+
+// dirEmptyOrMissing 判断目录不存在或没有内容。
+func dirEmptyOrMissing(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	return len(entries) == 0
 }
 
 func boolPtr(v bool) *bool { return &v }

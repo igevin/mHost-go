@@ -80,6 +80,53 @@ VS Code 在 `.vscode/launch.json` 中添加配置即可图形化调试（属本�
 make debug-mhost   # 仅 macOS
 ```
 
+## 数据目录
+
+mHost-go 把自己的数据放在**自己独占**的目录里：
+
+| 平台 | 路径 |
+| --- | --- |
+| macOS | `~/Library/Application Support/mHost-go` |
+| Linux | `~/.config/mHost-go` |
+
+目录名与应用名同源（`internal/app/datadir` 的 `DirName` = `appname.Name`），改名时两边一起改，测试盯着它们不漂移。
+
+### 为什么不跟源项目 mHost 共用一个目录
+
+源项目 mHost（Rust）的数据目录是 `dirs::data_dir()/mHost`，也就是 macOS 的 `~/Library/Application Support/mHost`。0.1.2-alpha 之前的 mHost-go 也往那个目录里写数据，两个应用同时写同一份 manifest 与 profile，后写的覆盖先写的（#66）。现在 mHost-go 只写自己的目录，源项目继续用它的，两边互不影响。
+
+**删掉 mHost.app 不会删掉 mHost-go 的数据**：数据在 `~/Library/Application Support` 下，不在 `.app` 包里，删应用与删数据是两件事。
+
+### 历史数据的一次性导入
+
+自己的目录还是空的、而历史共享目录 `~/Library/Application Support/mHost` 里有 `manifest.json` 时，首次启动会把共享目录里的数据**复制**一份到 mHost-go 的目录，并在启动横幅里写明来源。
+
+- 只复制，不移动、不删除：源目录保持原样，源项目照常能用。
+- 只做一次：自己的目录里已经有数据时不再导入，也不会覆盖用户现有数据。
+- 导入的是 v1 数据时，紧接着完成 v1→v2 迁移（迁移只发生在自己的目录里）。
+
+### 覆盖数据目录（开发与测试）
+
+| 环境变量 | 作用 |
+| --- | --- |
+| `MHOST_DATA_DIR` | 指定数据目录。**指定后不做历史导入**：显式选择优先。 |
+| `MHOST_LEGACY_DATA_DIR` | 指定历史共享目录（导入来源）。 |
+
+例：
+
+```sh
+MHOST_DATA_DIR=/tmp/mhost-sandbox \
+MHOST_LEGACY_DATA_DIR=/tmp/mhost-legacy \
+go run ./cmd/mhost
+```
+
+手动迁移也随时可以做（先退出两个应用）：
+
+```sh
+cp -R "$HOME/Library/Application Support/mHost" \
+      "$HOME/Library/Application Support/mHost-go"
+```
+
 ## 本地编译 mac 版
 
 目标产物：`build/darwin-arm64/mHost-go.app`（以及 macOS 上的 `.dmg`）。仅支持 `darwin/arm64`。一律 ad-hoc 签名（见下面「代码签名」），不走 Apple 开发者账号。

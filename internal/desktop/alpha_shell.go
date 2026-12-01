@@ -145,11 +145,16 @@ func (m *AlphaModel) bootBanner(c *ui.Context) {
 	}
 	theme := c.Theme()
 	migrationDone := m.Boot.Migration != nil
-	if !migrationDone && len(m.Boot.Issues) == 0 {
+	imported := m.Boot.ImportedFrom != ""
+	if !migrationDone && !imported && len(m.Boot.Issues) == 0 {
 		return
 	}
 	ui.Row(c).Gap(10).Padding(8, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
 		ui.Column(c).Grow(1).Gap(2).Children(func() {
+			if imported {
+				// #66：数据从历史共享目录复制过来，源目录保持原样。
+				ui.Text(c, fmt.Sprintf("Existing data imported from %s.", m.Boot.ImportedFrom)).Bold()
+			}
 			if migrationDone {
 				ui.Text(c, "Data upgraded from v1 to v2 on this launch.").Bold()
 				ui.Text(c, receiptSummaryLine(*m.Boot.Migration)).FontSize(11).TextColor(theme.TextMuted)
@@ -599,6 +604,8 @@ func (m *AlphaModel) dataView(c *ui.Context) {
 		if m.Boot != nil {
 			m.dataPathRow(c, "Data directory", m.Boot.DataDir)
 			m.dataPathRow(c, "System hosts", m.Boot.HostsPath)
+			// #66：数据目录是本应用独占的，不再与源项目 mHost 共用。
+			ui.Text(c, "This app owns its data directory; the original mHost app keeps using its own.").FontSize(11).TextColor(theme.TextMuted)
 		}
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 			// 失败不把旧计数伪装成最新：计数不可用时不再展示数字。

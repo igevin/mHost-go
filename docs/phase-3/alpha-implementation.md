@@ -8,11 +8,12 @@
 
 ## 启动链路（alphaboot）
 
-1. 数据目录：默认 `os.UserConfigDir()/mHost`（macOS `~/Library/Application Support/mHost`），`MHOST_DATA_DIR` 覆盖。
-2. 有 `manifest.json` 且 version=1 → `storage.InspectWritable` 原地迁移（v1→v2，迁移前备份语义由存储服务保证）；迁移回执与 issue 汇总进启动横幅。
-3. 全新安装（无 manifest）→ 写出最小 v2 manifest（快照扫描依赖）。
-4. 无 hosts profile → 创建「默认」profile。
-5. 构造 `hostssvc.Service`：hostsPath 默认 `/etc/hosts`（`MHOST_HOSTS_PATH` 覆盖），备份目录 `<data>/backups`。
+1. 数据目录：默认 `os.UserConfigDir()/mHost-go`（macOS `~/Library/Application Support/mHost-go`），`MHOST_DATA_DIR` 覆盖。目录名与应用名同源（`internal/app/datadir`），不再与源项目 mHost 共用 `mHost` 目录（#66）。
+2. 历史共享目录 `os.UserConfigDir()/mHost`（源项目 mHost 的数据目录，0.1.2-alpha 之前的 mHost-go 也用它）只在**首次启动且自己的目录还是空的**时导入一次：把里面的数据**复制**过来，源目录只读不改。导入来源会出现在启动横幅里。
+3. 有 `manifest.json` 且 version=1 → `storage.InspectWritable` 原地迁移（v1→v2，迁移前备份语义由存储服务保证）；迁移回执与 issue 汇总进启动横幅。
+4. 全新安装（无 manifest）→ 写出最小 v2 manifest（快照扫描依赖）。
+5. 无 hosts profile → 创建「默认」profile。
+6. 构造 `hostssvc.Service`：hostsPath 默认 `/etc/hosts`（`MHOST_HOSTS_PATH` 覆盖），备份目录 `<data>/backups`。
 
 `storage.InspectWritable` 是新加的存储服务入口：常规「探查 → 工作副本」流程仍用 `Inspect` + `CreateWorkspace`，原地直接管理走 `InspectWritable`，避免误把源目录当副本写。
 

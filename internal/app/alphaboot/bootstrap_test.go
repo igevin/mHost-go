@@ -12,14 +12,35 @@ import (
 // copyFixture 把 fixtures/storage/<name> 复制到临时目录（v1 迁移写盘需要）。
 func copyFixture(t *testing.T, name string) string {
 	t.Helper()
+	return copyFixtureInto(t, name, t.TempDir())
+}
+
+// copyFixtureInto 把 fixtures/storage/<name> 复制到指定目录。
+func copyFixtureInto(t *testing.T, name, dst string) string {
+	t.Helper()
 	src := filepath.Join("..", "..", "..", "fixtures", "storage", name)
-	dst := t.TempDir()
 	entries, err := os.ReadDir(src)
 	if err != nil {
 		t.Fatalf("read fixture: %v", err)
 	}
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", dst, err)
+	}
 	copyTree(t, src, dst, entries)
 	return dst
+}
+
+// isolateConfigDir 把用户配置目录指向临时目录，避免测试碰到真实用户目录。
+func isolateConfigDir(t *testing.T) string {
+	t.Helper()
+	base := t.TempDir()
+	t.Setenv("HOME", base)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "xdg"))
+	got, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatalf("user config dir: %v", err)
+	}
+	return got
 }
 
 func copyTree(t *testing.T, src, dst string, entries []os.DirEntry) {
@@ -165,4 +186,190 @@ func index(text, sub string) int {
 		}
 	}
 	return -1
+}
+
+// #66：mHost-go 必须用自己的数据目录，不能与源项目 mHost 共用
+// （~/Library/Application Support/mHost）。
+func TestPrepareUsesAppOwnDataDirByDefault(t *testing.T) {
+	base := isolateConfigDir(t)
+	hostsPath := tempHostsPath(t)
+
+	result, err := Prepare(context.Background(), Options{HostsPath: hostsPath})
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	want := filepath.Join(base, "mHost-go")
+	if result.DataDir != want {
+		t.Fatalf("data dir = %q, want %q", result.DataDir, want)
+	}
+}
+
+// #66：历史共享目录里的数据在首次启动时复制过来，源目录保持原样。
+func TestPrepareImportsLegacySharedDir(t *testing.T) {
+	base := isolateConfigDir(t)
+	legacy := filepath.Join(base, "mHost")
+	copyFixtureInto(t, "v1-full", legacy)
+	hostsPath := tempHostsPath(t)
+
+	result, err := Prepare(context.Background(), Options{HostsPath: hostsPath})
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if result.ImportedFrom != legacy {
+		t.Fatalf("imported from = %q, want %q", result.ImportedFrom, legacy)
+	}
+	if result.DataDir != filepath.Join(base, "mHost-go") {
+		t.Fatalf("data dir = %q", result.DataDir)
+	}
+	// 导入的是 v1 数据：本次启动完成 v1→v2 迁移
+	if result.Migration == nil {
+		t.Fatal("expected migration after importing v1 data")
+	}
+	profiles, err := result.Service.ListProfiles(context.Background())
+	if err != nil || len(profiles) == 0 {
+		t.Fatalf("profiles = %v err=%v", profiles, err)
+	}
+
+	// 共享目录原样保留：源应用仍能读它自己的 v1 数据
+	manifest, err := os.ReadFile(filepath.Join(legacy, storage.FileManifest))
+	if err != nil {
+		t.Fatalf("read legacy manifest: %v", err)
+	}
+	if !contains(string(manifest), "\"version\": 1") {
+		t.Fatalf("legacy manifest was modified: %s", manifest)
+	}
+}
+
+// #66：导入只做一次，第二次启动不再重复导入。
+func TestPrepareImportsLegacySharedDirOnlyOnce(t *testing.T) {
+	base := isolateConfigDir(t)
+	legacy := filepath.Join(base, "mHost")
+	copyFixtureInto(t, "v1-full", legacy)
+	hostsPath := tempHostsPath(t)
+
+	if _, err := Prepare(context.Background(), Options{HostsPath: hostsPath}); err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	result, err := Prepare(context.Background(), Options{HostsPath: hostsPath})
+	if err != nil {
+		t.Fatalf("prepare 2: %v", err)
+	}
+	if result.ImportedFrom != "" {
+		t.Fatalf("imported from = %q, want empty on the second launch", result.ImportedFrom)
+	}
+	if result.Migration != nil {
+		t.Fatal("already migrated data must not migrate again")
+	}
+}
+
+// #66：显式指定数据目录时不碰共享目录（用户的显式选择优先）。
+func TestPrepareSkipsImportWhenDataDirOverridden(t *testing.T) {
+	base := isolateConfigDir(t)
+	legacy := filepath.Join(base, "mHost")
+	copyFixtureInto(t, "v1-full", legacy)
+	dataDir := t.TempDir()
+	hostsPath := tempHostsPath(t)
+
+	result, err := Prepare(context.Background(), Options{DataDir: dataDir, HostsPath: hostsPath})
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if result.ImportedFrom != "" {
+		t.Fatalf("imported from = %q, want empty", result.ImportedFrom)
+	}
+	if result.DataDir != dataDir {
+		t.Fatalf("data dir = %q, want %q", result.DataDir, dataDir)
+	}
+}
+
+// #66：共享目录里没有 manifest 时不导入（不是存储目录）。
+func TestPrepareSkipsImportWhenLegacyHasNoManifest(t *testing.T) {
+	base := isolateConfigDir(t)
+	legacy := filepath.Join(base, "mHost")
+	if err := os.MkdirAll(legacy, 0o700); err != nil {
+		t.Fatalf("mkdir legacy: %v", err)
+	}
+	hostsPath := tempHostsPath(t)
+
+	result, err := Prepare(context.Background(), Options{HostsPath: hostsPath})
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if result.ImportedFrom != "" {
+		t.Fatalf("imported from = %q, want empty", result.ImportedFrom)
+	}
+}
+
+// #66：自己的目录里已经有数据时不导入（不能覆盖用户现有数据）。
+func TestPrepareSkipsImportWhenOwnDirHasData(t *testing.T) {
+	base := isolateConfigDir(t)
+	legacy := filepath.Join(base, "mHost")
+	copyFixtureInto(t, "v1-full", legacy)
+	own := filepath.Join(base, "mHost-go")
+	copyFixtureInto(t, "v2-full", own)
+	hostsPath := tempHostsPath(t)
+
+	result, err := Prepare(context.Background(), Options{HostsPath: hostsPath})
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if result.ImportedFrom != "" {
+		t.Fatalf("imported from = %q, want empty", result.ImportedFrom)
+	}
+	if result.Migration != nil {
+		t.Fatal("own v2 data must not migrate")
+	}
+}
+
+// #66：导入失败要可见，不能静默丢数据，也不能让应用起不来。
+func TestImportLegacyDataReportsFailure(t *testing.T) {
+	base := t.TempDir()
+	legacy := filepath.Join(base, "mHost")
+	copyFixtureInto(t, "v1-full", legacy)
+	target := filepath.Join(base, "mHost-go")
+
+	store := storage.NewStore(storage.NewFaultyVolume(storage.NewOSVolume(), storage.Faults{
+		FailCopy: func(string, string) bool { return true },
+	}))
+	imported, issues := importLegacyData(store, legacy, target)
+	if imported != "" {
+		t.Fatalf("imported = %q, want empty on failure", imported)
+	}
+	if len(issues) == 0 {
+		t.Fatal("expected an issue when the import fails")
+	}
+	if issues[0].Code != "legacy_import_failed" {
+		t.Fatalf("issue code = %q", issues[0].Code)
+	}
+}
+
+// #66：导入中途失败不能留下半个数据目录（半个目录里有 manifest，
+// 下一次启动就再也不会导入了），并且下次启动还能重试。
+func TestImportLegacyDataKeepsTargetIntactOnFailure(t *testing.T) {
+	base := t.TempDir()
+	legacy := filepath.Join(base, "mHost")
+	copyFixtureInto(t, "v1-full", legacy)
+	target := filepath.Join(base, "mHost-go")
+
+	faulty := storage.NewStore(storage.NewFaultyVolume(storage.NewOSVolume(), storage.Faults{
+		FailCopy: func(string, string) bool { return true },
+	}))
+	if _, issues := importLegacyData(faulty, legacy, target); len(issues) == 0 {
+		t.Fatal("expected an issue when the import fails")
+	}
+	if !dirEmptyOrMissing(target) {
+		t.Fatalf("failed import left data in %s", target)
+	}
+
+	// 下一次启动（复制正常）仍能导入成功
+	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), legacy, target)
+	if imported != legacy {
+		t.Fatalf("imported = %q, want %q", imported, legacy)
+	}
+	if len(issues) != 0 {
+		t.Fatalf("issues = %v", issues)
+	}
+	if _, err := os.Stat(filepath.Join(target, storage.FileManifest)); err != nil {
+		t.Fatalf("manifest missing after retry: %v", err)
+	}
 }
