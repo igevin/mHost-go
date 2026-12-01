@@ -121,7 +121,7 @@ xattr -dr com.apple.quarantine "/tmp/mHost-go.app"
 
 mHost-go 的数据放在**自己独占**的目录里：macOS 是 `~/Library/Application Support/mHost-go`，Linux 是 `~/.config/mHost-go`。
 
-源项目 mHost 的数据目录是 `~/Library/Application Support/mHost`。0.1.2-alpha 之前的 mHost-go 也往那个目录里写数据，两个应用会互相覆盖对方的内容（[#66](https://github.com/igevin/mHost-go/issues/66)）；现在两者分开，互不影响。
+源项目 mHost 的数据目录是 `~/Library/Application Support/mHost`（macOS）。0.1.2-alpha 之前的 mHost-go 也往那个目录里写数据，两个应用会互相覆盖对方的内容（[#66](https://github.com/igevin/mHost-go/issues/66)）；现在两者分开，互不影响。
 
 首次启动时，如果 mHost-go 的目录还是空的、而历史共享目录里有数据，会把那份数据**复制**一份过来（源目录保持原样，源项目照常可用），并在启动横幅里写明来源。
 

@@ -331,7 +331,7 @@ func TestImportLegacyDataReportsFailure(t *testing.T) {
 	store := storage.NewStore(storage.NewFaultyVolume(storage.NewOSVolume(), storage.Faults{
 		FailCopy: func(string, string) bool { return true },
 	}))
-	imported, issues := importLegacyData(store, legacy, target)
+	imported, issues := importLegacyData(store, []string{legacy}, target)
 	if imported != "" {
 		t.Fatalf("imported = %q, want empty on failure", imported)
 	}
@@ -340,6 +340,65 @@ func TestImportLegacyDataReportsFailure(t *testing.T) {
 	}
 	if issues[0].Code != "legacy_import_failed" {
 		t.Fatalf("issue code = %q", issues[0].Code)
+	}
+}
+
+// #66 review：pending 重试时如果目标目录里已经有数据（包括用户
+// 在失败那轮里新建的 profile），不能直接删掉——先挪到备份目录。
+func TestImportLegacyDataBacksUpExistingDataBeforeReplacing(t *testing.T) {
+	base := t.TempDir()
+	legacy := filepath.Join(base, "mHost")
+	copyFixtureInto(t, "v2-full", legacy)
+	target := filepath.Join(base, "mHost-go")
+	copyFixtureInto(t, "v2-full", target)
+	// 用户在失败那轮里新建的 profile
+	userProfile := filepath.Join(target, "profiles", "hosts", "44444444-4444-4444-8444-444444444444.json")
+	if err := os.WriteFile(userProfile, []byte(`{"id":"44444444-4444-4444-8444-444444444444","name":"mine","rules":[]}`), 0o600); err != nil {
+		t.Fatalf("write user profile: %v", err)
+	}
+	// 上一轮导入失败，等着重试
+	if err := writeImportState(target, legacy, importStatusPending); err != nil {
+		t.Fatalf("write state: %v", err)
+	}
+
+	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{legacy}, target)
+	if imported != legacy {
+		t.Fatalf("imported = %q, want %q", imported, legacy)
+	}
+	if len(issues) == 0 || issues[0].Code != "legacy_import_backup" {
+		t.Fatalf("issues = %v, want a backup notice", issues)
+	}
+	// 导入的内容已经就位
+	if _, err := os.Stat(filepath.Join(target, storage.FileManifest)); err != nil {
+		t.Fatalf("manifest missing after import: %v", err)
+	}
+	// 用户自己的 profile 没被删掉，在备份目录里
+	backup := issues[0].Path
+	if backup == "" {
+		t.Fatal("backup path missing from the issue")
+	}
+	if _, err := os.Stat(filepath.Join(backup, "profiles", "hosts", "44444444-4444-4444-8444-444444444444.json")); err != nil {
+		t.Fatalf("user profile not preserved in the backup: %v", err)
+	}
+}
+
+// #66 review：共享目录读不出来时，提示的原因得是真实原因，不能说
+// 「没有 manifest.json」。
+func TestImportLegacyDataReportsUnreadableDir(t *testing.T) {
+	base := t.TempDir()
+	legacy := filepath.Join(base, "mHost")
+	// 路径存在但不是目录
+	if err := os.WriteFile(legacy, []byte("not a directory"), 0o600); err != nil {
+		t.Fatalf("write legacy file: %v", err)
+	}
+	target := filepath.Join(base, "mHost-go")
+
+	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{legacy}, target)
+	if imported != "" {
+		t.Fatalf("imported = %q, want empty", imported)
+	}
+	if len(issues) == 0 || issues[0].Code != "legacy_unreadable" {
+		t.Fatalf("issues = %v, want an unreadable notice", issues)
 	}
 }
 
@@ -354,7 +413,7 @@ func TestImportLegacyDataKeepsTargetIntactOnFailure(t *testing.T) {
 	faulty := storage.NewStore(storage.NewFaultyVolume(storage.NewOSVolume(), storage.Faults{
 		FailCopy: func(string, string) bool { return true },
 	}))
-	if _, issues := importLegacyData(faulty, legacy, target); len(issues) == 0 {
+	if _, issues := importLegacyData(faulty, []string{legacy}, target); len(issues) == 0 {
 		t.Fatal("expected an issue when the import fails")
 	}
 	// 失败的导入不能把数据留在数据目录里（只留重试状态）
@@ -367,7 +426,7 @@ func TestImportLegacyDataKeepsTargetIntactOnFailure(t *testing.T) {
 	}
 
 	// 下一次启动（复制正常）仍能导入成功
-	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), legacy, target)
+	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{legacy}, target)
 	if imported != legacy {
 		t.Fatalf("imported = %q, want %q", imported, legacy)
 	}
@@ -392,7 +451,7 @@ func TestImportLegacyDataReportsNonStorageDir(t *testing.T) {
 	}
 	target := filepath.Join(base, "mHost-go")
 
-	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), legacy, target)
+	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{legacy}, target)
 	if imported != "" {
 		t.Fatalf("imported = %q, want empty", imported)
 	}
@@ -404,7 +463,7 @@ func TestImportLegacyDataReportsNonStorageDir(t *testing.T) {
 	}
 
 	// 第二次不再提示
-	_, issues = importLegacyData(storage.NewStore(storage.NewOSVolume()), legacy, target)
+	_, issues = importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{legacy}, target)
 	if len(issues) != 0 {
 		t.Fatalf("issues = %v, want none on the second launch", issues)
 	}
@@ -418,7 +477,7 @@ func TestImportLegacyDataStaysSilentAfterSuccessfulImport(t *testing.T) {
 	copyFixtureInto(t, "v1-full", legacy)
 	target := filepath.Join(base, "mHost-go")
 
-	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), legacy, target)
+	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{legacy}, target)
 	if imported != legacy {
 		t.Fatalf("imported = %q, want %q", imported, legacy)
 	}
@@ -427,7 +486,7 @@ func TestImportLegacyDataStaysSilentAfterSuccessfulImport(t *testing.T) {
 	}
 
 	// 第二次启动：既不重复导入，也不提示「没有导入」
-	imported, issues = importLegacyData(storage.NewStore(storage.NewOSVolume()), legacy, target)
+	imported, issues = importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{legacy}, target)
 	if imported != "" {
 		t.Fatalf("imported = %q, want empty on the second launch", imported)
 	}
@@ -445,7 +504,7 @@ func TestImportLegacyDataReportsSkipOnce(t *testing.T) {
 	target := filepath.Join(base, "mHost-go")
 	copyFixtureInto(t, "v2-full", target)
 
-	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), legacy, target)
+	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{legacy}, target)
 	if imported != "" {
 		t.Fatalf("imported = %q, want empty", imported)
 	}
@@ -457,7 +516,7 @@ func TestImportLegacyDataReportsSkipOnce(t *testing.T) {
 	}
 
 	// 第二次不再提示
-	_, issues = importLegacyData(storage.NewStore(storage.NewOSVolume()), legacy, target)
+	_, issues = importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{legacy}, target)
 	if len(issues) != 0 {
 		t.Fatalf("issues = %v, want none on the second launch", issues)
 	}
@@ -478,7 +537,7 @@ func TestImportLegacyDataRejectsUnusableCopy(t *testing.T) {
 	}
 	target := filepath.Join(base, "mHost-go")
 
-	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), legacy, target)
+	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{legacy}, target)
 	if imported != "" {
 		t.Fatalf("imported = %q, want empty", imported)
 	}

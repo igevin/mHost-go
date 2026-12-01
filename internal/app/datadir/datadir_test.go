@@ -3,6 +3,7 @@ package datadir
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -79,5 +80,37 @@ func TestDefaultAndLegacyFailWithoutUserConfigDir(t *testing.T) {
 	}
 	if _, err := Legacy(); err == nil {
 		t.Fatal("expected error when the user config directory is unknown")
+	}
+}
+
+// 源项目在非 macOS 平台用的是 dirs::data_dir()（XDG 数据目录），
+// 旧版 mHost-go 用的是 os.UserConfigDir()：两个路径都要认。
+func TestLegacyCandidatesCoverConfigAndXDGDataDirs(t *testing.T) {
+	base := isolateConfigDir(t)
+	dataHome := filepath.Join(base, "data")
+	t.Setenv("XDG_DATA_HOME", dataHome)
+
+	candidates, err := LegacyCandidates()
+	if err != nil {
+		t.Fatalf("candidates: %v", err)
+	}
+	if len(candidates) == 0 {
+		t.Fatal("expected at least one candidate")
+	}
+	if want := filepath.Join(base, "mHost"); candidates[0] != want {
+		t.Fatalf("first candidate = %q, want %q", candidates[0], want)
+	}
+	if runtime.GOOS == "darwin" {
+		// macOS 上 dirs::data_dir() 与 os.UserConfigDir() 是同一个目录
+		if len(candidates) != 1 {
+			t.Fatalf("candidates = %v, want a single one on darwin", candidates)
+		}
+		return
+	}
+	if len(candidates) != 2 {
+		t.Fatalf("candidates = %v, want two", candidates)
+	}
+	if want := filepath.Join(dataHome, "mHost"); candidates[1] != want {
+		t.Fatalf("second candidate = %q, want %q", candidates[1], want)
 	}
 }

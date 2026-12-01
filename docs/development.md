@@ -93,18 +93,26 @@ mHost-go 把自己的数据放在**自己独占**的目录里：
 
 ### 为什么不跟源项目 mHost 共用一个目录
 
-源项目 mHost（Rust）的数据目录是 `dirs::data_dir()/mHost`，也就是 macOS 的 `~/Library/Application Support/mHost`。0.1.2-alpha 之前的 mHost-go 也往那个目录里写数据，两个应用同时写同一份 manifest 与 profile，后写的覆盖先写的（#66）。现在 mHost-go 只写自己的目录，源项目继续用它的，两边互不影响。
+源项目 mHost（Rust）的数据目录是 `dirs::data_dir()/mHost`：
+
+| 平台 | 源项目 mHost | 旧版 mHost-go |
+| --- | --- | --- |
+| macOS | `~/Library/Application Support/mHost` | 同左 |
+| Linux | `$XDG_DATA_HOME/mHost`（默认 `~/.local/share/mHost`） | `~/.config/mHost` |
+
+0.1.2-alpha 之前的 mHost-go 用的是第二个目录，两个应用同时写同一份 manifest 与 profile，后写的覆盖先写的（#66）。现在 mHost-go 只写自己的目录，源项目继续用它的，两边互不影响。
 
 **删掉 mHost.app 不会删掉 mHost-go 的数据**：数据在 `~/Library/Application Support` 下，不在 `.app` 包里，删应用与删数据是两件事。
 
 ### 历史数据的一次性导入
 
-自己的目录还是空的、而历史共享目录 `~/Library/Application Support/mHost` 里有 `manifest.json` 时，首次启动会把共享目录里的数据**复制**一份到 mHost-go 的目录，并在启动横幅里写明来源。
+自己的目录还是空的、而历史共享目录里有 `manifest.json` 时，首次启动会把共享目录里的数据**复制**一份到 mHost-go 的目录，并在启动横幅里写明来源。历史目录按上表的候选顺序找（macOS 一个，Linux 两个），取第一个带 `manifest.json` 的。
 
-- 只复制，不移动、不删除：源目录保持原样，源项目照常能用。
+- 只复制，不移动、不删除——源目录保持原样，源项目照常能用。
 - 只做一次：自己的目录里已经有数据时不再导入，也不会覆盖用户现有数据；这次跳过会在横幅里提示一次，之后不再刷屏。
 - 导入的是 v1 数据时，紧接着完成 v1→v2 迁移（迁移只发生在自己的目录里）。
 - 拷过来的数据不是本应用认得的存储目录（源应用正在写文件、或版本不认识）时，副本会被丢弃，数据目录保持干净，下次启动继续重试；源目录里的数据一个字节都没动。
+- 失败待重试的那一轮里，如果用户已经在自己的目录里建了 profile，重试导入前会先把旧数据挪到 `<数据目录>.backup-<时间戳>`，绝不直接删除；横幅里会写明备份位置。
 - 共享目录里有文件但没有 `manifest.json`（布局对不上）时，会提示「不是存储目录、什么都没导入」——避免用户看着空的 profile 列表以为数据丢了。这条提示也只出现一次。
 
 处理结论记在数据目录里的 `.import-state`（点开头，不参与存储扫描）：`imported` 表示已导入，`skipped` 表示因为目标目录已有数据而跳过，`not_storage` 表示共享目录不是存储目录，`pending` 表示失败待重试。状态让提示只出现一次，也保证导入成功后的后续启动不会再提示「没有导入」。
@@ -114,7 +122,7 @@ mHost-go 把自己的数据放在**自己独占**的目录里：
 | 环境变量 | 作用 |
 | --- | --- |
 | `MHOST_DATA_DIR` | 指定数据目录。**指定后不做历史导入**：显式选择优先。 |
-| `MHOST_LEGACY_DATA_DIR` | 指定历史共享目录（导入来源）。 |
+| `MHOST_LEGACY_DATA_DIR` | 指定历史共享目录（导入来源）。可用路径分隔符给多个候选。 |
 
 例：
 

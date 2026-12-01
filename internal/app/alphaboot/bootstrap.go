@@ -36,11 +36,12 @@ type Result struct {
 // Options 覆盖启动默认值（测试注入临时目录与 hosts 文件）。
 type Options struct {
 	DataDir string // 默认 os.UserConfigDir()/mHost-go
-	// LegacyDataDir 是历史共享目录（默认 os.UserConfigDir()/mHost）。
-	// 只在用默认数据目录时做一次性导入，源目录只读、不写。
-	LegacyDataDir string
-	HostsPath     string // 默认 /etc/hosts；MHOST_HOSTS_PATH 环境变量优先
-	SkipMigration bool
+	// LegacyDataDirs 是历史共享目录的候选路径（默认
+	// datadir.LegacyCandidates()）。只在用默认数据目录时做一次性导入，
+	// 源目录只读、不写。
+	LegacyDataDirs []string
+	HostsPath      string // 默认 /etc/hosts；MHOST_HOSTS_PATH 环境变量优先
+	SkipMigration  bool
 }
 
 // DefaultProfileContent 是空存储时创建的兜底 profile 内容。
@@ -81,15 +82,15 @@ func Prepare(ctx context.Context, opts Options) (*Result, error) {
 		// #66：只在使用默认数据目录时导入一次历史共享目录的数据。
 		// 显式指定 MHOST_DATA_DIR 的用户不需要这份导入。
 		if opts.DataDir == "" {
-			legacyDir := opts.LegacyDataDir
-			if legacyDir == "" {
-				legacy, err := datadir.Legacy()
+			legacyDirs := opts.LegacyDataDirs
+			if len(legacyDirs) == 0 {
+				candidates, err := datadir.LegacyCandidates()
 				if err != nil {
 					return nil, &app.UIError{Kind: app.ErrorInvalidPath, Message: "Cannot locate the user config directory", Cause: err}
 				}
-				legacyDir = legacy
+				legacyDirs = candidates
 			}
-			importedFrom, issues = importLegacyData(storage.NewStore(storage.NewOSVolume()), legacyDir, dataDir)
+			importedFrom, issues = importLegacyData(storage.NewStore(storage.NewOSVolume()), legacyDirs, dataDir)
 		}
 
 		storageService := storage.NewService()
@@ -174,37 +175,21 @@ func Prepare(ctx context.Context, opts Options) (*Result, error) {
 // （#66）。只复制，不移动、不删除：源项目 mHost 还在用那个目录，
 // 删掉它等于删掉别人的数据。
 //
+// legacyDirs 是历史目录的候选路径，按优先级取第一个像存储目录的。
 // 复制成功返回来源目录；没有可导入的数据时返回空串；跳过或失败时
 // 返回一条可见的 warning issue（用户不该在毫无提示的情况下看到
 // 一个空的 profile 列表）。
-func importLegacyData(store *storage.Store, legacy, target string) (string, []app.StorageIssue) {
-	if legacy == "" || target == "" || legacy == target {
+func importLegacyData(store *storage.Store, legacyDirs []string, target string) (string, []app.StorageIssue) {
+	if target == "" {
 		return "", nil
 	}
+	legacy, _, issues := pickLegacyDir(legacyDirs, target)
+	if legacy == "" {
+		return "", issues
+	}
+
 	state, hasState := readImportState(target)
 	handled := hasState && state.Source == legacy
-
-	// 共享目录里没有 manifest 就不是存储目录：里面可能躺着用户的
-	// profiles，但布局对不上。这种情况必须让用户看见，否则他只会
-	// 以为数据丢了。提示一次即可，不在每次启动时刷屏。
-	if !manifestExists(legacy) {
-		if dirEmptyOrMissing(legacy) {
-			return "", nil
-		}
-		if handled && state.Status == importStatusNotStorage {
-			return "", nil
-		}
-		if err := writeImportState(target, legacy, importStatusNotStorage); err != nil {
-			return "", importIssue(legacy, err)
-		}
-		return "", []app.StorageIssue{{
-			Code:        "legacy_not_storage",
-			Severity:    app.SeverityWarning,
-			Path:        legacy,
-			Message:     fmt.Sprintf("Found files in %s but no manifest.json; nothing was imported. This app stores its data in %s.", legacy, target),
-			Recoverable: true,
-		}}
-	}
 
 	// 这个共享目录已经处理过了：不再重复提示，也不再重复导入。
 	if handled {
@@ -214,19 +199,28 @@ func importLegacyData(store *storage.Store, legacy, target string) (string, []ap
 		}
 	}
 
-	// 目标目录里已经有数据：不覆盖用户现有数据（除非上一次导入
-	// 失败待重试）。
-	if dirHasUserData(target) && !(handled && state.Status == importStatusPending) {
-		if err := writeImportState(target, legacy, importStatusSkipped); err != nil {
-			return "", importIssue(legacy, err)
+	// 目标目录里已经有数据：不覆盖用户现有数据。上一次导入失败
+	// 待重试时例外——但那时也要先把旧数据挪到备份目录，绝不直接
+	// 删掉用户自己的 profile。
+	backupPath := ""
+	if dirHasUserData(target) {
+		if !(handled && state.Status == importStatusPending) {
+			if err := writeImportState(target, legacy, importStatusSkipped); err != nil {
+				return "", importIssue(legacy, err)
+			}
+			return "", []app.StorageIssue{{
+				Code:        "legacy_import_skipped",
+				Severity:    app.SeverityWarning,
+				Path:        legacy,
+				Message:     fmt.Sprintf("Found existing data in %s, but it was not imported: %s already contains data. Both directories stay untouched.", legacy, target),
+				Recoverable: true,
+			}}
 		}
-		return "", []app.StorageIssue{{
-			Code:        "legacy_import_skipped",
-			Severity:    app.SeverityWarning,
-			Path:        legacy,
-			Message:     fmt.Sprintf("Found existing data in %s, but it was not imported: %s already contains data. Both directories stay untouched.", legacy, target),
-			Recoverable: true,
-		}}
+		backup, err := backupDataDir(target)
+		if err != nil {
+			return "", importFailed(legacy, target, fmt.Errorf("cannot back up the existing data directory: %w", err))
+		}
+		backupPath = backup
 	}
 
 	// 先复制到临时目录，再改名到位：中途被杀不会留下半个数据目录
@@ -246,19 +240,102 @@ func importLegacyData(store *storage.Store, legacy, target string) (string, []ap
 		_ = os.RemoveAll(tmp)
 		return "", importFailed(legacy, target, fmt.Errorf("the copied data is not a usable storage directory: %w", err))
 	}
-	if err := os.RemoveAll(target); err != nil {
-		_ = os.RemoveAll(tmp)
-		return "", importFailed(legacy, target, err)
+	if backupPath == "" {
+		if err := os.RemoveAll(target); err != nil {
+			_ = os.RemoveAll(tmp)
+			return "", importFailed(legacy, target, err)
+		}
 	}
 	if err := os.Rename(tmp, target); err != nil {
 		_ = os.RemoveAll(tmp)
+		if backupPath != "" {
+			// 装回去：不能因为导入失败就把用户的数据留在备份里
+			_ = os.Rename(backupPath, target)
+		}
 		return "", importFailed(legacy, target, err)
 	}
 	// 导入成功：记下结论，下次启动静默（不再提示「没有导入」）。
 	if err := writeImportState(target, legacy, importStatusImported); err != nil {
 		return legacy, importIssue(legacy, err)
 	}
+	if backupPath != "" {
+		return legacy, []app.StorageIssue{{
+			Code:        "legacy_import_backup",
+			Severity:    app.SeverityWarning,
+			Path:        backupPath,
+			Message:     fmt.Sprintf("The previous content of %s was moved to %s before importing; nothing was deleted.", target, backupPath),
+			Recoverable: true,
+		}}
+	}
 	return legacy, nil
+}
+
+// pickLegacyDir 在候选里挑出第一个像存储目录的（带 manifest.json）。
+// 没有候选是存储目录时，挑第一个有内容的，并给出一条可见提示：
+// 共享目录不是存储目录时用户必须知道，否则他只会以为数据丢了。
+func pickLegacyDir(legacyDirs []string, target string) (string, string, []app.StorageIssue) {
+	fallback := ""
+	for _, dir := range legacyDirs {
+		if dir == "" || dir == target {
+			continue
+		}
+		if manifestExists(dir) {
+			return dir, fallback, nil
+		}
+		if fallback == "" {
+			if files, err := dirHasFiles(dir); err != nil {
+				return "", "", []app.StorageIssue{{
+					Code:        "legacy_unreadable",
+					Severity:    app.SeverityWarning,
+					Path:        dir,
+					Message:     fmt.Sprintf("Cannot read %s: %v. Nothing was imported.", dir, err),
+					Recoverable: true,
+				}}
+			} else if files {
+				fallback = dir
+			}
+		}
+	}
+	if fallback == "" {
+		return "", "", nil
+	}
+	state, hasState := readImportState(target)
+	if hasState && state.Source == fallback && state.Status == importStatusNotStorage {
+		return "", fallback, nil
+	}
+	if err := writeImportState(target, fallback, importStatusNotStorage); err != nil {
+		return "", fallback, []app.StorageIssue{importIssue(fallback, err)[0]}
+	}
+	return "", fallback, []app.StorageIssue{{
+		Code:        "legacy_not_storage",
+		Severity:    app.SeverityWarning,
+		Path:        fallback,
+		Message:     fmt.Sprintf("Found files in %s but no manifest.json; nothing was imported. This app stores its data in %s.", fallback, target),
+		Recoverable: true,
+	}}
+}
+
+// backupDataDir 把数据目录挪到带时间戳的备份目录（导入要覆盖它时
+// 用）。返回备份路径；目录不存在时返回空串。
+func backupDataDir(target string) (string, error) {
+	if !dirHasUserData(target) {
+		return "", nil
+	}
+	stamp := time.Now().UTC().Format("20060102-150405")
+	backup := fmt.Sprintf("%s.backup-%s", target, stamp)
+	for i := 1; ; i++ {
+		if _, err := os.Stat(backup); os.IsNotExist(err) {
+			break
+		}
+		if i > 50 {
+			return "", fmt.Errorf("too many backups next to %s", target)
+		}
+		backup = fmt.Sprintf("%s.backup-%s-%d", target, stamp, i)
+	}
+	if err := os.Rename(target, backup); err != nil {
+		return "", err
+	}
+	return backup, nil
 }
 
 // importTempSuffix 是导入过程中的临时目录后缀。
@@ -337,11 +414,21 @@ func importIssue(legacy string, err error) []app.StorageIssue {
 
 // dirEmptyOrMissing 判断目录不存在或没有内容。
 func dirEmptyOrMissing(dir string) bool {
+	files, err := dirHasFiles(dir)
+	return err == nil && !files
+}
+
+// dirHasFiles 判断目录里有没有内容。读不出来时返回错误，不能当成
+// 「有内容」——那会让提示的原因与真实原因不符。
+func dirHasFiles(dir string) (bool, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return os.IsNotExist(err)
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
 	}
-	return len(entries) == 0
+	return len(entries) > 0, nil
 }
 
 // dirHasUserData 判断目录里有没有用户数据。本应用自己的状态文件
