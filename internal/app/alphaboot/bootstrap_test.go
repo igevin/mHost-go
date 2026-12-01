@@ -531,7 +531,7 @@ func TestImportLegacyDataRejectsUnusableSource(t *testing.T) {
 		t.Fatalf("mkdir legacy: %v", err)
 	}
 	// manifest 在，但版本不是本应用支持的（v1/v2）
-	if err := os.WriteFile(filepath.Join(legacy, storage.FileManifest), []byte("{\n  \"version\": 3\n}\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(legacy, storage.FileManifest), []byte("{\n  \"version\": 3,\n  \"app_version\": \"9.9.9\",\n  \"updated_at\": \"2024-03-15T08:30:00Z\"\n}\n"), 0o600); err != nil {
 		t.Fatalf("write manifest: %v", err)
 	}
 	target := filepath.Join(base, "mHost-go")
@@ -606,7 +606,7 @@ func TestImportLegacyDataKeepsOtherSourceStates(t *testing.T) {
 	if err := os.MkdirAll(broken, 0o700); err != nil {
 		t.Fatalf("mkdir broken: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(broken, storage.FileManifest), []byte("{\n  \"version\": 3\n}\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(broken, storage.FileManifest), []byte("{\n  \"version\": 3,\n  \"app_version\": \"9.9.9\",\n  \"updated_at\": \"2024-03-15T08:30:00Z\"\n}\n"), 0o600); err != nil {
 		t.Fatalf("write manifest: %v", err)
 	}
 	good := filepath.Join(base, "mHost-data")
@@ -658,7 +658,7 @@ func TestImportLegacyDataKeepsStatesWhenBackingUp(t *testing.T) {
 	if err := os.MkdirAll(broken, 0o700); err != nil {
 		t.Fatalf("mkdir broken: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(broken, storage.FileManifest), []byte("{\n  \"version\": 3\n}\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(broken, storage.FileManifest), []byte("{\n  \"version\": 3,\n  \"app_version\": \"9.9.9\",\n  \"updated_at\": \"2024-03-15T08:30:00Z\"\n}\n"), 0o600); err != nil {
 		t.Fatalf("write manifest: %v", err)
 	}
 	good := filepath.Join(base, "mHost-data")
@@ -721,6 +721,75 @@ func TestRestoreBackupReportsFailure(t *testing.T) {
 	}
 }
 
+// #66 review：.DS_Store 之类的系统残留不算用户数据——在 Finder 里
+// 进过目录就永久跳过导入，用户的数据就再也迁不过来。
+func TestImportLegacyDataIgnoresSystemLeftovers(t *testing.T) {
+	base := t.TempDir()
+	legacy := filepath.Join(base, "mHost")
+	copyFixtureInto(t, "v2-full", legacy)
+	target := filepath.Join(base, "mHost-go")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatalf("mkdir target: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(target, ".DS_Store"), []byte("junk"), 0o600); err != nil {
+		t.Fatalf("write ds_store: %v", err)
+	}
+
+	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{legacy}, target)
+	if imported != legacy {
+		t.Fatalf("imported = %q, want %q (issues=%v)", imported, legacy, issues)
+	}
+	if _, err := os.Stat(filepath.Join(target, storage.FileManifest)); err != nil {
+		t.Fatalf("manifest missing after import: %v", err)
+	}
+}
+
+// #66 review：来源目录读不成存储目录时，要区分「版本读不了」（终态）
+// 与「读/解析失败」（可能是瞬时的，要重试）。
+func TestImportLegacyDataRetriesParseFailure(t *testing.T) {
+	base := t.TempDir()
+	legacy := filepath.Join(base, "mHost")
+	if err := os.MkdirAll(legacy, 0o700); err != nil {
+		t.Fatalf("mkdir legacy: %v", err)
+	}
+	// manifest 是坏的 JSON：源应用正在写文件时可能就是这个状态
+	if err := os.WriteFile(filepath.Join(legacy, storage.FileManifest), []byte("{not json"), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	target := filepath.Join(base, "mHost-go")
+
+	imported, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{legacy}, target)
+	if imported != "" {
+		t.Fatalf("imported = %q, want empty", imported)
+	}
+	if len(issues) == 0 {
+		t.Fatal("expected an issue for the unreadable source")
+	}
+	// 解析失败按可重试处理：下次启动还会再试
+	if got := readImportStates(target)[legacy]; got != importStatusPending {
+		t.Fatalf("import state = %q, want %q", got, importStatusPending)
+	}
+}
+
+// #66 review：读不出来的历史目录，提示也只出现一次。
+func TestImportLegacyDataReportsUnreadableDirOnce(t *testing.T) {
+	base := t.TempDir()
+	legacy := filepath.Join(base, "mHost")
+	if err := os.WriteFile(legacy, []byte("not a directory"), 0o600); err != nil {
+		t.Fatalf("write legacy file: %v", err)
+	}
+	target := filepath.Join(base, "mHost-go")
+
+	_, issues := importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{legacy}, target)
+	if len(issues) == 0 || issues[0].Code != "legacy_unreadable" {
+		t.Fatalf("issues = %v, want an unreadable notice", issues)
+	}
+	_, issues = importLegacyData(storage.NewStore(storage.NewOSVolume()), []string{legacy}, target)
+	if len(issues) != 0 {
+		t.Fatalf("issues = %v, want none on the second launch", issues)
+	}
+}
+
 // #66 review：用不了的候选不能一直挡着后面的候选（Linux 上
 // ~/.config/mHost 坏了，~/.local/share/mHost 里的数据仍要能导入）。
 func TestImportLegacyDataSkipsUnusableCandidate(t *testing.T) {
@@ -729,7 +798,7 @@ func TestImportLegacyDataSkipsUnusableCandidate(t *testing.T) {
 	if err := os.MkdirAll(broken, 0o700); err != nil {
 		t.Fatalf("mkdir broken: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(broken, storage.FileManifest), []byte("{\n  \"version\": 3\n}\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(broken, storage.FileManifest), []byte("{\n  \"version\": 3,\n  \"app_version\": \"9.9.9\",\n  \"updated_at\": \"2024-03-15T08:30:00Z\"\n}\n"), 0o600); err != nil {
 		t.Fatalf("write manifest: %v", err)
 	}
 	good := filepath.Join(base, "mHost-data")

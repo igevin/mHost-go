@@ -6,6 +6,7 @@ package alphaboot
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -203,6 +204,11 @@ func importLegacyData(store *storage.Store, legacyDirs []string, target string) 
 		if !manifestExists(dir) {
 			files, err := dirHasFiles(dir)
 			if err != nil {
+				// 读不出来的目录：记下来，别每次启动都刷同一句
+				if stateErr := writeImportState(target, dir, importStatusUnreadable); stateErr != nil {
+					notices = append(notices, importIssue(dir, stateErr)[0])
+					continue
+				}
 				notices = append(notices, app.StorageIssue{
 					Code:        "legacy_unreadable",
 					Severity:    app.SeverityWarning,
@@ -233,18 +239,24 @@ func importLegacyData(store *storage.Store, legacyDirs []string, target string) 
 	}
 
 	for _, source := range sources {
-		// 来源目录自己都读不成存储目录（manifest 版本不认识、内容损坏）：
-		// 记为终态，继续试下一个候选。这个来源重试也不会变好，记下来
-		// 就不再重复复制、重复刷屏。
+		// 来源目录自己都读不成存储目录：记下来，继续试下一个候选。
+		// 版本不受支持是终态（重试也不会变好）；读取/解析失败可能是
+		// 瞬时的（源应用正在写文件），按可重试处理，下次启动再试。
 		if _, err := store.Scan(source); err != nil {
-			if stateErr := writeImportState(target, source, importStatusRejected); stateErr != nil {
+			status := importStatusPending
+			message := fmt.Sprintf("Cannot read %s as a storage directory (%v); it will be imported on the next launch.", source, err)
+			if errors.Is(err, storage.ErrUnsupportedStorageVersion) {
+				status = importStatusRejected
+				message = fmt.Sprintf("%s uses a storage version this app cannot read (%v); nothing was imported from it.", source, err)
+			}
+			if stateErr := writeImportState(target, source, status); stateErr != nil {
 				return "", append(notices, importIssue(source, stateErr)[0])
 			}
 			notices = append(notices, app.StorageIssue{
 				Code:        "legacy_unusable",
 				Severity:    app.SeverityWarning,
 				Path:        source,
-				Message:     fmt.Sprintf("%s is not a usable storage directory (%v); nothing was imported from it.", source, err),
+				Message:     message,
 				Recoverable: true,
 			})
 			continue
@@ -390,6 +402,7 @@ const (
 	importStatusImported   = "imported"
 	importStatusSkipped    = "skipped"
 	importStatusNotStorage = "not_storage"
+	importStatusUnreadable = "unreadable"
 	importStatusRejected   = "rejected"
 	importStatusPending    = "pending"
 )
@@ -471,18 +484,14 @@ func dirHasFiles(dir string) (bool, error) {
 	return len(entries) > 0, nil
 }
 
-// dirHasUserData 判断目录里有没有用户数据。本应用自己的状态文件
-// 不算用户数据：它只记录「共享目录处理到哪一步了」。
+// dirHasUserData 判断目录里有没有本应用的用户数据。只认本应用认识的
+// 数据条目（manifest.json、profiles/ 等）：.DS_Store 这类系统残留
+// 不算——否则在 Finder 里点进目录就会让导入被永久跳过。
 func dirHasUserData(dir string) bool {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return false
-	}
-	for _, entry := range entries {
-		if entry.Name() == importStateFile {
-			continue
+	for _, entry := range storage.ImportEntries {
+		if _, err := os.Stat(filepath.Join(dir, entry)); err == nil {
+			return true
 		}
-		return true
 	}
 	return false
 }

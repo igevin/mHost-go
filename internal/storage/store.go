@@ -150,7 +150,7 @@ func (s *Store) readManifest(root string) (*Manifest, error) {
 		return nil, modelIssueError(rel, err)
 	}
 	if manifest.Version != 1 && manifest.Version != 2 {
-		return nil, validationIssueError(rel, fmt.Sprintf("unsupported storage version %d", manifest.Version))
+		return nil, unsupportedVersionError(rel, manifest.Version)
 	}
 	return &manifest, nil
 }
@@ -564,6 +564,22 @@ func modelScanIssue(rel string, err error) ScanIssue {
 
 func validationIssueError(rel, message string) error {
 	return &app.UIError{Kind: app.ErrorValidation, Path: rel, Message: message, Retryable: false}
+}
+
+// ErrUnsupportedStorageVersion 表示 manifest 的存储版本不受支持。
+// 它与「读取失败」「JSON 损坏」不同：版本读不了是终态，重试也不会
+// 变好，调用方据此决定要不要再试。
+var ErrUnsupportedStorageVersion = errors.New("unsupported storage version")
+
+// unsupportedVersionError 构造「版本不受支持」的错误，带上可判定的
+// sentinel（errors.Is 能识别）。
+func unsupportedVersionError(rel string, version int) error {
+	return &app.UIError{
+		Kind:    app.ErrorValidation,
+		Path:    rel,
+		Message: fmt.Sprintf("unsupported storage version %d", version),
+		Cause:   fmt.Errorf("%w %d", ErrUnsupportedStorageVersion, version),
+	}
 }
 
 func modelIssueError(rel string, err error) error {
