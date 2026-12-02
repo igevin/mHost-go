@@ -1,0 +1,126 @@
+{
+  "version": "1",
+  "description": "DNS 规则语料：规则集 + 查询 + 期望结果。dnsrule 与 dnsserver 的测试共用这份语料，Phase 4 的差分验收（#71）也用它。",
+  "cases": [
+    {
+      "name": "exact rule answers the domain itself",
+      "rules": [{ "pattern": "example.com", "ip": "192.0.2.1" }],
+      "query": { "name": "example.com", "type": "A" },
+      "expect": { "kind": "answer", "ip": "192.0.2.1" }
+    },
+    {
+      "name": "exact rule does not answer a subdomain",
+      "rules": [{ "pattern": "example.com", "ip": "192.0.2.1" }],
+      "query": { "name": "www.example.com", "type": "A" },
+      "expect": { "kind": "upstream" }
+    },
+    {
+      "name": "suffix rule answers the domain itself",
+      "rules": [{ "pattern": ".example.com", "ip": "192.0.2.2" }],
+      "query": { "name": "example.com", "type": "A" },
+      "expect": { "kind": "answer", "ip": "192.0.2.2" }
+    },
+    {
+      "name": "suffix rule answers a subdomain",
+      "rules": [{ "pattern": ".example.com", "ip": "192.0.2.2" }],
+      "query": { "name": "shop.example.com", "type": "A" },
+      "expect": { "kind": "answer", "ip": "192.0.2.2" }
+    },
+    {
+      "name": "suffix rule answers a deep subdomain",
+      "rules": [{ "pattern": ".example.com", "ip": "192.0.2.2" }],
+      "query": { "name": "a.b.example.com", "type": "A" },
+      "expect": { "kind": "answer", "ip": "192.0.2.2" }
+    },
+    {
+      "name": "wildcard rule answers a subdomain",
+      "rules": [{ "pattern": "*.example.com", "ip": "192.0.2.3" }],
+      "query": { "name": "shop.example.com", "type": "A" },
+      "expect": { "kind": "answer", "ip": "192.0.2.3" }
+    },
+    {
+      "name": "wildcard rule does not answer the domain itself",
+      "rules": [{ "pattern": "*.example.com", "ip": "192.0.2.3" }],
+      "query": { "name": "example.com", "type": "A" },
+      "expect": { "kind": "upstream" }
+    },
+    {
+      "name": "no rule means the query goes upstream",
+      "rules": [{ "pattern": "example.com", "ip": "192.0.2.1" }],
+      "query": { "name": "example.org", "type": "A" },
+      "expect": { "kind": "upstream" }
+    },
+    {
+      "name": "exact rule wins over suffix rule",
+      "rules": [
+        { "pattern": ".example.com", "ip": "192.0.2.2" },
+        { "pattern": "www.example.com", "ip": "192.0.2.1" }
+      ],
+      "query": { "name": "www.example.com", "type": "A" },
+      "expect": { "kind": "answer", "ip": "192.0.2.1" }
+    },
+    {
+      "name": "suffix rule wins over wildcard rule",
+      "rules": [
+        { "pattern": "*.example.com", "ip": "192.0.2.3" },
+        { "pattern": ".example.com", "ip": "192.0.2.2" }
+      ],
+      "query": { "name": "shop.example.com", "type": "A" },
+      "expect": { "kind": "answer", "ip": "192.0.2.2" }
+    },
+    {
+      "name": "longer suffix wins over shorter suffix",
+      "rules": [
+        { "pattern": ".example.com", "ip": "192.0.2.2" },
+        { "pattern": ".cdn.example.com", "ip": "192.0.2.4" }
+      ],
+      "query": { "name": "img.cdn.example.com", "type": "A" },
+      "expect": { "kind": "answer", "ip": "192.0.2.4" }
+    },
+    {
+      "name": "earlier rule wins when everything else is equal",
+      "rules": [
+        { "pattern": "example.com", "ip": "192.0.2.1" },
+        { "pattern": "example.com", "ip": "192.0.2.9" }
+      ],
+      "query": { "name": "example.com", "type": "A" },
+      "expect": { "kind": "answer", "ip": "192.0.2.1" }
+    },
+    {
+      "name": "ipv4 rule does not answer an AAAA query",
+      "rules": [{ "pattern": "example.com", "ip": "192.0.2.1" }],
+      "query": { "name": "example.com", "type": "AAAA" },
+      "expect": { "kind": "upstream" }
+    },
+    {
+      "name": "ipv6 rule answers an AAAA query",
+      "rules": [{ "pattern": "example.com", "ip": "2001:db8::1" }],
+      "query": { "name": "example.com", "type": "AAAA" },
+      "expect": { "kind": "answer", "ip": "2001:db8::1" }
+    },
+    {
+      "name": "rule without address leaves the query to the upstream",
+      "rules": [{ "pattern": "example.com", "ip": null }],
+      "query": { "name": "example.com", "type": "A" },
+      "expect": { "kind": "upstream" }
+    },
+    {
+      "name": "types other than A and AAAA go upstream",
+      "rules": [{ "pattern": "example.com", "ip": "192.0.2.1" }],
+      "query": { "name": "example.com", "type": "MX" },
+      "expect": { "kind": "upstream" }
+    },
+    {
+      "name": "trailing dot in the query still matches",
+      "rules": [{ "pattern": "example.com", "ip": "192.0.2.1" }],
+      "query": { "name": "example.com.", "type": "A" },
+      "expect": { "kind": "answer", "ip": "192.0.2.1" }
+    },
+    {
+      "name": "query name is case insensitive",
+      "rules": [{ "pattern": "www.example.com", "ip": "192.0.2.1" }],
+      "query": { "name": "WWW.EXAMPLE.COM", "type": "A" },
+      "expect": { "kind": "answer", "ip": "192.0.2.1" }
+    }
+  ]
+}
