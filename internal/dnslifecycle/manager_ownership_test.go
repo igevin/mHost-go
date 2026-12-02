@@ -1,0 +1,134 @@
+package dnslifecycle
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"testing"
+)
+
+// foreignRecord 造一个“别的实例留下的恢复记录”。
+func foreignRecord() RecoveryRecord {
+	return RecoveryRecord{Original: originalDNS, Owner: Owner{PID: 4242, Instance: "other"}}
+}
+
+// liveForeignManager 造一个管理器：store 里有一条别的实例留下的恢复记录，
+// 那个实例还活着，而且确实还是本应用的进程。
+func liveForeignManager(t *testing.T, dns *fakeDNS) (*Manager, *FileStore) {
+	t.Helper()
+	launcher := &fakeLauncher{}
+	manager, store := newTestManager(t, dns, launcher)
+	manager = managerWithOwner(manager, Owner{PID: 999, Instance: "mine"}, true)
+	manager.inspector = &stubInspector{owned: map[int]bool{4242: true}}
+	if err := store.Save(foreignRecord()); err != nil {
+		t.Fatal(err)
+	}
+	return manager, store
+}
+
+func TestManager_StopDoesNotRestoreAnotherLiveInstanceDNS(t *testing.T) {
+	// 别的实例正在服务系统 DNS，我们的 Stop 不能把它抢回来：它的 proxy
+	// 还在跑、UI 还显示“运行中”，系统 DNS 却已经不是 127.0.0.1，规则会
+	// 静默失效，而且它之后也没法正确恢复（记录被清掉了）。
+	dns := &fakeDNS{current: loopbackDNS}
+	manager, store := liveForeignManager(t, dns)
+
+	err := manager.Stop(context.Background())
+	if !errors.Is(err, ErrAnotherInstanceRunning) {
+		t.Fatalf("error = %v, want ErrAnotherInstanceRunning", err)
+	}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, loopbackDNS) {
+		t.Fatalf("system DNS was touched: %+v", got)
+	}
+	if len(dns.setCalls) != 0 {
+		t.Fatalf("system DNS was written: %+v", dns.setCalls)
+	}
+	pending, err := store.Pending()
+	if err != nil || !pending {
+		t.Fatalf("pending = %v, err = %v", pending, err)
+	}
+}
+
+func TestManager_StopRestoresStaleRecordOfDeadInstance(t *testing.T) {
+	// 记录的主人已经不在了（上次崩溃）：这时恢复系统 DNS 是对的，不能被
+	// 归属判断堵住。
+	dns := &fakeDNS{current: loopbackDNS}
+	manager, store := newTestManager(t, dns, &fakeLauncher{})
+	manager = managerWithOwner(manager, Owner{PID: 999, Instance: "mine"}, false)
+	if err := store.Save(foreignRecord()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := manager.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop(): %v", err)
+	}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, originalDNS) {
+		t.Fatalf("system DNS was not restored: %+v", got)
+	}
+	pending, err := store.Pending()
+	if err != nil || pending {
+		t.Fatalf("pending = %v, err = %v", pending, err)
+	}
+}
+
+func TestManager_RecoverForceRestoresAnotherLiveInstanceDNS(t *testing.T) {
+	// 用户明确要求“我的 DNS 还给我”时，强制恢复必须能绕过归属判断。
+	dns := &fakeDNS{current: loopbackDNS}
+	manager, store := liveForeignManager(t, dns)
+
+	if err := manager.RecoverForce(context.Background()); err != nil {
+		t.Fatalf("RecoverForce(): %v", err)
+	}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, originalDNS) {
+		t.Fatalf("system DNS was not restored: %+v", got)
+	}
+	pending, err := store.Pending()
+	if err != nil || pending {
+		t.Fatalf("pending = %v, err = %v", pending, err)
+	}
+}
+
+func TestManager_StopRestoresRecordFromSamePID(t *testing.T) {
+	// 同一个进程里的第二个 Manager（或者旧实例崩了、PID 被本进程复用）：
+	// 记录是我们自己的，要能恢复。
+	dns := &fakeDNS{current: loopbackDNS}
+	manager, store := newTestManager(t, dns, &fakeLauncher{})
+	manager = managerWithOwner(manager, Owner{PID: 999, Instance: "mine"}, true)
+	manager.inspector = &stubInspector{owned: map[int]bool{999: true}}
+	if err := store.Save(RecoveryRecord{
+		Original: originalDNS,
+		Owner:    Owner{PID: 999, Instance: "older-manager"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := manager.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop(): %v", err)
+	}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, originalDNS) {
+		t.Fatalf("system DNS was not restored: %+v", got)
+	}
+}
+
+func TestManager_StopDoesNotRestoreOwnerlessRecordOfLiveInstance(t *testing.T) {
+	// 没有实例标识的旧记录：如果它的主人还活着且确实是本应用，说明有人
+	// 正在服务，不能抢。
+	dns := &fakeDNS{current: loopbackDNS}
+	manager, store := newTestManager(t, dns, &fakeLauncher{})
+	manager = managerWithOwner(manager, Owner{PID: 999, Instance: "mine"}, true)
+	manager.inspector = &stubInspector{owned: map[int]bool{4242: true}}
+	if err := store.Save(RecoveryRecord{
+		Original: originalDNS,
+		Owner:    Owner{PID: 4242},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	err := manager.Stop(context.Background())
+	if !errors.Is(err, ErrAnotherInstanceRunning) {
+		t.Fatalf("error = %v, want ErrAnotherInstanceRunning", err)
+	}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, loopbackDNS) {
+		t.Fatalf("system DNS was touched: %+v", got)
+	}
+}
