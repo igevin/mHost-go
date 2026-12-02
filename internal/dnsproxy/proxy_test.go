@@ -2,15 +2,24 @@ package dnsproxy
 
 import (
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
+	"github.com/igevin/mHost-go/internal/dnsrule"
 	"github.com/igevin/mHost-go/internal/dnsserver"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
 func TestProxy_ForwardsDNSQuery(t *testing.T) {
-	backend, err := dnsserver.Start("127.0.0.1:0")
+	backend, err := dnsserver.Start(dnsserver.Options{
+		Listen: "127.0.0.1:0",
+		Rules: dnsrule.NewRuleSet("v1", []dnsrule.Rule{{
+			ID:      "r1",
+			Pattern: dnsrule.Pattern{Kind: dnsrule.KindExact, Domain: "phase0.test"},
+			IP:      netip.MustParseAddr("192.0.2.53"),
+		}}),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

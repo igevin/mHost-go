@@ -1,89 +1,477 @@
 package dnsserver
 
 import (
+	"context"
+	"errors"
 	"net"
+	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+
+	"github.com/igevin/mHost-go/internal/dnscache"
+	"github.com/igevin/mHost-go/internal/dnsrule"
 )
 
-func TestServer_RespondsToPhase0Query(t *testing.T) {
-	server, err := Start("127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = server.Close() })
+// fakeUpstream 是测试用的上游替身：记录收到的查询，按需返回应答。
+type fakeUpstream struct {
+	mu       sync.Mutex
+	calls    int
+	queries  [][]byte
+	response []byte
+	err      error
+	block    chan struct{}
+}
 
-	query := dnsmessage.Message{
-		Header: dnsmessage.Header{ID: 42, RecursionDesired: true},
+func (f *fakeUpstream) Exchange(ctx context.Context, query []byte) ([]byte, error) {
+	f.mu.Lock()
+	f.calls++
+	f.queries = append(f.queries, append([]byte(nil), query...))
+	f.mu.Unlock()
+
+	if f.block != nil {
+		select {
+		case <-f.block:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.response, nil
+}
+
+func (f *fakeUpstream) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func (f *fakeUpstream) lastQuery() []byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.queries) == 0 {
+		return nil
+	}
+	return f.queries[len(f.queries)-1]
+}
+
+func queryPacket(t *testing.T, id uint16, name string, queryType dnsmessage.Type, withEDNS bool) []byte {
+	t.Helper()
+	message := dnsmessage.Message{
+		Header: dnsmessage.Header{ID: id, RecursionDesired: true},
 		Questions: []dnsmessage.Question{{
-			Name:  dnsmessage.MustNewName("phase0.test."),
+			Name:  dnsmessage.MustNewName(name),
+			Type:  queryType,
+			Class: dnsmessage.ClassINET,
+		}},
+	}
+	if withEDNS {
+		message.Additionals = []dnsmessage.Resource{{
+			Header: dnsmessage.ResourceHeader{
+				Name:  dnsmessage.MustNewName("."),
+				Type:  dnsmessage.TypeOPT,
+				Class: dnsmessage.Class(1232),
+				TTL:   0x8000,
+			},
+			Body: &dnsmessage.OPTResource{},
+		}}
+	}
+	packet, err := message.Pack()
+	if err != nil {
+		t.Fatalf("pack query: %v", err)
+	}
+	return packet
+}
+
+func answerPacket(t *testing.T, name string, address string, ttl uint32) []byte {
+	t.Helper()
+	parsed, err := netip.ParseAddr(address)
+	if err != nil {
+		t.Fatalf("bad address %q: %v", address, err)
+	}
+	message := dnsmessage.Message{
+		Header: dnsmessage.Header{ID: 0, Response: true, RecursionAvailable: true},
+		Questions: []dnsmessage.Question{{
+			Name:  dnsmessage.MustNewName(name),
 			Type:  dnsmessage.TypeA,
 			Class: dnsmessage.ClassINET,
 		}},
 	}
-	packet, err := query.Pack()
-	if err != nil {
-		t.Fatal(err)
+	unmapped := parsed.Unmap()
+	if unmapped.Is4() {
+		message.Answers = []dnsmessage.Resource{{
+			Header: dnsmessage.ResourceHeader{
+				Name:  dnsmessage.MustNewName(name),
+				Type:  dnsmessage.TypeA,
+				Class: dnsmessage.ClassINET,
+				TTL:   ttl,
+			},
+			Body: &dnsmessage.AResource{A: unmapped.As4()},
+		}}
+	} else {
+		message.Answers = []dnsmessage.Resource{{
+			Header: dnsmessage.ResourceHeader{
+				Name:  dnsmessage.MustNewName(name),
+				Type:  dnsmessage.TypeAAAA,
+				Class: dnsmessage.ClassINET,
+				TTL:   ttl,
+			},
+			Body: &dnsmessage.AAAAResource{AAAA: unmapped.As16()},
+		}}
 	}
-	connection, err := net.Dial("udp", server.Addr())
+	packet, err := message.Pack()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("pack answer: %v", err)
+	}
+	return packet
+}
+
+func rulesWith(t *testing.T, version string, rules ...dnsrule.Rule) *dnsrule.RuleSet {
+	t.Helper()
+	return dnsrule.NewRuleSet(version, rules)
+}
+
+func rule(t *testing.T, id string, kind dnsrule.Kind, domain string, address string) dnsrule.Rule {
+	t.Helper()
+	parsed, err := netip.ParseAddr(address)
+	if err != nil {
+		t.Fatalf("bad address %q: %v", address, err)
+	}
+	return dnsrule.Rule{
+		ID:      id,
+		Pattern: dnsrule.Pattern{Kind: kind, Domain: domain},
+		IP:      parsed,
+	}
+}
+
+func TestStartRejectsNonLoopbackListener(t *testing.T) {
+	if _, err := Start(Options{Listen: "0.0.0.0:0"}); err == nil {
+		t.Fatal("expected a non-loopback listener to be rejected")
+	}
+}
+
+func TestStartRejectsLoopbackUpstream(t *testing.T) {
+	_, err := Start(Options{Listen: "127.0.0.1:0", Upstreams: []string{"127.0.0.1:5353"}})
+	if err == nil {
+		t.Fatal("expected a loopback upstream to be rejected")
+	}
+}
+
+func TestResolveAnswersFromRule(t *testing.T) {
+	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 30)}
+	rules := rulesWith(t, "v1", rule(t, "r1", dnsrule.KindExact, "example.com", "192.0.2.10"))
+
+	engine := NewEngine(EngineOptions{Rules: rules, Upstream: upstream})
+	response, err := engine.Resolve(context.Background(), queryPacket(t, 7, "example.com.", dnsmessage.TypeA, false))
+	if err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+
+	var message dnsmessage.Message
+	if err := message.Unpack(response); err != nil {
+		t.Fatalf("unpack response: %v", err)
+	}
+	if message.ID != 7 || !message.Response {
+		t.Fatalf("response header = %+v", message.Header)
+	}
+	if len(message.Answers) != 1 {
+		t.Fatalf("answers = %+v", message.Answers)
+	}
+	answer, ok := message.Answers[0].Body.(*dnsmessage.AResource)
+	if !ok {
+		t.Fatalf("answer body = %+v", message.Answers[0].Body)
+	}
+	if answer.A != [4]byte{192, 0, 2, 10} {
+		t.Fatalf("answer = %v", answer.A)
+	}
+	if upstream.callCount() != 0 {
+		t.Fatalf("upstream was queried %d times, want 0", upstream.callCount())
+	}
+}
+
+func TestResolveAAAAWithoutIPv6RuleGoesUpstream(t *testing.T) {
+	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "2001:db8::1", 30)}
+	rules := rulesWith(t, "v1", rule(t, "r1", dnsrule.KindExact, "example.com", "192.0.2.10"))
+
+	engine := NewEngine(EngineOptions{Rules: rules, Upstream: upstream})
+	if _, err := engine.Resolve(context.Background(), queryPacket(t, 1, "example.com.", dnsmessage.TypeAAAA, false)); err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	if upstream.callCount() != 1 {
+		t.Fatalf("upstream was queried %d times, want 1", upstream.callCount())
+	}
+}
+
+func TestResolveCachesUpstreamResponse(t *testing.T) {
+	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 30)}
+	engine := NewEngine(EngineOptions{Upstream: upstream})
+
+	for index := 0; index < 3; index++ {
+		if _, err := engine.Resolve(context.Background(), queryPacket(t, 1, "example.com.", dnsmessage.TypeA, false)); err != nil {
+			t.Fatalf("Resolve(): %v", err)
+		}
+	}
+	if upstream.callCount() != 1 {
+		t.Fatalf("upstream was queried %d times, want 1", upstream.callCount())
+	}
+}
+
+func TestResolveCacheEntryExpires(t *testing.T) {
+	now := time.Unix(0, 0)
+	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 1)}
+	cache := dnscache.New(dnscache.Options{Now: func() time.Time { return now }})
+	engine := NewEngine(EngineOptions{Upstream: upstream, Cache: cache})
+
+	if _, err := engine.Resolve(context.Background(), queryPacket(t, 1, "example.com.", dnsmessage.TypeA, false)); err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	now = now.Add(2 * time.Second)
+	if _, err := engine.Resolve(context.Background(), queryPacket(t, 2, "example.com.", dnsmessage.TypeA, false)); err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	if upstream.callCount() != 2 {
+		t.Fatalf("upstream was queried %d times, want 2", upstream.callCount())
+	}
+}
+
+func TestResolveRewritesIDOnCacheHit(t *testing.T) {
+	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 30)}
+	engine := NewEngine(EngineOptions{Upstream: upstream})
+
+	if _, err := engine.Resolve(context.Background(), queryPacket(t, 1, "example.com.", dnsmessage.TypeA, false)); err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	response, err := engine.Resolve(context.Background(), queryPacket(t, 99, "example.com.", dnsmessage.TypeA, false))
+	if err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	var message dnsmessage.Message
+	if err := message.Unpack(response); err != nil {
+		t.Fatalf("unpack response: %v", err)
+	}
+	if message.ID != 99 {
+		t.Fatalf("response ID = %d, want 99", message.ID)
+	}
+}
+
+func TestSetRulesClearsCacheOnVersionChange(t *testing.T) {
+	upstream := &fakeUpstream{response: answerPacket(t, "other.test.", "203.0.113.9", 300)}
+	engine := NewEngine(EngineOptions{
+		Upstream: upstream,
+		Rules:    rulesWith(t, "v1", rule(t, "r1", dnsrule.KindExact, "example.com", "192.0.2.10")),
+	})
+
+	query := queryPacket(t, 1, "other.test.", dnsmessage.TypeA, false)
+	if _, err := engine.Resolve(context.Background(), query); err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	if upstream.callCount() != 1 {
+		t.Fatalf("upstream was queried %d times, want 1", upstream.callCount())
+	}
+
+	// 同一版本换规则：缓存仍然可用。
+	engine.SetRules(rulesWith(t, "v1", rule(t, "r1", dnsrule.KindExact, "example.com", "192.0.2.11")))
+	if _, err := engine.Resolve(context.Background(), query); err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	if upstream.callCount() != 1 {
+		t.Fatalf("upstream was queried %d times, want 1", upstream.callCount())
+	}
+
+	// 版本变化：旧缓存必须作废。
+	engine.SetRules(rulesWith(t, "v2", rule(t, "r1", dnsrule.KindExact, "example.com", "192.0.2.10")))
+	if _, err := engine.Resolve(context.Background(), query); err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	if upstream.callCount() != 2 {
+		t.Fatalf("upstream was queried %d times, want 2", upstream.callCount())
+	}
+}
+
+func TestRuleWinsOverCachedUpstreamAnswer(t *testing.T) {
+	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 300)}
+	engine := NewEngine(EngineOptions{Upstream: upstream})
+
+	query := queryPacket(t, 1, "example.com.", dnsmessage.TypeA, false)
+	if _, err := engine.Resolve(context.Background(), query); err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	engine.SetRules(rulesWith(t, "v1", rule(t, "r1", dnsrule.KindExact, "example.com", "192.0.2.10")))
+
+	response, err := engine.Resolve(context.Background(), query)
+	if err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	var message dnsmessage.Message
+	if err := message.Unpack(response); err != nil {
+		t.Fatalf("unpack response: %v", err)
+	}
+	answer, ok := message.Answers[0].Body.(*dnsmessage.AResource)
+	if !ok {
+		t.Fatalf("answer body = %+v", message.Answers[0].Body)
+	}
+	if answer.A != [4]byte{192, 0, 2, 10} {
+		t.Fatalf("answer = %v, want the rule address", answer.A)
+	}
+}
+
+func TestResolveFailsFastWhenOverloaded(t *testing.T) {
+	upstream := &fakeUpstream{
+		response: answerPacket(t, "example.com.", "203.0.113.9", 30),
+		block:    make(chan struct{}),
+	}
+	engine := NewEngine(EngineOptions{Upstream: upstream, MaxConcurrent: 1})
+
+	first := make(chan error, 1)
+	go func() {
+		_, err := engine.Resolve(context.Background(), queryPacket(t, 1, "example.com.", dnsmessage.TypeA, false))
+		first <- err
+	}()
+
+	// 等第一个查询占满并发额度。
+	deadline := time.Now().Add(2 * time.Second)
+	for upstream.callCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+
+	_, err := engine.Resolve(context.Background(), queryPacket(t, 2, "example.com.", dnsmessage.TypeA, false))
+	if !errors.Is(err, ErrOverloaded) {
+		t.Fatalf("Resolve() error = %v, want ErrOverloaded", err)
+	}
+	close(upstream.block)
+	<-first
+}
+
+func TestResolveUpstreamTimeout(t *testing.T) {
+	upstream := &fakeUpstream{err: context.DeadlineExceeded}
+	engine := NewEngine(EngineOptions{Upstream: upstream, Timeout: 50 * time.Millisecond})
+
+	if _, err := engine.Resolve(context.Background(), queryPacket(t, 1, "example.com.", dnsmessage.TypeA, false)); err == nil {
+		t.Fatal("expected an error when the upstream fails")
+	}
+}
+
+func TestResolveForwardsEDNS0(t *testing.T) {
+	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 30)}
+	engine := NewEngine(EngineOptions{Upstream: upstream})
+
+	query := queryPacket(t, 1, "example.com.", dnsmessage.TypeA, true)
+	if _, err := engine.Resolve(context.Background(), query); err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	forwarded := upstream.lastQuery()
+	if len(forwarded) != len(query) {
+		t.Fatalf("forwarded query length = %d, want %d", len(forwarded), len(query))
+	}
+	var parsed dnsmessage.Message
+	if err := parsed.Unpack(forwarded); err != nil {
+		t.Fatalf("unpack forwarded query: %v", err)
+	}
+	if len(parsed.Additionals) != 1 || parsed.Additionals[0].Header.Type != dnsmessage.TypeOPT {
+		t.Fatalf("forwarded query additionals = %+v, want an OPT record", parsed.Additionals)
+	}
+}
+
+func TestResolveRuleAnswerKeepsEDNS0(t *testing.T) {
+	rules := rulesWith(t, "v1", rule(t, "r1", dnsrule.KindExact, "example.com", "192.0.2.10"))
+	engine := NewEngine(EngineOptions{Rules: rules})
+
+	response, err := engine.Resolve(context.Background(), queryPacket(t, 1, "example.com.", dnsmessage.TypeA, true))
+	if err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	var message dnsmessage.Message
+	if err := message.Unpack(response); err != nil {
+		t.Fatalf("unpack response: %v", err)
+	}
+	if len(message.Additionals) != 1 || message.Additionals[0].Header.Type != dnsmessage.TypeOPT {
+		t.Fatalf("response additionals = %+v, want an OPT record", message.Additionals)
+	}
+}
+
+func TestResolveNonAddressTypeGoesUpstream(t *testing.T) {
+	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 30)}
+	rules := rulesWith(t, "v1", rule(t, "r1", dnsrule.KindExact, "example.com", "192.0.2.10"))
+	engine := NewEngine(EngineOptions{Rules: rules, Upstream: upstream})
+
+	if _, err := engine.Resolve(context.Background(), queryPacket(t, 1, "example.com.", dnsmessage.TypeMX, false)); err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	if upstream.callCount() != 1 {
+		t.Fatalf("upstream was queried %d times, want 1", upstream.callCount())
+	}
+}
+
+func exchangeUDP(t *testing.T, addr string, packet []byte) []byte {
+	t.Helper()
+	connection, err := net.Dial("udp", addr)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
 	}
 	t.Cleanup(func() { _ = connection.Close() })
 	if err := connection.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
+		t.Fatalf("set deadline: %v", err)
 	}
 	if _, err := connection.Write(packet); err != nil {
-		t.Fatal(err)
+		t.Fatalf("write query: %v", err)
 	}
 	buffer := make([]byte, 65535)
 	n, err := connection.Read(buffer)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("read response: %v", err)
 	}
-	var response dnsmessage.Message
-	if err := response.Unpack(buffer[:n]); err != nil {
-		t.Fatal(err)
-	}
-	if response.ID != 42 || !response.Response || response.RCode != dnsmessage.RCodeSuccess {
-		t.Fatalf("response header = %+v", response.Header)
-	}
-	if len(response.Answers) != 1 {
-		t.Fatalf("answers = %+v", response.Answers)
-	}
-	answer, ok := response.Answers[0].Body.(*dnsmessage.AResource)
-	if !ok {
-		t.Fatalf("answer body = %+v", response.Answers[0].Body)
-	}
-	if got := answer.A; got != [4]byte{192, 0, 2, 53} {
-		t.Fatalf("answer = %v", got)
-	}
+	return buffer[:n]
 }
 
-func TestServer_CloseIsIdempotent(t *testing.T) {
-	server, err := Start("127.0.0.1:0")
+func TestServerAnswersOverUDP(t *testing.T) {
+	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 30)}
+	server, err := Start(Options{
+		Listen:   "127.0.0.1:0",
+		Upstream: upstream,
+		Rules:    rulesWith(t, "v1", rule(t, "r1", dnsrule.KindExact, "example.com", "192.0.2.10")),
+	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Start(): %v", err)
 	}
-	if err := server.Close(); err != nil {
-		t.Fatal(err)
+	t.Cleanup(func() { _ = server.Close() })
+
+	response := exchangeUDP(t, server.Addr(), queryPacket(t, 42, "example.com.", dnsmessage.TypeA, false))
+	var message dnsmessage.Message
+	if err := message.Unpack(response); err != nil {
+		t.Fatalf("unpack response: %v", err)
 	}
-	if err := server.Close(); err != nil {
-		t.Fatal(err)
+	if message.ID != 42 || !message.Response {
+		t.Fatalf("response header = %+v", message.Header)
+	}
+	answer, ok := message.Answers[0].Body.(*dnsmessage.AResource)
+	if !ok {
+		t.Fatalf("answer body = %+v", message.Answers[0].Body)
+	}
+	if answer.A != [4]byte{192, 0, 2, 10} {
+		t.Fatalf("answer = %v", answer.A)
 	}
 }
 
-func TestServer_CloseAllowsNilAfterStartupFailure(t *testing.T) {
+func TestServerCloseIsIdempotent(t *testing.T) {
+	server, err := Start(Options{Listen: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	if err := server.Close(); err != nil {
+		t.Fatalf("Close(): %v", err)
+	}
+	if err := server.Close(); err != nil {
+		t.Fatalf("Close(): %v", err)
+	}
+}
+
+func TestServerCloseAllowsNilAfterStartupFailure(t *testing.T) {
 	var server *Server
 	if err := server.Close(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestStart_RejectsNonLoopbackListener(t *testing.T) {
-	if _, err := Start("0.0.0.0:0"); err == nil {
-		t.Fatal("expected non-loopback listener to be rejected")
+		t.Fatalf("Close(): %v", err)
 	}
 }

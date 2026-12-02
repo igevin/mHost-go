@@ -1,0 +1,208 @@
+package dnsserver
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/igevin/mHost-go/internal/dnscache"
+	"github.com/igevin/mHost-go/internal/dnsrule"
+)
+
+// ErrOverloaded 表示并发查询超过上限。超限时快速失败，不排队。
+var ErrOverloaded = errors.New("too many concurrent DNS queries")
+
+// defaultTimeout 是单次上游查询的默认超时。
+const defaultTimeout = 3 * time.Second
+
+// defaultRuleTTL 是规则应答的默认 TTL。
+const defaultRuleTTL uint32 = 60
+
+// defaultNegativeTTL 是否定应答的默认缓存时间。
+const defaultNegativeTTL = 30 * time.Second
+
+// defaultMaxTTL 是单条应答的最长缓存时间。
+const defaultMaxTTL = time.Hour
+
+// Engine 是 DNS 查询的处理内核：先看规则，规则不命中才转发上游，
+// 上游的应答进缓存。
+//
+// 规则集可以热替换：SetRules 换上新规则集，版本变化时整块缓存作废。
+type Engine struct {
+	mu       sync.RWMutex
+	rules    *dnsrule.RuleSet
+	cache    *dnscache.Cache
+	upstream Upstream
+	slots    chan struct{}
+	timeout  time.Duration
+	ruleTTL  uint32
+}
+
+// EngineOptions 是引擎的配置。
+type EngineOptions struct {
+	// Rules 是初始规则集，可以为空。
+	Rules *dnsrule.RuleSet
+	// Cache 是应答缓存，可以为空（不缓存）。
+	Cache *dnscache.Cache
+	// Upstream 是上游，没有上游时所有非规则查询都会失败。
+	Upstream Upstream
+	// Timeout 是单次上游查询超时，0 表示用默认值。
+	Timeout time.Duration
+	// MaxConcurrent 是并发上游查询上限，0 表示用默认值。
+	MaxConcurrent int
+	// RuleTTL 是规则应答的 TTL，0 表示用默认值。
+	RuleTTL uint32
+}
+
+// defaultMaxConcurrent 是并发上游查询的默认上限。
+const defaultMaxConcurrent = 256
+
+// NewEngine 创建引擎。
+func NewEngine(options EngineOptions) *Engine {
+	timeout := options.Timeout
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+	maxConcurrent := options.MaxConcurrent
+	if maxConcurrent <= 0 {
+		maxConcurrent = defaultMaxConcurrent
+	}
+	ruleTTL := options.RuleTTL
+	if ruleTTL == 0 {
+		ruleTTL = defaultRuleTTL
+	}
+	cache := options.Cache
+	if cache == nil {
+		cache = dnscache.New(dnscache.Options{NegativeTTL: defaultNegativeTTL, MaxTTL: defaultMaxTTL})
+	}
+	return &Engine{
+		rules:    options.Rules,
+		cache:    cache,
+		upstream: options.Upstream,
+		slots:    make(chan struct{}, maxConcurrent),
+		timeout:  timeout,
+		ruleTTL:  ruleTTL,
+	}
+}
+
+// SetRules 热替换规则集。版本变化说明规则内容变了，缓存里的旧应答
+// 必须作废：那些应答是按旧规则或旧上游状态得出的。
+func (e *Engine) SetRules(rules *dnsrule.RuleSet) {
+	e.mu.Lock()
+	previous := e.rules
+	e.rules = rules
+	e.mu.Unlock()
+
+	if previous != nil && rules != nil && previous.Version == rules.Version {
+		return
+	}
+	e.cache.Clear()
+}
+
+// Rules 返回当前规则集。
+func (e *Engine) Rules() *dnsrule.RuleSet {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.rules
+}
+
+// Resolve 处理一次查询，返回应答报文。
+func (e *Engine) Resolve(ctx context.Context, query []byte) ([]byte, error) {
+	parsed, err := parseQuery(query)
+	if err != nil {
+		return nil, err
+	}
+	if parsed.Header.Response {
+		return nil, fmt.Errorf("not a DNS query")
+	}
+
+	key := cacheKey(parsed)
+
+	// 规则优先于缓存：规则随时可能被改，缓存里的旧应答不能压在规则上面。
+	if answer, ok, err := e.answerFromRules(parsed); ok {
+		if err != nil {
+			return nil, err
+		}
+		return answer, nil
+	}
+
+	if cached, ok := e.cache.Get(key); ok {
+		return withID(cached, parsed.Header.ID)
+	}
+
+	response, err := e.exchangeUpstream(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	e.storeInCache(key, response)
+	return withID(response, parsed.Header.ID)
+}
+
+// answerFromRules 按规则作答。没命中规则时返回 ok=false，交给上游。
+func (e *Engine) answerFromRules(parsed parsedQuery) ([]byte, bool, error) {
+	family, supported := familyForType(parsed.Question.Type)
+	if !supported {
+		return nil, false, nil
+	}
+	rules := e.Rules()
+	if rules == nil {
+		return nil, false, nil
+	}
+	rule, ok := rules.Lookup(parsed.Question.Name.String(), family)
+	if !ok {
+		return nil, false, nil
+	}
+	answer, err := synthesizeRuleAnswer(parsed, rule, e.ruleTTL)
+	if err != nil {
+		return nil, true, fmt.Errorf("build rule answer: %w", err)
+	}
+	return answer, true, nil
+}
+
+// exchangeUpstream 转发查询到上游。并发超过上限时立刻失败，不排队。
+func (e *Engine) exchangeUpstream(ctx context.Context, query []byte) ([]byte, error) {
+	select {
+	case e.slots <- struct{}{}:
+		defer func() { <-e.slots }()
+	default:
+		return nil, ErrOverloaded
+	}
+	if e.upstream == nil {
+		return nil, fmt.Errorf("no upstream configured")
+	}
+	ctx, cancel := context.WithTimeout(ctx, e.timeout)
+	defer cancel()
+	return e.upstream.Exchange(ctx, query)
+}
+
+// storeInCache 按应答的 TTL 缓存；否定应答走单独的短 TTL。
+func (e *Engine) storeInCache(key dnscache.Key, response []byte) {
+	ttl, negative := responseTTL(response)
+	if ttl <= 0 {
+		return
+	}
+	if negative {
+		e.cache.PutNegative(key, response, ttl)
+		return
+	}
+	e.cache.Put(key, response, ttl)
+}
+
+// responseTTL 从应答报文里取 TTL，并判断是不是否定应答。
+func responseTTL(response []byte) (time.Duration, bool) {
+	rcode, answers, minimumTTL, ok := parseResponseInfo(response)
+	if !ok {
+		return 0, false
+	}
+	if rcode != 0 {
+		// NXDOMAIN 之类：否定应答，缓存时间单独更短。
+		return time.Minute, true
+	}
+	if answers == 0 {
+		// NOERROR 但没有答案（NODATA）跟否定应答一样，不值得缓存很久。
+		return time.Minute, true
+	}
+	return time.Duration(minimumTTL) * time.Second, false
+}
