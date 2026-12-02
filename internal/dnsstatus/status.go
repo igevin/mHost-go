@@ -140,8 +140,9 @@ func Evaluate(snapshot Snapshot) Verdict {
 		Actions: []Action{ActionStop},
 	}
 	if snapshot.Encrypted {
+		// 加密 DNS 的具体提示由界面单独一行给出（更醒目，也不用在
+		// 这里重复一遍）。这里只把它标成需要注意的状态。
 		verdict.Warning = true
-		verdict.Detail += " The system encrypted DNS is on, and it may bypass the local proxy — encrypted lookups will not follow your DNS profiles."
 	}
 	return verdict
 }

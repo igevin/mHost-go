@@ -102,7 +102,8 @@ func TestEvaluateWarnsAboutEncryptedDNS(t *testing.T) {
 	if !verdict.Warning {
 		t.Fatal("the encrypted DNS hint should be a warning")
 	}
-	if !contains(verdict.Detail, "encrypted") {
+	// 提示文字由界面单独一行给出，判定里不重复一遍。
+	if contains(verdict.Detail, "encrypted") {
 		t.Fatalf("detail = %q", verdict.Detail)
 	}
 }
