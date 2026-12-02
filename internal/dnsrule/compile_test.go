@@ -104,11 +104,15 @@ func TestCompile(t *testing.T) {
 			wantIDs: []string{"r1", "r1"},
 		},
 		{
-			name:    "invalid domain is rejected",
+			name:    "invalid domain is skipped but the other rules stay",
 			version: "v1",
 			profiles: []storage.Profile{
-				dnsProfile("lab", true, hostRule("r1", ipPtr(t, "192.0.2.1"), []string{"not a domain"}, true)),
+				dnsProfile("lab", true,
+					hostRule("r1", ipPtr(t, "192.0.2.1"), []string{"not a domain"}, true),
+					hostRule("r2", ipPtr(t, "192.0.2.2"), []string{"example.com"}, true),
+				),
 			},
+			wantIDs: []string{"r2"},
 			wantErr: true,
 		},
 		{
@@ -123,14 +127,14 @@ func TestCompile(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ruleSet, err := Compile(tc.version, tc.profiles)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("Compile() = %+v, want error", ruleSet)
-				}
-				return
+			if tc.wantErr && err == nil {
+				t.Fatalf("Compile() = %+v, want error", ruleSet)
 			}
-			if err != nil {
+			if !tc.wantErr && err != nil {
 				t.Fatalf("Compile(): %v", err)
+			}
+			if ruleSet == nil {
+				t.Fatal("Compile() returned no rule set")
 			}
 			rules := ruleSet.Rules()
 			if len(rules) != len(tc.wantIDs) {

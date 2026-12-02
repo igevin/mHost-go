@@ -167,6 +167,12 @@ func skipWireRecord(payload []byte, offset int) (int, error) {
 	return next, nil
 }
 
+// rcodeSuccess 与 rcodeNameError 是应答码里我们需要区分的两种。
+const (
+	rcodeSuccess   = 0
+	rcodeNameError = 3
+)
+
 // parseResponseInfo 解析应答报文，返回应答码、答案条数与答案里的最小 TTL。
 func parseResponseInfo(payload []byte) (rcode uint16, answers int, minimumTTL uint32, ok bool) {
 	if len(payload) < headerSize {

@@ -26,6 +26,10 @@ const defaultNegativeTTL = 30 * time.Second
 // defaultMaxTTL 是单条应答的最长缓存时间。
 const defaultMaxTTL = time.Hour
 
+// defaultMaxCacheEntries 是默认缓存的最大条目数。桌面端长时间运行，
+// 条目数不能无上限地长。
+const defaultMaxCacheEntries = 4096
+
 // Engine 是 DNS 查询的处理内核：先看规则，规则不命中才转发上游，
 // 上游的应答进缓存。
 //
@@ -75,7 +79,11 @@ func NewEngine(options EngineOptions) *Engine {
 	}
 	cache := options.Cache
 	if cache == nil {
-		cache = dnscache.New(dnscache.Options{NegativeTTL: defaultNegativeTTL, MaxTTL: defaultMaxTTL})
+		cache = dnscache.New(dnscache.Options{
+			NegativeTTL: defaultNegativeTTL,
+			MaxTTL:      defaultMaxTTL,
+			MaxEntries:  defaultMaxCacheEntries,
+		})
 	}
 	return &Engine{
 		rules:    options.Rules,
@@ -106,6 +114,11 @@ func (e *Engine) Rules() *dnsrule.RuleSet {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.rules
+}
+
+// Cache 返回引擎用的应答缓存。
+func (e *Engine) Cache() *dnscache.Cache {
+	return e.cache
 }
 
 // Resolve 处理一次查询，返回应答报文。
@@ -191,18 +204,24 @@ func (e *Engine) storeInCache(key dnscache.Key, response []byte) {
 }
 
 // responseTTL 从应答报文里取 TTL，并判断是不是否定应答。
+//
+// 只有 NXDOMAIN 与 NODATA 算否定应答：SERVFAIL、REFUSED 这些是上游出
+// 问题了，缓存下来会把一次瞬时故障放大成持续故障。
 func responseTTL(response []byte) (time.Duration, bool) {
 	rcode, answers, minimumTTL, ok := parseResponseInfo(response)
 	if !ok {
 		return 0, false
 	}
-	if rcode != 0 {
-		// NXDOMAIN 之类：否定应答，缓存时间单独更短。
+	switch rcode {
+	case rcodeSuccess:
+		if answers == 0 {
+			// NOERROR 但没有答案（NODATA）跟否定应答一样，不值得缓存很久。
+			return time.Minute, true
+		}
+	case rcodeNameError:
 		return time.Minute, true
-	}
-	if answers == 0 {
-		// NOERROR 但没有答案（NODATA）跟否定应答一样，不值得缓存很久。
-		return time.Minute, true
+	default:
+		return 0, false
 	}
 	return time.Duration(minimumTTL) * time.Second, false
 }

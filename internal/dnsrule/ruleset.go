@@ -2,7 +2,6 @@ package dnsrule
 
 import (
 	"net/netip"
-	"sort"
 )
 
 // Family 是查询的地址族，用于在多条同名规则里挑出能回答该查询的那条。
@@ -68,11 +67,14 @@ func (rs *RuleSet) Len() int {
 // 优先级：精确 > 后缀 > 通配；同一类里域名更长（更具体）的优先；
 // 完全同级时先出现的规则优先。地址族不符的规则会被跳过，因此
 // “只有 A 记录”的域名在 AAAA 查询上会落到上游。
+//
+// 单趟扫完所有规则，不排序、不分配：每个 DNS 查询都要走这里。
 func (rs *RuleSet) Lookup(name string, family Family) (Rule, bool) {
 	if rs == nil {
 		return Rule{}, false
 	}
-	candidates := make([]Rule, 0, len(rs.rules))
+	var best Rule
+	found := false
 	for _, rule := range rs.rules {
 		if !rule.Pattern.Matches(name) {
 			continue
@@ -80,15 +82,11 @@ func (rs *RuleSet) Lookup(name string, family Family) (Rule, bool) {
 		if !familyMatches(rule.IP, family) {
 			continue
 		}
-		candidates = append(candidates, rule)
+		if !found || moreSpecific(rule, best) {
+			best, found = rule, true
+		}
 	}
-	if len(candidates) == 0 {
-		return Rule{}, false
-	}
-	sort.SliceStable(candidates, func(left, right int) bool {
-		return moreSpecific(candidates[left], candidates[right])
-	})
-	return candidates[0], true
+	return best, found
 }
 
 // moreSpecific 判断 left 是否比 right 更具体（left 更该赢）。

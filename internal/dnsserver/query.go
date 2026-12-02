@@ -133,9 +133,14 @@ func withID(response []byte, id uint16) ([]byte, error) {
 
 // cacheKey 是查询在缓存里的键。
 func cacheKey(query parsedQuery) dnscache.Key {
-	return dnscache.Key{
+	key := dnscache.Key{
 		Name:  strings.ToLower(query.Question.Name.String()),
 		Type:  uint16(query.Question.Type),
 		Class: uint16(query.Question.Class),
 	}
+	if query.EDNS != nil {
+		key.DO = query.EDNS.DO
+		key.UDPSize = query.EDNS.UDPSize
+	}
+	return key
 }

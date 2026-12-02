@@ -10,11 +10,17 @@ import (
 	"time"
 )
 
-// Key 是一次查询的缓存键：域名加上查询类型与类别。
+// Key 是一次查询的缓存键：域名加上查询类型与类别，以及 EDNS0 的两个
+// 影响应答内容的参数。
+//
+// DO 位与客户端 advertised 的 UDP 载荷大小必须进键：缓存里存的是完整
+// 应答报文（含 OPT 记录），DNSSEC 数据与请求不匹配时不能互拿。
 type Key struct {
-	Name  string
-	Type  uint16
-	Class uint16
+	Name    string
+	Type    uint16
+	Class   uint16
+	DO      bool
+	UDPSize uint16
 }
 
 // Options 是缓存的可选项。

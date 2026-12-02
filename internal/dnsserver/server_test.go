@@ -3,6 +3,7 @@ package dnsserver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
@@ -143,6 +144,23 @@ func nxdomainPacket(t *testing.T, name string) []byte {
 	packet, err := message.Pack()
 	if err != nil {
 		t.Fatalf("pack nxdomain: %v", err)
+	}
+	return packet
+}
+
+func servfailPacket(t *testing.T, name string) []byte {
+	t.Helper()
+	message := dnsmessage.Message{
+		Header: dnsmessage.Header{ID: 0, Response: true, RCode: dnsmessage.RCodeServerFailure},
+		Questions: []dnsmessage.Question{{
+			Name:  dnsmessage.MustNewName(name),
+			Type:  dnsmessage.TypeA,
+			Class: dnsmessage.ClassINET,
+		}},
+	}
+	packet, err := message.Pack()
+	if err != nil {
+		t.Fatalf("pack servfail: %v", err)
 	}
 	return packet
 }
@@ -319,6 +337,53 @@ func TestResolveUpstreamNXDOMAINIsReturned(t *testing.T) {
 	}
 	if rcode != uint16(dnsmessage.RCodeNameError) {
 		t.Fatalf("rcode = %d, want %d", rcode, dnsmessage.RCodeNameError)
+	}
+}
+
+func TestResolveDoesNotCacheServfail(t *testing.T) {
+	upstream := &fakeUpstream{response: servfailPacket(t, "broken.test.")}
+	engine := NewEngine(EngineOptions{Upstream: upstream})
+
+	query := queryPacket(t, 1, "broken.test.", dnsmessage.TypeA, false)
+	for index := 0; index < 2; index++ {
+		if _, err := engine.Resolve(context.Background(), query); err != nil {
+			t.Fatalf("Resolve(): %v", err)
+		}
+	}
+	if upstream.callCount() != 2 {
+		t.Fatalf("upstream was queried %d times, want 2 (SERVFAIL must not be cached)", upstream.callCount())
+	}
+}
+
+func TestResolveSeparatesEDNSQueriesInCache(t *testing.T) {
+	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 300)}
+	engine := NewEngine(EngineOptions{Upstream: upstream})
+
+	// 带 EDNS0（DO 位为 1）的查询与不带的不共用缓存条目：缓存里存的是
+	// 完整应答报文（含 OPT 记录），DNSSEC 请求不能拿非 DNSSEC 的应答。
+	if _, err := engine.Resolve(context.Background(), queryPacket(t, 1, "example.com.", dnsmessage.TypeA, true)); err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	if _, err := engine.Resolve(context.Background(), queryPacket(t, 2, "example.com.", dnsmessage.TypeA, false)); err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	if upstream.callCount() != 2 {
+		t.Fatalf("upstream was queried %d times, want 2", upstream.callCount())
+	}
+}
+
+func TestDefaultCacheIsBounded(t *testing.T) {
+	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 3600)}
+	engine := NewEngine(EngineOptions{Upstream: upstream})
+
+	for index := 0; index < defaultMaxCacheEntries+10; index++ {
+		name := fmt.Sprintf("host-%d.test.", index)
+		if _, err := engine.Resolve(context.Background(), queryPacket(t, 1, name, dnsmessage.TypeA, false)); err != nil {
+			t.Fatalf("Resolve(): %v", err)
+		}
+	}
+	if size := engine.Cache().Len(); size > defaultMaxCacheEntries {
+		t.Fatalf("cache holds %d entries, want at most %d", size, defaultMaxCacheEntries)
 	}
 }
 
