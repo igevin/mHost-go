@@ -63,6 +63,11 @@ func (s *Source) Dir() string {
 func (s *Source) Load() (*dnsrule.RuleSet, error) {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
+		if os.IsNotExist(err) {
+			// 目录还不存在：用户还没建过 DNS Profile。这是正常的空状态，
+			// 不是坏文件 —— 报成错误会让每次启动都挂一条假 issue。
+			return dnsrule.NewRuleSet(emptyVersion(), nil), nil
+		}
 		return nil, fmt.Errorf("read DNS profile directory %s: %w", s.dir, err)
 	}
 	names := make([]string, 0, len(entries))
@@ -137,6 +142,11 @@ func looksLikeDNSProfile(data []byte) (bool, error) {
 	return mode == string(storage.ModeDNS), nil
 }
 
+// emptyVersion 是空规则集的版本号。
+func emptyVersion() string {
+	return "fs-empty"
+}
+
 // problem 报一个非致命问题。
 func (s *Source) problem(file string, err error) {
 	if s.onProblem == nil {
@@ -150,6 +160,10 @@ func (s *Source) problem(file string, err error) {
 func (s *Source) Fingerprint() (string, error) {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
+		if os.IsNotExist(err) {
+			// 目录还不存在：当成空目录。监视器要继续活着，等目录出现。
+			return emptyVersion(), nil
+		}
 		return "", fmt.Errorf("read DNS profile directory %s: %w", s.dir, err)
 	}
 	names := make([]string, 0, len(entries))
@@ -185,7 +199,9 @@ func (s *Source) Watch(ctx context.Context, interval time.Duration, onChange fun
 	}
 	fingerprint, err := s.Fingerprint()
 	if err != nil {
-		return err
+		// 第一次读不到不算监视失败：目录可能还没建出来。继续轮询，等它
+		// 出现 —— 监视器一死，外部改动规则文件就再也不会被发现了。
+		fingerprint = ""
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

@@ -10,6 +10,7 @@ import (
 	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/dnslifecycle"
 	"github.com/igevin/mHost-go/internal/dnsreload"
+	"github.com/igevin/mHost-go/internal/dnsrule"
 	"github.com/igevin/mHost-go/internal/dnsruntime"
 	"github.com/igevin/mHost-go/internal/storage"
 )
@@ -36,6 +37,9 @@ func dnsRuntime(dataDir string) (*dnsruntime.Runtime, *dnsreload.Controller, []a
 	upstream := dnslifecycle.NewUpstreamSource()
 
 	source := dnsreload.NewSource(filepath.Join(dataDir, storage.DirProfiles, string(storage.ModeDNS)))
+	// 目录先建出来：用户第一次建 DNS Profile 时不用等第一次写入失败。
+	_ = os.MkdirAll(filepath.Join(dataDir, storage.DirProfiles, string(storage.ModeDNS)), 0o700)
+
 	var issues []app.StorageIssue
 	rules, err := source.Load()
 	if err != nil {
@@ -44,12 +48,17 @@ func dnsRuntime(dataDir string) (*dnsruntime.Runtime, *dnsreload.Controller, []a
 		// 但问题必须可见：规则文件坏了而界面不说，用户只看到“DNS 模式
 		// 运行中”却一条规则都不生效。文件监视器只在内容变化时才重载，
 		// 所以这条错误不会自己消失。
-		rules = nil
 		issues = append(issues, app.StorageIssue{
 			Code: "dns_rules_unreadable", Severity: app.SeverityError,
 			Message: "The DNS rules could not be loaded",
 			Detail:  err.Error(), Recoverable: true,
 		})
+	}
+	if rules == nil {
+		// 整批规则读不出来：没有规则可用，但也不要拿空规则冒充“加载
+		// 成功”。空规则集与 nil 的区别在这里不重要（DNS 模式还没开），
+		// 真正的问题是上面的 issue 已经把原因说清楚了。
+		rules = dnsrule.NewRuleSet("fs-empty", nil)
 	}
 	runtime, err := dnsruntime.New(dnsruntime.Options{
 		Store:          store,

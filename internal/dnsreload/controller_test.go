@@ -166,10 +166,30 @@ func TestControllerReloadUpdatesRulesAndReportsBadDomain(t *testing.T) {
 	}
 }
 
-func TestControllerReloadFailsWhenDirectoryIsMissing(t *testing.T) {
-	controller := NewController(NewSource(filepath.Join(t.TempDir(), "missing")), &fakeSetter{})
+func TestControllerReloadTreatsAMissingDirectoryAsEmpty(t *testing.T) {
+	// 目录还不存在（用户还没建过 DNS Profile）是正常的空状态，不是坏
+	// 文件：报成错误会让每次启动都挂一条假 issue，监视器也会一死，
+	// 外部改动规则文件再也不会被重载。
+	engine := &fakeSetter{}
+	controller := NewController(NewSource(filepath.Join(t.TempDir(), "missing")), engine)
+	if err := controller.Reload(); err != nil {
+		t.Fatalf("Reload(): %v", err)
+	}
+	if engine.last() == nil || engine.last().Len() != 0 {
+		t.Fatalf("engine rules = %+v, want none", engine.last())
+	}
+}
+
+func TestControllerReloadFailsWhenAProfileFileIsBroken(t *testing.T) {
+	// 目录里的文件坏了才是致命问题：那个 Profile 的规则会静默消失，
+	// 旧规则必须留着。
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "broken.json"), []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	controller := NewController(NewSource(dir), &fakeSetter{})
 	if err := controller.Reload(); err == nil {
-		t.Fatal("expected an error for a missing directory")
+		t.Fatal("expected an error for a broken profile file")
 	}
 }
 

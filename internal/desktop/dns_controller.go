@@ -25,6 +25,8 @@ type DNSRuntime interface {
 	RecoverLeftovers(ctx context.Context) error
 	// Status 采集运行时的状态快照。
 	Status(ctx context.Context) (dnsruntime.Status, error)
+	// Running 报告 DNS 模式是否还开着。
+	Running() bool
 	// Errors 报告运行期错误（比如 proxy 猝死）。
 	Errors() <-chan error
 }
@@ -122,7 +124,17 @@ func (m *DNSWorkbenchModel) StartDNSMode() {
 	m.BusyLabel = "Turning DNS mode on…"
 	m.Problem = nil
 	m.runAsync(func() {
-		err := m.Runtime.Start(ctx)
+		// 会话还活着时不能直接 Start：旧的 server 还占着端口，新 server
+		// 起不来，用户只会看到 “address already in use”。先停后开。
+		var err error
+		if m.Runtime.Running() {
+			if stopErr := m.Runtime.Stop(ctx); stopErr != nil {
+				err = stopErr
+			}
+		}
+		if err == nil {
+			err = m.Runtime.Start(ctx)
+		}
 		m.dispatch(func() {
 			if !m.current(id) {
 				return

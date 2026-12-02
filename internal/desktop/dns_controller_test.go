@@ -24,6 +24,7 @@ type fakeDNSRuntime struct {
 	runtimeErr error
 	started    bool
 	stopped    bool
+	running    bool
 	errors     chan error
 }
 
@@ -31,8 +32,8 @@ func newFakeDNSRuntime() *fakeDNSRuntime {
 	return &fakeDNSRuntime{errors: make(chan error, 1)}
 }
 
-func (f *fakeDNSRuntime) Start(context.Context) error    { f.started = true; return nil }
-func (f *fakeDNSRuntime) Stop(context.Context) error     { f.stopped = true; return nil }
+func (f *fakeDNSRuntime) Start(context.Context) error    { f.started = true; f.running = true; return nil }
+func (f *fakeDNSRuntime) Stop(context.Context) error     { f.stopped = true; f.running = false; return nil }
 func (f *fakeDNSRuntime) Shutdown(context.Context) error { f.stopped = true; return nil }
 func (f *fakeDNSRuntime) RecoverLeftovers(context.Context) error {
 	return nil
@@ -40,6 +41,7 @@ func (f *fakeDNSRuntime) RecoverLeftovers(context.Context) error {
 func (f *fakeDNSRuntime) Status(context.Context) (dnsruntime.Status, error) {
 	return f.status, f.statusErr
 }
+func (f *fakeDNSRuntime) Running() bool        { return f.running }
 func (f *fakeDNSRuntime) Errors() <-chan error { return f.errors }
 
 // dnsHarness 模拟界面线程：worker 把结果排进队列，由测试线程执行。
@@ -267,5 +269,23 @@ func TestAlphaRecoversAndShutsDownTheDNSRuntime(t *testing.T) {
 	}
 	if err := model.ShutdownDNS(context.Background()); err != nil {
 		t.Fatalf("ShutdownDNS: %v", err)
+	}
+}
+
+func TestDNSTurnOnRestartsTheRunningSession(t *testing.T) {
+	// 会话还活着时不能直接 Start：旧的 server 还占着端口，新 server 起
+	// 不来，用户只会看到 “address already in use”。先停后开。
+	runtime := newFakeDNSRuntime()
+	runtime.running = true
+	harness := newDNSWorkbenchWithRuntime(runtime)
+	model := harness.model
+
+	model.StartDNSMode()
+	harness.drain()
+	if !runtime.stopped {
+		t.Fatal("the previous session was not stopped")
+	}
+	if !runtime.started {
+		t.Fatal("the session was not restarted")
 	}
 }

@@ -283,6 +283,13 @@ type Status struct {
 	ManualRecovery bool
 }
 
+// Running 报告本地 DNS server 是否在跑（DNS 模式是否开着）。
+func (r *Runtime) Running() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.server != nil
+}
+
 // Rules 返回当前的规则集。
 func (r *Runtime) Rules() *dnsrule.RuleSet {
 	r.mu.Lock()
@@ -329,6 +336,17 @@ func (r *Runtime) Status(ctx context.Context) (Status, error) {
 		status.Service = record.Original.Service
 		if current, err := r.options.SystemDNS.Current(ctx, status.Service); err == nil {
 			status.SystemServers = current.Servers
+		}
+	}
+	// 活动服务优先：用户在接管期间换了网络（Wi-Fi → 以太网）时，活动服务
+	// 的 DNS 根本没被接管（解析走 ISP），而记录里的 Wi-Fi 仍指着
+	// 127.0.0.1 —— 只看记录会误判成“运行中”，实际规则不生效。
+	if provider, ok := r.options.SystemDNS.(dnslifecycle.ActiveServiceProvider); ok {
+		if active, err := provider.ActiveService(ctx); err == nil && active != "" {
+			if current, err := r.options.SystemDNS.Current(ctx, active); err == nil {
+				status.Service = active
+				status.SystemServers = current.Servers
+			}
 		}
 	}
 	if encrypted, err := r.EncryptedDNS(ctx); err == nil {
