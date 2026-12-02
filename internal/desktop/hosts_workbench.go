@@ -796,6 +796,9 @@ func (m *HostsWorkbenchModel) GoToFirstProblem() {
 // RequestQuit 在真正可能丢失草稿时改为展示选择框。写入中的 Apply 仍按
 // 原安全门禁等待；写入完成后若仍有未保存草稿，再展示选择而不是自动退出。
 func (m *HostsWorkbenchModel) RequestQuit() bool {
+	// 编辑器里的改动是一帧一帧折回草稿的：敲完最后一个字符立刻按 Cmd-Q，
+	// 那一笔可能还没折进去。先同步一次，别把刚输入的内容丢掉。
+	m.SyncFromEditor()
 	if m.quitDiscard {
 		return true
 	}

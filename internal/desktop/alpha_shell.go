@@ -773,6 +773,12 @@ func (m *AlphaModel) dataPathRow(c *ui.Context, label, path string) {
 // hosts 侧干净、但 DNS 侧有草稿时，这里弹自己的选择框。直接 return
 // false 而不给出路会把应用变成退不出去。
 func (m *AlphaModel) RequestQuit() bool {
+	// 编辑器里的改动是一帧一帧折回草稿的：用户敲完最后一个字符立刻按
+	// Cmd-Q，那一笔可能还没折进去。先同步一次，别把刚输入的内容丢掉。
+	m.Hosts.SyncFromEditor()
+	if m.DNS != nil {
+		m.DNS.SyncFromEditor()
+	}
 	// hosts 正在写系统 hosts：等它写完（hosts 自己的门禁会等）。
 	if m.Hosts.Phase == HostsPhaseApplying {
 		return m.Hosts.RequestQuit()
