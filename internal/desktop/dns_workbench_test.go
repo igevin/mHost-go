@@ -2,10 +2,12 @@ package desktop
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	app "github.com/igevin/mHost-go/internal/app"
+	"github.com/igevin/mHost-go/internal/app/alphaboot"
 	"github.com/igevin/mHost-go/internal/app/dnssvc"
 	"github.com/igevin/mHost-go/internal/storage"
 )
@@ -235,5 +237,116 @@ func TestDNSDiagnosticsReportsTheBadLine(t *testing.T) {
 	}
 	if !strings.Contains(diagnostics[0].Message, "bad_domain") {
 		t.Fatalf("message = %q", diagnostics[0].Message)
+	}
+}
+
+func TestDNSWorkbenchUnsavedDraftsCountEveryProfile(t *testing.T) {
+	// 用户可以在 A、B 两个 Profile 上都有未保存的编辑。退出判断必须看
+	// 全量：只看当前选中的那个会静默丢掉另一个的编辑。
+	model := newTestDNSWorkbench(t)
+	model.Load()
+	model.RequestCreateProfile()
+	model.createName = "Office"
+	model.ConfirmCreateProfile()
+	model.SelectProfile(model.Profiles[0].ID)
+	model.SyncFromEditor()
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("5.6.7.8 vpn.example.com\n")
+	model.SyncFromEditor()
+
+	model.RequestCreateProfile()
+	model.createName = "Home"
+	model.ConfirmCreateProfile()
+	model.SelectProfile(model.Profiles[1].ID)
+	model.SyncFromEditor()
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("9.9.9.9 lab.example.com\n")
+	model.SyncFromEditor()
+
+	if got := model.UnsavedDraftCount(); got != 2 {
+		t.Fatalf("unsaved drafts = %d, want 2", got)
+	}
+	if !model.HasUnsavedDrafts() {
+		t.Fatal("HasUnsavedDrafts() should be true")
+	}
+}
+
+func TestDNSWorkbenchSaveAllAsyncSavesEveryDraft(t *testing.T) {
+	model := newTestDNSWorkbench(t)
+	model.Load()
+	model.RequestCreateProfile()
+	model.createName = "Office"
+	model.ConfirmCreateProfile()
+	model.SelectProfile(model.Profiles[0].ID)
+	model.SyncFromEditor()
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("5.6.7.8 vpn.example.com\n")
+	model.SyncFromEditor()
+
+	model.RequestCreateProfile()
+	model.createName = "Home"
+	model.ConfirmCreateProfile()
+	model.SelectProfile(model.Profiles[1].ID)
+	model.SyncFromEditor()
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("9.9.9.9 lab.example.com\n")
+	model.SyncFromEditor()
+
+	done := false
+	model.SaveAllAsync(func(err error) {
+		if err != nil {
+			t.Errorf("SaveAllAsync: %v", err)
+		}
+		done = true
+	})
+	if !done {
+		t.Fatal("the completion callback was not called")
+	}
+	if model.HasUnsavedDrafts() {
+		t.Fatalf("drafts are still unsaved: %d", model.UnsavedDraftCount())
+	}
+}
+
+func TestAlphaQuitIsBlockedByUnsavedDNSDrafts(t *testing.T) {
+	// 有未保存的 DNS 草稿时不能静默退出：RequestQuit 必须拦住，并给出
+	// 选择框（直接返回 true 会丢掉用户刚写的规则）。
+	boot := &alphaboot.Result{DataDir: t.TempDir(), HostsPath: filepath.Join(t.TempDir(), "hosts")}
+	boot.DNS = dnssvc.New(boot.DataDir, storage.NewOSVolume())
+	model := NewAlphaModel(boot, nil)
+	model.Hosts.Async = func(fn func()) { fn() }
+	model.Hosts.Dispatch = func(fn func()) { fn() }
+	model.DNS.Async = func(fn func()) { fn() }
+	model.DNS.Dispatch = func(fn func()) { fn() }
+
+	model.DNS.Load()
+	model.DNS.RequestCreateProfile()
+	model.DNS.createName = "Office"
+	model.DNS.ConfirmCreateProfile()
+	model.DNS.SelectProfile(model.DNS.Profiles[0].ID)
+	model.DNS.SyncFromEditor()
+	model.DNS.Editor.Select(0, 0)
+	model.DNS.Editor.Insert("5.6.7.8 vpn.example.com\n")
+	model.DNS.SyncFromEditor()
+
+	if model.RequestQuit() {
+		t.Fatal("quitting must be blocked while a DNS draft is unsaved")
+	}
+	if !model.dnsQuitPending {
+		t.Fatal("the quit prompt was not raised")
+	}
+}
+
+func TestAlphaQuitIsAllowedWhenNothingIsUnsaved(t *testing.T) {
+	boot := &alphaboot.Result{DataDir: t.TempDir(), HostsPath: filepath.Join(t.TempDir(), "hosts")}
+	boot.DNS = dnssvc.New(boot.DataDir, storage.NewOSVolume())
+	model := NewAlphaModel(boot, nil)
+	model.Hosts.Async = func(fn func()) { fn() }
+	model.Hosts.Dispatch = func(fn func()) { fn() }
+	model.DNS.Async = func(fn func()) { fn() }
+	model.DNS.Dispatch = func(fn func()) { fn() }
+	model.DNS.Load()
+
+	if !model.RequestQuit() {
+		t.Fatal("quitting should be allowed when nothing is unsaved")
 	}
 }

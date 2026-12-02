@@ -218,6 +218,70 @@ func (m *DNSWorkbenchModel) Modified() bool {
 	return draft != nil && draft.content != draft.savedContent
 }
 
+// HasUnsavedDrafts 报告是否有任何 Profile 的草稿没保存。
+//
+// 不能只看当前选中的那个：用户可以在 A、B 两个 Profile 上都有未保存的
+// 编辑，切到 B 之后退出，A 的编辑就被静默丢掉了。
+func (m *DNSWorkbenchModel) HasUnsavedDrafts() bool {
+	return m.UnsavedDraftCount() > 0
+}
+
+// UnsavedDraftCount 返回未保存的草稿数量。
+func (m *DNSWorkbenchModel) UnsavedDraftCount() int {
+	count := 0
+	for _, draft := range m.drafts {
+		if draft != nil && draft.content != draft.savedContent {
+			count++
+		}
+	}
+	return count
+}
+
+// SaveAllAsync 保存所有未保存的草稿，完成后回调 onDone（界面线程）。
+//
+// 任一保存失败就停下并把错误交给调用方：不能让用户以为「都保存了」。
+func (m *DNSWorkbenchModel) SaveAllAsync(onDone func(error)) {
+	if m.Service == nil {
+		if onDone != nil {
+			onDone(nil)
+		}
+		return
+	}
+	id, ctx := m.beginOperation()
+	m.Phase = DNSPhaseSaving
+	m.BusyLabel = "Saving profiles…"
+	m.Problem = nil
+	m.runAsync(func() {
+		var saveErr error
+		for profileID, draft := range m.drafts {
+			if draft == nil || draft.content == draft.savedContent {
+				continue
+			}
+			detail, err := m.Service.SaveDNSProfile(ctx, profileID, draft.content, draft.revision)
+			if err != nil {
+				saveErr = err
+				break
+			}
+			m.dispatch(func() {
+				draft.content = detail.Content
+				draft.savedContent = detail.Content
+				draft.revision = detail.Revision
+				m.replaceProfile(detail.DNSProfile)
+			})
+		}
+		m.dispatch(func() {
+			if !m.current(id) {
+				return
+			}
+			m.Phase = DNSPhaseIdle
+			m.finishOperation()
+			if onDone != nil {
+				onDone(saveErr)
+			}
+		})
+	})
+}
+
 // Save 保存当前草稿。
 func (m *DNSWorkbenchModel) Save() {
 	draft := m.currentDraft()
@@ -229,12 +293,15 @@ func (m *DNSWorkbenchModel) Save() {
 	}
 	content := draft.content
 	revision := draft.revision
+	// 目标 Profile 必须先快照：SelectedID 归界面线程所有，在 worker
+	// 里读它既可能读到切换后的另一个 Profile，也是跨线程读。
+	profileID := m.SelectedID
 	id, ctx := m.beginOperation()
 	m.Phase = DNSPhaseSaving
 	m.BusyLabel = "Saving…"
 	m.Problem = nil
 	m.runAsync(func() {
-		detail, err := m.Service.SaveDNSProfile(ctx, m.SelectedID, content, revision)
+		detail, err := m.Service.SaveDNSProfile(ctx, profileID, content, revision)
 		m.dispatch(func() {
 			if !m.current(id) {
 				return

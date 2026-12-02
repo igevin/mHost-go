@@ -38,9 +38,15 @@ type AlphaModel struct {
 	SelectedNav int
 	Boot        *alphaboot.Result
 	dnsLoaded   bool
-	bannerShown bool
-	started     bool
-	closed      atomic.Bool
+
+	// dnsQuitPending 是 DNS 侧未保存草稿的退出门禁：有草稿时退出要问
+	// 用户保存还是放弃，不能静默丢（也不能直接拦住不让退）。
+	dnsQuitPending bool
+	// onSafeToQuit 是 App 注入的“可以安全退出了”回调。
+	onSafeToQuit func()
+	bannerShown  bool
+	started      bool
+	closed       atomic.Bool
 
 	// 历史页（#35）：Apply 备份列表（懒加载，读盘在 worker 侧执行）
 	historyLoaded  bool
@@ -148,6 +154,9 @@ func (m *AlphaModel) View(c *ui.Context) {
 		if m.SelectedNav != 0 {
 			m.Hosts.pendingQuitDialog(c)
 		}
+		// DNS 侧的选择框由壳层渲染：任何页面按 Cmd-Q 都要能看到它，
+		// 提示只写在 DNS 页的横幅里等于没有提示。
+		m.dnsQuitDialog(c)
 	})
 }
 
@@ -163,6 +172,44 @@ func (m *AlphaModel) dnsView(c *ui.Context) {
 		m.DNS.Load()
 	}
 	m.DNS.View(c)
+}
+
+// dnsQuitDialog 是 DNS 侧未保存草稿的退出选择框。
+func (m *AlphaModel) dnsQuitDialog(c *ui.Context) {
+	if !m.dnsQuitPending || m.DNS == nil {
+		return
+	}
+	open := true
+	message := fmt.Sprintf("You have %d unsaved DNS profile(s). Save them before quitting?", m.DNS.UnsavedDraftCount())
+	switch ui.AlertDialog(c, &open, "Unsaved DNS changes", message, "Cancel", "Save All", "Quit Without Saving") {
+	case 1:
+		m.dnsQuitPending = false
+		m.DNS.SaveAllAsync(func(err error) {
+			if err != nil {
+				m.DNS.Problem = &app.UIError{
+					Kind:    app.ErrorWrite,
+					Message: "Could not save the DNS profiles; the app will stay open.",
+					Detail:  err.Error(),
+				}
+				return
+			}
+			m.quitNow()
+		})
+	case 2:
+		m.dnsQuitPending = false
+		m.quitNow()
+	default:
+		if !open {
+			m.dnsQuitPending = false
+		}
+	}
+}
+
+// quitNow 结束退出流程。
+func (m *AlphaModel) quitNow() {
+	if m.onSafeToQuit != nil {
+		m.onSafeToQuit()
+	}
 }
 
 // bootBanner 一次性展示启动迁移回执与扫描 issue；可关闭。
@@ -666,20 +713,28 @@ func (m *AlphaModel) dataPathRow(c *ui.Context, label, path string) {
 }
 
 // 生命周期与 App 接线：全部委托给 Hosts 主链路。
-// RequestQuit 把退出请求转给 Hosts 主链路。
+// RequestQuit 把退出请求转给 Hosts 主链路，并在 DNS 侧有未保存草稿时
+// 弹选择框。
 //
-// DNS 页有未保存的草稿时也要拦一下：直接退出会静默丢掉用户刚写的规则。
+// 两侧的门禁要分开处理：hosts 侧有草稿时由 hosts 自己的对话框接手；
+// hosts 侧干净、但 DNS 侧有草稿时，这里弹自己的选择框。直接 return
+// false 而不给出路会把应用变成退不出去。
 func (m *AlphaModel) RequestQuit() bool {
-	if m.DNS != nil && m.DNS.Modified() {
-		m.DNS.Problem = &app.UIError{
-			Kind:    app.ErrorValidation,
-			Message: "The DNS profile has unsaved changes; save them before quitting.",
-		}
+	if !m.Hosts.RequestQuit() {
 		return false
 	}
-	return m.Hosts.RequestQuit()
+	if m.DNS != nil && m.DNS.HasUnsavedDrafts() {
+		m.dnsQuitPending = true
+		return false
+	}
+	return true
 }
-func (m *AlphaModel) CancelQuit() { m.Hosts.CancelQuit() }
+
+// CancelQuit 取消退出请求。
+func (m *AlphaModel) CancelQuit() {
+	m.Hosts.CancelQuit()
+	m.dnsQuitPending = false
+}
 func (m *AlphaModel) Close() error {
 	m.closed.Store(true)
 	if m.DNS != nil {
@@ -694,5 +749,11 @@ func (m *AlphaModel) SetDispatch(fn func(func())) {
 		m.DNS.SetDispatch(fn)
 	}
 }
-func (m *AlphaModel) SetOnSafeToQuit(fn func()) { m.Hosts.SetOnSafeToQuit(fn) }
+
+// SetOnSafeToQuit 记录“可以安全退出”的回调：DNS 侧的选择框确认后由
+// 它真正结束退出流程。
+func (m *AlphaModel) SetOnSafeToQuit(fn func()) {
+	m.onSafeToQuit = fn
+	m.Hosts.SetOnSafeToQuit(fn)
+}
 func (m *AlphaModel) SetProblem(p *app.UIError) { m.Hosts.SetProblem(p) }

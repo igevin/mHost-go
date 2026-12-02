@@ -15,7 +15,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net/netip"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -394,12 +393,4 @@ func newUUID() string {
 	buf[23] = '-'
 	hex.Encode(buf[24:36], id[10:16])
 	return string(buf[:])
-}
-
-// addressOf 取规则的 IP（存储模型里 IP 是指针）。
-func addressOf(rule storage.HostRule) (netip.Addr, bool) {
-	if rule.IP == nil {
-		return netip.Addr{}, false
-	}
-	return *rule.IP, true
 }
