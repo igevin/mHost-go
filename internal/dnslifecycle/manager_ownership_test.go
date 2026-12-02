@@ -246,3 +246,21 @@ func TestManager_RecoverRefusesWhileASessionIsRunning(t *testing.T) {
 		t.Fatalf("pending = %v, err = %v", pending, err)
 	}
 }
+
+func TestManager_RecoverForceRunsWhileASessionIsRunning(t *testing.T) {
+	// 强制恢复不受“会话在跑就拒绝恢复”的限制：用户明确要求“我的 DNS 还
+	// 给我”时，哪怕会话还在跑也要照做。
+	dns := &fakeDNS{capture: originalDNS, current: originalDNS}
+	launcher := &fakeLauncher{}
+	manager, store := newTestManager(t, dns, launcher)
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.RecoverForce(context.Background()); err != nil {
+		t.Fatalf("RecoverForce(): %v", err)
+	}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, originalDNS) {
+		t.Fatalf("system DNS was not restored: %+v", got)
+	}
+	_ = store
+}
