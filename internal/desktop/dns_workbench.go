@@ -247,25 +247,46 @@ func (m *DNSWorkbenchModel) SaveAllAsync(onDone func(error)) {
 		}
 		return
 	}
+	// 快照必须在界面线程上取：worker 里遍历 m.drafts 会和界面线程的
+	// 写入（切换 Profile、新建、删除、每帧的 SyncFromEditor）撞在一起 ——
+	// Go 会直接 fatal（concurrent map iteration and map write），半截文本
+	// 也可能被存进 Profile。
+	type pendingSave struct {
+		profileID string
+		content   string
+		revision  uint64
+	}
+	pending := make([]pendingSave, 0, len(m.drafts))
+	for profileID, draft := range m.drafts {
+		if draft == nil || draft.content == draft.savedContent {
+			continue
+		}
+		pending = append(pending, pendingSave{profileID: profileID, content: draft.content, revision: draft.revision})
+	}
+	if len(pending) == 0 {
+		if onDone != nil {
+			onDone(nil)
+		}
+		return
+	}
 	id, ctx := m.beginOperation()
 	m.Phase = DNSPhaseSaving
 	m.BusyLabel = "Saving profiles…"
 	m.Problem = nil
 	m.runAsync(func() {
 		var saveErr error
-		for profileID, draft := range m.drafts {
-			if draft == nil || draft.content == draft.savedContent {
-				continue
-			}
-			detail, err := m.Service.SaveDNSProfile(ctx, profileID, draft.content, draft.revision)
+		for _, item := range pending {
+			detail, err := m.Service.SaveDNSProfile(ctx, item.profileID, item.content, item.revision)
 			if err != nil {
 				saveErr = err
 				break
 			}
 			m.dispatch(func() {
-				draft.content = detail.Content
-				draft.savedContent = detail.Content
-				draft.revision = detail.Revision
+				if draft := m.drafts[item.profileID]; draft != nil {
+					draft.content = detail.Content
+					draft.savedContent = detail.Content
+					draft.revision = detail.Revision
+				}
 				m.replaceProfile(detail.DNSProfile)
 			})
 		}
@@ -441,6 +462,12 @@ func (m *DNSWorkbenchModel) ConfirmRenameProfile() {
 			}
 			m.PendingRename = ""
 			m.renameName = ""
+			// 重命名会更新 UpdatedAt，也就是修订号：草稿里的修订号不
+			// 同步的话，下一次 Save 的 baseRevision 校验必然失败，用户
+			// 只会看到“保存一直报 stale”。
+			if draft := m.drafts[profileID]; draft != nil {
+				draft.revision = detail.Revision
+			}
 			m.replaceProfile(detail.DNSProfile)
 			m.Info = fmt.Sprintf("Renamed to %q.", detail.Name)
 			m.Phase = DNSPhaseIdle
@@ -503,6 +530,10 @@ func (m *DNSWorkbenchModel) ToggleProfileEnabled() {
 			if err != nil {
 				m.setError("set_enabled", err)
 				return
+			}
+			// 启停同样会更新修订号：不同步的话之后保存必然 stale。
+			if draft := m.drafts[profileID]; draft != nil {
+				draft.revision = detail.Revision
 			}
 			m.replaceProfile(detail.DNSProfile)
 			m.Info = fmt.Sprintf("%q is now %s.", detail.Name, enabledLabel(detail.Enabled))

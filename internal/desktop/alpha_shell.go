@@ -811,10 +811,24 @@ func (m *AlphaModel) SetDispatch(fn func(func())) {
 	}
 }
 
-// SetOnSafeToQuit 记录“可以安全退出”的回调：DNS 侧的选择框确认后由
-// 它真正结束退出流程。
+// SetOnSafeToQuit 记录“可以安全退出”的回调。
+//
+// hosts 侧拿到的不是回调本身，而是壳层的合并门禁：hosts 的任何退出
+// 路径（含 apply 写入结束后）都要先过一遍，否则 DNS 侧的未保存草稿
+// 会被静默丢弃。
 func (m *AlphaModel) SetOnSafeToQuit(fn func()) {
 	m.onSafeToQuit = fn
-	m.Hosts.SetOnSafeToQuit(fn)
+	m.Hosts.SetOnSafeToQuit(m.gateSafeQuit)
+}
+
+// gateSafeQuit 是退出前的最后一道门：DNS 侧还有未保存草稿时弹选择框。
+func (m *AlphaModel) gateSafeQuit() {
+	if m.DNS != nil && m.DNS.HasUnsavedDrafts() {
+		m.quitPrompt = true
+		m.quitPromptHosts = m.Hosts.unsavedDraftCount()
+		m.quitPromptDNS = m.DNS.UnsavedDraftCount()
+		return
+	}
+	m.quitNow()
 }
 func (m *AlphaModel) SetProblem(p *app.UIError) { m.Hosts.SetProblem(p) }

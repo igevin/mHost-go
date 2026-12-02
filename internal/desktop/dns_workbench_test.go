@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/app/alphaboot"
@@ -398,5 +399,156 @@ func TestAlphaQuitPromptCoversBothWorkbenches(t *testing.T) {
 	message := model.quitPromptMessage()
 	if !strings.Contains(message, "hosts profile") || !strings.Contains(message, "DNS profile") {
 		t.Fatalf("message = %q", message)
+	}
+}
+
+func TestDNSWorkbenchRenameKeepsTheProfileSavable(t *testing.T) {
+	// 重命名会更新修订号：草稿里的修订号不同步的话，之后保存必然报
+	// stale，用户只会看到“保存一直失败”。
+	model := newTestDNSWorkbench(t)
+	model.Load()
+	model.RequestCreateProfile()
+	model.createName = "Office"
+	model.ConfirmCreateProfile()
+	model.SelectProfile(model.Profiles[0].ID)
+	model.SyncFromEditor()
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("5.6.7.8 vpn.example.com\n")
+	model.SyncFromEditor()
+
+	model.RequestRenameProfile()
+	model.renameName = "Home"
+	model.ConfirmRenameProfile()
+	if model.Problem != nil {
+		t.Fatalf("rename problem = %+v", model.Problem)
+	}
+
+	model.Save()
+	if model.Problem != nil {
+		t.Fatalf("save after rename: %+v", model.Problem)
+	}
+	if model.Modified() {
+		t.Fatal("the draft is still modified after saving")
+	}
+}
+
+func TestDNSWorkbenchToggleKeepsTheProfileSavable(t *testing.T) {
+	model := newTestDNSWorkbench(t)
+	model.Load()
+	model.RequestCreateProfile()
+	model.createName = "Office"
+	model.ConfirmCreateProfile()
+	model.SelectProfile(model.Profiles[0].ID)
+	model.SyncFromEditor()
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("5.6.7.8 vpn.example.com\n")
+	model.SyncFromEditor()
+
+	model.ToggleProfileEnabled()
+	if model.Problem != nil {
+		t.Fatalf("toggle problem = %+v", model.Problem)
+	}
+
+	model.Save()
+	if model.Problem != nil {
+		t.Fatalf("save after toggle: %+v", model.Problem)
+	}
+}
+
+// blockingDNSService 在保存时卡住，用来观察“保存用的内容是什么时候
+// 取的”。它把收到的内容报给 entered，然后一直等着 —— 测试不会放行它，
+// 这样它不会回调界面线程，也就不会与测试线程抢界面状态。
+type blockingDNSService struct {
+	app.DNSService
+	entered chan string
+}
+
+func (s *blockingDNSService) SaveDNSProfile(ctx context.Context, profileID, content string, baseRevision uint64) (app.DNSProfileDetail, error) {
+	s.entered <- content
+	select {}
+}
+
+func TestDNSWorkbenchSaveAllUsesASnapshotOfTheDrafts(t *testing.T) {
+	// 保存全部用的必须是调用那一刻的内容快照：工作线程里再遍历草稿表
+	// 会和界面线程的写入撞在一起（Go 直接 fatal），而且会把保存过程中
+	// 改过的半截文本存进 Profile。
+	base := dnssvc.New(t.TempDir(), storage.NewOSVolume())
+	service := &blockingDNSService{DNSService: base, entered: make(chan string, 1)}
+	model := NewDNSWorkbenchModel(service)
+	model.Admin = base
+	model.Dispatch = func(fn func()) { fn() }
+	// 加载先同步做完：界面状态归界面线程，测试里读它不能与 worker
+	// 的回调抢。
+	model.Async = func(fn func()) { fn() }
+	if _, err := base.CreateDNSProfile(context.Background(), "Office", "1.2.3.4 a.example.com\n"); err != nil {
+		t.Fatal(err)
+	}
+	model.Load()
+	if len(model.Profiles) == 0 {
+		t.Fatal("the profile list did not load")
+	}
+	// 保存放到工作线程：这一段才是要观察并发的。
+	model.Async = func(fn func()) { go fn() }
+	model.SelectProfile(model.Profiles[0].ID)
+	model.Editor.Buffer.Reset("1.2.3.4 a.example.com\n5.6.7.8 b.example.com\n")
+	model.SyncFromEditor()
+
+	go model.SaveAllAsync(func(error) {})
+	// 等保存真的开始，拿到它用的那份内容。
+	var saved string
+	select {
+	case saved = <-service.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the save did not start")
+	}
+	// 保存进行中改草稿：这次保存拿到的必须是改之前的内容。
+	model.Editor.Buffer.Reset("9.9.9.9 c.example.com\n")
+	model.SyncFromEditor()
+	if !strings.Contains(saved, "b.example.com") {
+		t.Fatalf("the save did not use the snapshot: %q", saved)
+	}
+	if strings.Contains(saved, "c.example.com") {
+		t.Fatalf("the save picked up a later edit: %q", saved)
+	}
+}
+
+func TestAlphaHostsSafeQuitGoesThroughTheDNSGate(t *testing.T) {
+	// hosts 说“可以安全退出了”时，DNS 侧还有未保存草稿：不能就这么
+	// 退出，得先过合并门禁。
+	hostsPath := filepath.Join(t.TempDir(), "hosts")
+	if err := os.WriteFile(hostsPath, []byte("127.0.0.1 localhost\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	boot := &alphaboot.Result{DataDir: t.TempDir(), HostsPath: hostsPath}
+	boot.Service = hostssvc.New(boot.DataDir, boot.HostsPath, filepath.Join(boot.DataDir, "apply-backups"), storage.NewOSVolume())
+	if _, err := boot.Service.CreateProfile(context.Background(), "Hosts", "127.0.0.1 a.example.com\n"); err != nil {
+		t.Fatal(err)
+	}
+	boot.DNS = dnssvc.New(boot.DataDir, storage.NewOSVolume())
+	model := NewAlphaModel(boot, nil)
+	model.Hosts.Async = func(fn func()) { fn() }
+	model.Hosts.Dispatch = func(fn func()) { fn() }
+	model.DNS.Async = func(fn func()) { fn() }
+	model.DNS.Dispatch = func(fn func()) { fn() }
+
+	quit := false
+	model.SetOnSafeToQuit(func() { quit = true })
+
+	model.DNS.Load()
+	model.DNS.RequestCreateProfile()
+	model.DNS.createName = "Office"
+	model.DNS.ConfirmCreateProfile()
+	model.DNS.SelectProfile(model.DNS.Profiles[0].ID)
+	model.DNS.SyncFromEditor()
+	model.DNS.Editor.Select(0, 0)
+	model.DNS.Editor.Insert("5.6.7.8 vpn.example.com\n")
+	model.DNS.SyncFromEditor()
+
+	model.Hosts.completeSafeQuit()
+	if quit {
+		t.Fatal("the app must not quit while a DNS draft is unsaved")
+	}
+	if !model.quitPrompt {
+		t.Fatal("the merged quit prompt was not raised")
 	}
 }
