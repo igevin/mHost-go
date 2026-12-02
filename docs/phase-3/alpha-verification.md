@@ -2,7 +2,7 @@
 
 关联 issue：#27。验证对象：macOS 打包产出的 `mhost-alpha-darwin-arm64` artifact，或正式 tag 下的 Release 资产（ad-hoc 签名的 DMG，仅 arm64；artifact 里不含裸 `.app`，见下）。
 
-> 验证发生在**发布之后**：`v*` tag 触发的工作流会直接发布该 tag 的 prerelease Release，产物挂在 tag 页面上，下载入口是 `https://github.com/igevin/mHost-go/releases/tag/<tag>` 的 Assets 区。真机验证不再充当发布闸门；验证不通过就补发一个新版本，而不是把发布卡住。
+> 验证发生在**发布之后**：`v*` tag 触发的工作流会直接发布该 tag 的 Release，产物挂在 tag 页面上，下载入口是 `https://github.com/igevin/mHost-go/releases/tag/<tag>` 的 Assets 区。Release 是不是 prerelease **由 tag 决定**：tag 带预发布后缀（如 `v0.1.2-alpha`）是预发布，纯数字版本（如 `v0.1.2`）是正式版。真机验证不再充当发布闸门；验证不通过就补发一个新版本，而不是把发布卡住。
 
 ## 安装前
 
