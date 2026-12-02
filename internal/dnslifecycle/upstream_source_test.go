@@ -73,7 +73,7 @@ func TestUpstreamSourceUsesLiveDHCPServersWhenOriginalWasDHCP(t *testing.T) {
 	runner := &stubRunner{outputs: map[string][]byte{
 		"route -n get default":               []byte("   interface: en0\n"),
 		"networksetup -listallhardwareports": []byte("Hardware Port: Wi-Fi\nDevice: en0\n"),
-		"ipconfig getoption en0 domain_name_server": []byte(
+		"/usr/sbin/ipconfig getoption en0 domain_name_server": []byte(
 			"domain_name_server (ip): 192.168.1.1\ndomain_name_server (ip): 192.168.1.2\n"),
 	}}
 	source := NewUpstreamSourceWithRunner(runner)
@@ -93,7 +93,7 @@ func TestUpstreamSourceKeepsManualServersAfterNetworkSwitch(t *testing.T) {
 	runner := &stubRunner{outputs: map[string][]byte{
 		"route -n get default":               []byte("   interface: en0\n"),
 		"networksetup -listallhardwareports": []byte("Hardware Port: Wi-Fi\nDevice: en0\n"),
-		"ipconfig getoption en0 domain_name_server": []byte(
+		"/usr/sbin/ipconfig getoption en0 domain_name_server": []byte(
 			"domain_name_server (ip): 192.168.9.9\n"),
 	}}
 	source := NewUpstreamSourceWithRunner(runner)

@@ -108,7 +108,7 @@ func (n *NetworkSetup) DHCPServers(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	output, err := n.runner.Run(ctx, "ipconfig", "getoption", device, "domain_name_server")
+	output, err := n.runner.Run(ctx, "/usr/sbin/ipconfig", "getoption", device, "domain_name_server")
 	if err != nil {
 		// 没有 DHCP 选项时 ipconfig 会报错：那就没有 DHCP DNS。
 		return nil, fmt.Errorf("read DHCP DNS servers: %w", err)

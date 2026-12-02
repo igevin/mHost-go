@@ -28,7 +28,7 @@ func (r *stubRunner) Run(_ context.Context, name string, arguments ...string) ([
 
 func TestEncryptedDNSDetectorDetectsSCUtilMarker(t *testing.T) {
 	runner := &stubRunner{outputs: map[string][]byte{
-		"scutil --dns": []byte(`resolver #1
+		"/usr/sbin/scutil --dns": []byte(`resolver #1
   search domain[0] : lan
   nameserver[0] : 192.168.1.1
   flags   : Request A records <encrypted>
@@ -51,7 +51,7 @@ func TestEncryptedDNSDetectorDetectsSCUtilMarker(t *testing.T) {
 
 func TestEncryptedDNSDetectorDetectsDoHServer(t *testing.T) {
 	runner := &stubRunner{outputs: map[string][]byte{
-		"scutil --dns": []byte(`resolver #1
+		"/usr/sbin/scutil --dns": []byte(`resolver #1
   nameserver[0] : https://cloudflare-dns.com/dns-query
   flags   : Request A records
 `),
@@ -84,7 +84,7 @@ func TestEncryptedDNSDetectorDetectsResolverPlist(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner := &stubRunner{outputs: map[string][]byte{
-		"scutil --dns": []byte("resolver #1\n  nameserver[0] : 192.168.1.1\n"),
+		"/usr/sbin/scutil --dns": []byte("resolver #1\n  nameserver[0] : 192.168.1.1\n"),
 	}}
 	detector := NewEncryptedDNSDetectorWithRunner(runner, resolverDir)
 
@@ -102,7 +102,7 @@ func TestEncryptedDNSDetectorDetectsResolverPlist(t *testing.T) {
 
 func TestEncryptedDNSDetectorReportsDisabled(t *testing.T) {
 	runner := &stubRunner{outputs: map[string][]byte{
-		"scutil --dns": []byte(`resolver #1
+		"/usr/sbin/scutil --dns": []byte(`resolver #1
   nameserver[0] : 192.168.1.1
   flags   : Request A records
 `),
@@ -123,7 +123,7 @@ func TestEncryptedDNSDetectorReportsDisabled(t *testing.T) {
 
 func TestEncryptedDNSDetectorReportsCommandError(t *testing.T) {
 	runner := &stubRunner{errs: map[string]error{
-		"scutil --dns": errors.New("scutil exploded"),
+		"/usr/sbin/scutil --dns": errors.New("scutil exploded"),
 	}}
 	detector := NewEncryptedDNSDetectorWithRunner(runner, t.TempDir())
 

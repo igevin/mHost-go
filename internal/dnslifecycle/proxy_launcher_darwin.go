@@ -56,6 +56,21 @@ func (l *OSProxyLauncher) Start(ctx context.Context) (ProxyProcess, error) {
 	return process, nil
 }
 
+// OwnedByApp 判断 pid 是不是本应用的提权 proxy。
+//
+// PID 会被复用：owner 进程退了之后，PID 可能归了别的程序。只看“PID 还
+// 活着”会把不相干的进程当成另一个实例，既接管不了也恢复不了。
+func (l *OSProxyLauncher) OwnedByApp(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	output, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=").CombinedOutput()
+	if err != nil {
+		return false
+	}
+	return sameExecutable(string(output), l.proxyPath)
+}
+
 func (l *OSProxyLauncher) StopStale(ctx context.Context) error {
 	data, err := os.ReadFile(l.path(proxyPIDFile))
 	if errors.Is(err, fs.ErrNotExist) {

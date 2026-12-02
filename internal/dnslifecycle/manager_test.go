@@ -327,22 +327,28 @@ func TestManager_RecoverAfterApplicationKill(t *testing.T) {
 	}
 }
 
-func TestManager_RecoveryFailureRetainsMarker(t *testing.T) {
+func TestManager_RecoveryStillRestoresDNSWhenStaleProxyCannotBeStopped(t *testing.T) {
+	// 停不掉残留 proxy 不等于不能恢复系统 DNS：proxy 已经死了而系统 DNS
+	// 还指着 127.0.0.1 的话，用户一点解析能力都没有。
 	dns := &fakeDNS{current: loopbackDNS}
 	launcher := &fakeLauncher{stopStaleErr: errors.New("proxy still running")}
 	manager, store := newTestManager(t, dns, launcher)
 	if err := store.Save(RecoveryRecord{Original: originalDNS}); err != nil {
 		t.Fatal(err)
 	}
-	if err := manager.Recover(context.Background()); err == nil {
-		t.Fatal("expected recovery error")
+	err := manager.Recover(context.Background())
+	if err == nil {
+		t.Fatal("expected the stale proxy failure to be reported")
+	}
+	if !strings.Contains(err.Error(), "stop stale DNS proxy") {
+		t.Fatalf("error = %v, want it to mention the stale proxy", err)
+	}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, originalDNS) {
+		t.Fatalf("DNS was not restored: %+v", got)
 	}
 	pending, err := store.Pending()
-	if err != nil || !pending {
+	if err != nil || pending {
 		t.Fatalf("pending = %v, err = %v", pending, err)
-	}
-	if got := dns.snapshot(); !reflect.DeepEqual(got, loopbackDNS) {
-		t.Fatalf("DNS changed despite stale cleanup failure: %+v", got)
 	}
 }
 

@@ -49,6 +49,7 @@ type Manager struct {
 
 	owner        Owner
 	processAlive func(int) bool
+	inspector    ProcessInspector
 
 	operation sync.Mutex
 	mu        sync.Mutex
@@ -69,6 +70,17 @@ func WithProcessAlive(check func(int) bool) Option {
 	return func(m *Manager) { m.processAlive = check }
 }
 
+// ProcessInspector 判断某个 PID 是不是本应用的进程。
+type ProcessInspector interface {
+	// OwnedByApp 判断 pid 是否属于本应用（提权 proxy）。
+	OwnedByApp(pid int) bool
+}
+
+// WithProcessInspector 设置进程身份校验，主要给测试用。
+func WithProcessInspector(inspector ProcessInspector) Option {
+	return func(m *Manager) { m.inspector = inspector }
+}
+
 func NewManager(store Store, dns SystemDNS, launcher ProxyLauncher, options ...Option) *Manager {
 	manager := &Manager{
 		store:        store,
@@ -77,6 +89,11 @@ func NewManager(store Store, dns SystemDNS, launcher ProxyLauncher, options ...O
 		owner:        defaultOwner(),
 		processAlive: defaultProcessAlive,
 		errors:       make(chan error, 1),
+	}
+	// launcher 能提权 proxy 的路径，用它判断“某个 PID 是不是本应用的
+	// 进程”：PID 会被复用，只看存活会把别的程序当成另一个实例。
+	if inspector, ok := launcher.(ProcessInspector); ok {
+		manager.inspector = inspector
 	}
 	for _, option := range options {
 		option(manager)
@@ -194,16 +211,34 @@ func (m *Manager) ensureExclusive(context.Context) error {
 	if owner.PID <= 0 || !m.processAlive(owner.PID) {
 		return nil
 	}
+	// PID 会被复用：owner 进程早就退了，PID 归了别的程序。只看“PID 还
+	// 活着”会把不相干的进程当成另一个实例，既接管不了也恢复不了。
+	if m.inspector != nil && !m.inspector.OwnedByApp(owner.PID) {
+		return nil
+	}
 	return fmt.Errorf("%w: pid %d", ErrAnotherInstanceRunning, owner.PID)
 }
 
 // checkManualChange 比较当前系统 DNS 与上次记录的，不一致就报出来。
+//
+// 只比 DNS 服务器，不比网络服务名：用户从 Wi-Fi 换到以太网时，服务名会
+// 变，但那不是“手动改了 DNS”，不该拦下接管。
 func (m *Manager) checkManualChange(current DNSState) error {
 	baseline, ok, err := m.store.LoadBaseline()
 	if err != nil {
 		return err
 	}
-	if !ok || statesEqual(baseline, current) {
+	if !ok {
+		return nil
+	}
+	if baseline.Service != current.Service {
+		// 换了网络：上次的基线不作数了，重新记一份。
+		if err := m.store.SaveBaseline(current); err != nil {
+			return fmt.Errorf("save last known DNS: %w", err)
+		}
+		return nil
+	}
+	if sameServers(baseline, current) {
 		return nil
 	}
 	return fmt.Errorf("%w: last seen %s, now %s", ErrDNSChangedManually, describeState(baseline), describeState(current))
@@ -249,6 +284,16 @@ func (m *Manager) Recover(ctx context.Context) error {
 	return m.recoverLocked(ctx)
 }
 
+// RecoverForce 恢复系统 DNS，跳过互斥检查。
+//
+// 用户明确要求“把我的 DNS 恢复回去”时用：哪怕看起来还有别的实例在跑，
+// 也要把系统 DNS 还给用户。
+func (m *Manager) RecoverForce(ctx context.Context) error {
+	m.operation.Lock()
+	defer m.operation.Unlock()
+	return m.recoverLocked(ctx)
+}
+
 func (m *Manager) recoverLocked(ctx context.Context) error {
 	pending, err := m.store.Pending()
 	if err != nil {
@@ -257,10 +302,15 @@ func (m *Manager) recoverLocked(ctx context.Context) error {
 	if !pending {
 		return nil
 	}
-	if err := m.launcher.StopStale(ctx); err != nil {
-		return fmt.Errorf("stop stale DNS proxy: %w", err)
+	// 停不掉残留 proxy 不等于不能恢复系统 DNS：proxy 已经死了而系统 DNS
+	// 还指着 127.0.0.1 的话，用户一点解析能力都没有。恢复照做，停进程的
+	// 问题单独报出来。
+	staleErr := m.launcher.StopStale(ctx)
+	restoreErr := m.restorePendingLocked(ctx)
+	if staleErr != nil {
+		staleErr = fmt.Errorf("stop stale DNS proxy: %w", staleErr)
 	}
-	return m.restorePendingLocked(ctx)
+	return errors.Join(staleErr, restoreErr)
 }
 
 func (m *Manager) monitor(process ProxyProcess) {
@@ -338,6 +388,11 @@ func (m *Manager) report(err error) {
 
 func statesEqual(left, right DNSState) bool {
 	return left.Service == right.Service && left.Kind == right.Kind && slices.Equal(left.Servers, right.Servers)
+}
+
+// sameServers 只比 DNS 服务器，不看网络服务名。
+func sameServers(left, right DNSState) bool {
+	return left.Kind == right.Kind && slices.Equal(left.Servers, right.Servers)
 }
 
 // describeState 把状态描述成人能看懂的样子，给错误信息用。

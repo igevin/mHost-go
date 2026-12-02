@@ -54,7 +54,7 @@ func (d *EncryptedDNSDetector) Detect(ctx context.Context) (EncryptedDNSState, e
 	if d.runner == nil {
 		return state, fmt.Errorf("encrypted DNS detection is only supported on macOS")
 	}
-	output, err := d.runner.Run(ctx, "scutil", "--dns")
+	output, err := d.runner.Run(ctx, "/usr/sbin/scutil", "--dns")
 	if err != nil {
 		return state, fmt.Errorf("read DNS configuration: %w", err)
 	}

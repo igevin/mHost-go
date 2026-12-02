@@ -184,3 +184,75 @@ func TestManager_RecoverRefusesToStealAnotherLiveInstance(t *testing.T) {
 		t.Fatalf("system DNS was restored while another instance is serving: %+v", got)
 	}
 }
+
+// stubInspector 模拟“判断某个 PID 是不是本应用的进程”。
+type stubInspector struct {
+	owned map[int]bool
+}
+
+func (s *stubInspector) OwnedByApp(pid int) bool {
+	return s.owned[pid]
+}
+
+func TestManager_StartIgnoresReusedPID(t *testing.T) {
+	// owner 进程早就退了，PID 被别的程序复用：不能把它当成“另一个实例”，
+	// 否则既接管不了也恢复不了。
+	dns := &fakeDNS{capture: originalDNS, current: loopbackDNS}
+	launcher := &fakeLauncher{}
+	manager, store := newTestManager(t, dns, launcher)
+	manager = managerWithOwner(manager, Owner{PID: 999, Instance: "mine"}, true)
+	manager.inspector = &stubInspector{owned: map[int]bool{4242: false}}
+
+	stale := RecoveryRecord{Original: originalDNS, Owner: Owner{PID: 4242, Instance: "other"}}
+	if err := store.Save(stale); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, loopbackDNS) {
+		t.Fatalf("current DNS = %+v", got)
+	}
+}
+
+func TestManager_StartIgnoresDNSChangeOnAnotherNetwork(t *testing.T) {
+	// 从 Wi-Fi 换到以太网：服务名变了，但不是用户手动改了 DNS，不该拦。
+	dns := &fakeDNS{capture: originalDNS, current: originalDNS}
+	launcher := &fakeLauncher{}
+	manager, store := newTestManager(t, dns, launcher)
+
+	baseline := DNSState{Service: "Wi-Fi", Kind: KindManual, Servers: []string{"1.1.1.1"}}
+	if err := store.SaveBaseline(baseline); err != nil {
+		t.Fatal(err)
+	}
+	ethernet := DNSState{Service: "Ethernet", Kind: KindManual, Servers: []string{"1.1.1.1"}}
+	dns.capture = ethernet
+
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	expected := DNSState{Service: "Ethernet", Kind: KindManual, Servers: []string{"127.0.0.1"}}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, expected) {
+		t.Fatalf("current DNS = %+v", got)
+	}
+}
+
+func TestManager_RecoverForceRestoresDespiteAnotherInstance(t *testing.T) {
+	dns := &fakeDNS{current: loopbackDNS}
+	launcher := &fakeLauncher{}
+	manager, store := newTestManager(t, dns, launcher)
+	manager = managerWithOwner(manager, Owner{PID: 999, Instance: "mine"}, true)
+
+	foreign := RecoveryRecord{Original: originalDNS, Owner: Owner{PID: 4242, Instance: "other"}}
+	if err := store.Save(foreign); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := manager.RecoverForce(context.Background()); err != nil {
+		t.Fatalf("RecoverForce(): %v", err)
+	}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, originalDNS) {
+		t.Fatalf("system DNS was not restored: %+v", got)
+	}
+}
