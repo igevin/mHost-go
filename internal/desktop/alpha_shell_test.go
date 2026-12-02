@@ -649,8 +649,12 @@ func applyFirstProfile(t *testing.T, svc *hostssvc.Service) app.ApplyReceipt {
 }
 
 func TestAlphaHistoryTabReplacesSnapshots(t *testing.T) {
-	if alphaNavTabs[1] != "History" {
-		t.Fatalf("nav tabs = %v, want History at index 1", alphaNavTabs)
+	// DNS 页插在 Hosts 与 History 之间（#71）。
+	if alphaNavTabs[2] != "History" {
+		t.Fatalf("nav tabs = %v, want History at index 2", alphaNavTabs)
+	}
+	if alphaNavTabs[1] != "DNS" {
+		t.Fatalf("nav tabs = %v, want DNS at index 1", alphaNavTabs)
 	}
 }
 
@@ -806,7 +810,7 @@ func TestAlphaHistoryPageRendersBackupsAndRestoreDialog(t *testing.T) {
 	model.Hosts.Load()
 
 	tester := ui.NewTester(model.View, 1120, 760)
-	model.SelectedNav = 1
+	model.SelectedNav = 2
 	tester.Frame()
 	for _, want := range []string{"History", "Apply backups", "profile-1", "Applied", "Restore…"} {
 		if !tester.HasText(want) {
@@ -927,8 +931,8 @@ func TestAlphaSystemHostsRefreshReloads(t *testing.T) {
 }
 
 func TestAlphaDataTabReplacesSettings(t *testing.T) {
-	if alphaNavTabs[3] != "Data" {
-		t.Fatalf("nav tabs = %v, want Data at index 3", alphaNavTabs)
+	if alphaNavTabs[4] != "Data" {
+		t.Fatalf("nav tabs = %v, want Data at index 4", alphaNavTabs)
 	}
 }
 
@@ -940,7 +944,7 @@ func TestAlphaSystemHostsPageRendersReadOnlyViewer(t *testing.T) {
 	model := newSyncAlphaModel(t, svc)
 
 	tester := ui.NewTester(model.View, 1120, 760)
-	model.SelectedNav = 2
+	model.SelectedNav = 3
 	tester.Frame()
 	for _, want := range []string{"System Hosts", "mHost managed block at line 2", "Jump to Managed Block", "Copy All", "Refresh"} {
 		if !tester.HasText(want) {
@@ -958,7 +962,7 @@ func TestAlphaDataPageRendersPathsAndCount(t *testing.T) {
 	model.Boot = &alphaboot.Result{Service: svc, DataDir: "/tmp/mhost-data", HostsPath: "/tmp/mhost-hosts"}
 
 	tester := ui.NewTester(model.View, 1120, 760)
-	model.SelectedNav = 3
+	model.SelectedNav = 4
 	tester.Frame()
 	for _, want := range []string{"Data", "Data directory", "/tmp/mhost-data", "System hosts", "/tmp/mhost-hosts", "Apply backups: 1", "Copy"} {
 		if !tester.HasText(want) {
@@ -983,7 +987,7 @@ func TestAlphaQuitDialogRendersOnAuxPages(t *testing.T) {
 		t.Fatal("quit must be blocked while an unsaved draft exists")
 	}
 	tester := ui.NewTester(model.View, 1120, 760)
-	model.SelectedNav = 1 // History 页（非 Hosts）
+	model.SelectedNav = 2 // History 页（非 Hosts）
 	tester.Frame()
 	for _, want := range []string{"Unsaved changes", "Save All", "Quit Without Saving"} {
 		if !tester.HasText(want) {

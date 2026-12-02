@@ -20,7 +20,7 @@ import (
 // Alpha 导航页：Hosts 为主链路；其余页面 #26 实现，本阶段标记未开放。
 // #35：Snapshots 页整合为 History（Apply 备份可恢复历史）。
 // #37：Settings 收敛为 Data（无可修改设置，只读数据信息）。
-var alphaNavTabs = []string{"Hosts", "History", "System Hosts", "Data"}
+var alphaNavTabs = []string{"Hosts", "DNS", "History", "System Hosts", "Data"}
 
 // AlphaModel 是 Hosts-only Alpha 的应用壳（#25/#26）：导航 +
 // Hosts 主链路 + 快照/系统 Hosts/设置页 + 启动信息展示。
@@ -28,12 +28,16 @@ var alphaNavTabs = []string{"Hosts", "History", "System Hosts", "Data"}
 // 写不可取消等沿用 #13 安全语义）。
 type AlphaModel struct {
 	Hosts *HostsWorkbenchModel
+	// DNS 是 DNS 模式的 Profile 工作台（#71）。DNS 规则与 hosts 规则
+	// 语义不同，分开成两个页面，用户不会以为同一条规则两边都生效。
+	DNS *DNSWorkbenchModel
 
 	Async    func(func()) // worker 侧执行（默认 goroutine）
 	Dispatch func(func()) // 主线程合并（App 注入 window.Update）
 
 	SelectedNav int
 	Boot        *alphaboot.Result
+	dnsLoaded   bool
 	bannerShown bool
 	started     bool
 	closed      atomic.Bool
@@ -81,12 +85,19 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 	hosts.Admin = boot.Service
 	hosts.Picker = picker
 	hosts.Chromeless = true
-	return &AlphaModel{
+	model := &AlphaModel{
 		Hosts:    hosts,
 		Boot:     boot,
 		Async:    func(fn func()) { go fn() },
 		Dispatch: func(fn func()) { fn() },
 	}
+	if boot.DNS != nil {
+		dns := NewDNSWorkbenchModel(boot.DNS)
+		dns.Admin = boot.DNS
+		dns.Picker = picker
+		model.DNS = dns
+	}
+	return model
 }
 
 // DirectoryPicker 让 App 给原生选择器挂父窗口（与存储 Workbench 同机制）。
@@ -110,7 +121,7 @@ func (m *AlphaModel) View(c *ui.Context) {
 	ui.Column(c).Fill().Children(func() {
 		ui.Row(c).Gap(12).Padding(10, 20).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
 			ui.Text(c, appname.Name).FontSize(20).Bold()
-			ui.Badge(c, "Alpha · Hosts only")
+			ui.Badge(c, "Alpha · Hosts + DNS")
 			ui.Spacer(c)
 			if m.Hosts.busy() {
 				ui.Text(c, "working…").FontSize(12).TextColor(theme.TextMuted)
@@ -124,8 +135,10 @@ func (m *AlphaModel) View(c *ui.Context) {
 		case 0:
 			m.Hosts.View(c)
 		case 1:
-			m.historyView(c)
+			m.dnsView(c)
 		case 2:
+			m.historyView(c)
+		case 3:
 			m.systemHostsView(c)
 		default:
 			m.dataView(c)
@@ -136,6 +149,20 @@ func (m *AlphaModel) View(c *ui.Context) {
 			m.Hosts.pendingQuitDialog(c)
 		}
 	})
+}
+
+// dnsView 渲染 DNS 模式的 Profile 页。首次进入时才加载列表：DNS 页
+// 不是默认页，没必要在启动时多读一遍磁盘。
+func (m *AlphaModel) dnsView(c *ui.Context) {
+	if m.DNS == nil {
+		m.comingSoonView(c, "DNS")
+		return
+	}
+	if !m.dnsLoaded {
+		m.dnsLoaded = true
+		m.DNS.Load()
+	}
+	m.DNS.View(c)
 }
 
 // bootBanner 一次性展示启动迁移回执与扫描 issue；可关闭。
@@ -639,15 +666,33 @@ func (m *AlphaModel) dataPathRow(c *ui.Context, label, path string) {
 }
 
 // 生命周期与 App 接线：全部委托给 Hosts 主链路。
-func (m *AlphaModel) RequestQuit() bool { return m.Hosts.RequestQuit() }
-func (m *AlphaModel) CancelQuit()       { m.Hosts.CancelQuit() }
+// RequestQuit 把退出请求转给 Hosts 主链路。
+//
+// DNS 页有未保存的草稿时也要拦一下：直接退出会静默丢掉用户刚写的规则。
+func (m *AlphaModel) RequestQuit() bool {
+	if m.DNS != nil && m.DNS.Modified() {
+		m.DNS.Problem = &app.UIError{
+			Kind:    app.ErrorValidation,
+			Message: "The DNS profile has unsaved changes; save them before quitting.",
+		}
+		return false
+	}
+	return m.Hosts.RequestQuit()
+}
+func (m *AlphaModel) CancelQuit() { m.Hosts.CancelQuit() }
 func (m *AlphaModel) Close() error {
 	m.closed.Store(true)
+	if m.DNS != nil {
+		_ = m.DNS.Close()
+	}
 	return m.Hosts.Close()
 }
 func (m *AlphaModel) SetDispatch(fn func(func())) {
 	m.Dispatch = fn
 	m.Hosts.SetDispatch(fn)
+	if m.DNS != nil {
+		m.DNS.SetDispatch(fn)
+	}
 }
 func (m *AlphaModel) SetOnSafeToQuit(fn func()) { m.Hosts.SetOnSafeToQuit(fn) }
 func (m *AlphaModel) SetProblem(p *app.UIError) { m.Hosts.SetProblem(p) }
