@@ -516,6 +516,16 @@ func (m *Manager) releaseActiveService(ctx context.Context, restoredService stri
 	if err != nil || active == "" || active == restoredService {
 		return nil
 	}
+	// 只有活动服务确实指着回环地址才清空：用户可能自己在新网络上配了
+	// DNS（8.8.8.8 之类），无条件抹掉就是把用户的配置静默丢掉，而且
+	// marker 已清，找不回来。
+	current, err := m.dns.Current(ctx, active)
+	if err != nil {
+		return err
+	}
+	if !hasLoopback(current.Servers) {
+		return nil
+	}
 	return m.dns.Set(ctx, DNSState{Service: active, Kind: KindDHCPEmpty})
 }
 
@@ -527,6 +537,20 @@ func (m *Manager) report(err error) {
 	case m.errors <- err:
 	default:
 	}
+}
+
+// hasLoopback 判断服务器列表里有没有回环地址（127.0.0.1 之类）。
+func hasLoopback(servers []string) bool {
+	for _, server := range servers {
+		address, err := netip.ParseAddr(server)
+		if err != nil {
+			continue
+		}
+		if address.IsLoopback() {
+			return true
+		}
+	}
+	return false
 }
 
 func statesEqual(left, right DNSState) bool {

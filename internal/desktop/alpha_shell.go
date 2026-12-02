@@ -120,6 +120,11 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 				}
 			}
 		}
+		// 运行期错误（proxy 猝死之类）走壳层横幅：用户可能停在 Hosts 页，
+		// 只写在 DNS 页就等于没有提示。
+		dns.OnProblem = func(problem *app.UIError) {
+			model.problem = problem
+		}
 		model.DNS = dns
 	}
 	return model
@@ -938,10 +943,5 @@ func (m *AlphaModel) gateSafeQuit() {
 // 壳层横幅跨页可见：DNS 模式的问题如果只显示在 DNS 页，用户停在 Hosts
 // 页时看到的就是“出了事但没有任何提示”。
 func (m *AlphaModel) SetProblem(p *app.UIError) {
-	m.Hosts.SetProblem(p)
-	if p == nil {
-		m.problem = nil
-		return
-	}
 	m.problem = p
 }

@@ -73,6 +73,8 @@ type DNSWorkbenchModel struct {
 	Runtime DNSRuntime
 	// OnProfileSaved 在 Profile 保存成功后调用（规则热加载用）。
 	OnProfileSaved func()
+	// OnProblem 把问题交给壳层（跨页可见的横幅）。
+	OnProblem func(*app.UIError)
 	// recovering 表示启动恢复还在跑：这时不能开启新的 DNS 会话 ——
 	// 恢复会把刚接管的系统 DNS 撤掉，界面却显示运行中。
 	recovering atomic.Bool

@@ -86,10 +86,14 @@ func (m *DNSWorkbenchModel) watchRuntimeErrors() {
 				if m.closed.Load() {
 					return
 				}
-				m.Problem = &app.UIError{
+				problem := &app.UIError{
 					Kind:    app.ErrorInternal,
 					Message: "The DNS proxy stopped unexpectedly.",
 					Detail:  err.Error(),
+				}
+				m.Problem = problem
+				if m.OnProblem != nil {
+					m.OnProblem(problem)
 				}
 				m.RefreshStatus()
 			})

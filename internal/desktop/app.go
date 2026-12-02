@@ -66,8 +66,11 @@ type App struct {
 	window *mygo.Window
 	tray   *mygo.Tray
 
-	quitting       bool
-	deferredQuit   bool
+	quitting     bool
+	deferredQuit bool
+	// sessionEnding 表示这是系统登出触发的退出：清理只能尽力，不能等
+	// 用户输密码。
+	sessionEnding  atomic.Bool
 	cleanup        lifecycle.Coordinator
 	cleanupStarted atomic.Bool
 	closeOnce      sync.Once
@@ -87,6 +90,12 @@ const cleanupTimeout = 30 * time.Second
 // 登出时不能再弹授权框让人输密码，只能尽力而为：恢复失败就留着记录，
 // 下次启动再恢复。
 const sessionEndingTimeout = 3 * time.Second
+
+// dnsRestoreTimeout 是退出时恢复系统 DNS 的宽松上限。
+//
+// 恢复要走提权通道：授权框要留够时间让人输密码，不能用清理流程那 30 秒
+// 的短上限（那会把“人类输密码”的时间算进去）。
+const dnsRestoreTimeout = 5 * time.Minute
 
 // startupRecoveryTimeout 是启动恢复的时间上限。
 //
@@ -124,6 +133,7 @@ func (a *App) Run() error {
 		}
 		a.quitting = true
 		if event.SessionEnding {
+			a.sessionEnding.Store(true)
 			// 登出：不能再弹授权框，只能尽力恢复，失败就留着记录等下次
 			// 启动再恢复。
 			if err := a.cleanupWithTimeout(sessionEndingTimeout); err != nil {
@@ -279,7 +289,18 @@ func (a *App) ready() {
 	// 顺序很重要：恢复系统 DNS 要排在关闭模型之前（模型关闭会顺带停掉
 	// DNS 运行时，那时已经没有运行时可用了）。
 	if cleaner, ok := a.Model.(DNSCleaner); ok {
-		a.AddCleanupStep(lifecycle.Step{Name: "restore system dns", Run: cleaner.ShutdownDNS})
+		a.AddCleanupStep(lifecycle.Step{Name: "restore system dns", Run: func(ctx context.Context) error {
+			if a.sessionEnding.Load() {
+				// 登出：不能再等用户输密码。root proxy 的 guardian 会在
+				// 主人消失后自己把系统 DNS 恢复回去。
+				return nil
+			}
+			// 退出清理的 30 秒上限会把“用户在授权框里输密码”的时间算
+			// 进去 —— 提权调用不能这样。给宽松的上限，但仍以调用方为准。
+			restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dnsRestoreTimeout)
+			defer cancel()
+			return cleaner.ShutdownDNS(restoreCtx)
+		}})
 	}
 	// Starter 可选接口：窗口就绪后自动加载（Alpha 产品形态无手动 Load）。
 	if starter, ok := a.Model.(interface{ Start() }); ok {

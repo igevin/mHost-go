@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/dnslifecycle"
 	"github.com/igevin/mHost-go/internal/dnsreload"
 	"github.com/igevin/mHost-go/internal/dnsruntime"
@@ -23,10 +24,10 @@ const helperExecutableName = "mhost-dns-proxy"
 //
 // 组装失败不算致命：DNS 模式是可选功能，起不来时应用照常可用，只是
 // DNS 页没有状态与开关。错误作为 issue 返回给界面。
-func dnsRuntime(dataDir string) (*dnsruntime.Runtime, *dnsreload.Controller, error) {
+func dnsRuntime(dataDir string) (*dnsruntime.Runtime, *dnsreload.Controller, []app.StorageIssue, error) {
 	proxyPath := helperExecutablePath()
 	if proxyPath == "" {
-		return nil, nil, fmt.Errorf("the DNS helper (%s) is missing from the application bundle", helperExecutableName)
+		return nil, nil, nil, fmt.Errorf("the DNS helper (%s) is missing from the application bundle", helperExecutableName)
 	}
 	runtimeDir := filepath.Join(dataDir, "dns")
 	store := dnslifecycle.NewFileStore(runtimeDir)
@@ -35,11 +36,20 @@ func dnsRuntime(dataDir string) (*dnsruntime.Runtime, *dnsreload.Controller, err
 	upstream := dnslifecycle.NewUpstreamSource()
 
 	source := dnsreload.NewSource(filepath.Join(dataDir, storage.DirProfiles, string(storage.ModeDNS)))
+	var issues []app.StorageIssue
 	rules, err := source.Load()
 	if err != nil {
-		// 规则坏了不该让整个应用起不来：DNS 模式先不接管系统 DNS，规则
-		// 的问题由界面显示。
+		// 规则坏了不该让整个应用起不来：DNS 模式先不接管系统 DNS。
+		//
+		// 但问题必须可见：规则文件坏了而界面不说，用户只看到“DNS 模式
+		// 运行中”却一条规则都不生效。文件监视器只在内容变化时才重载，
+		// 所以这条错误不会自己消失。
 		rules = nil
+		issues = append(issues, app.StorageIssue{
+			Code: "dns_rules_unreadable", Severity: app.SeverityError,
+			Message: "The DNS rules could not be loaded",
+			Detail:  err.Error(), Recoverable: true,
+		})
 	}
 	runtime, err := dnsruntime.New(dnsruntime.Options{
 		Store:          store,
@@ -51,10 +61,10 @@ func dnsRuntime(dataDir string) (*dnsruntime.Runtime, *dnsreload.Controller, err
 		EncryptedDNS:   dnslifecycle.NewEncryptedDNSDetector(),
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	controller := dnsreload.NewController(source, runtime)
-	return runtime, controller, nil
+	return runtime, controller, issues, nil
 }
 
 // helperExecutablePath 找出打包里的提权 helper。

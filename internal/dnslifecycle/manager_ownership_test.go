@@ -269,10 +269,19 @@ func TestManager_RecoverForceRunsWhileASessionIsRunning(t *testing.T) {
 type activeServiceDNS struct {
 	*fakeDNS
 	active string
+	// activeState 是活动服务自己的 DNS 状态（每个服务的 DNS 是独立的）。
+	activeState DNSState
 }
 
 func (f *activeServiceDNS) ActiveService(context.Context) (string, error) {
 	return f.active, nil
+}
+
+func (f *activeServiceDNS) Current(ctx context.Context, service string) (DNSState, error) {
+	if service == f.active {
+		return cloneState(f.activeState), nil
+	}
+	return f.fakeDNS.Current(ctx, service)
 }
 
 func TestManager_RestoreAlsoReleasesTheActiveServiceAfterANetworkChange(t *testing.T) {
@@ -282,10 +291,14 @@ func TestManager_RestoreAlsoReleasesTheActiveServiceAfterANetworkChange(t *testi
 	store := NewFileStore(t.TempDir())
 	dns := &activeServiceDNS{
 		fakeDNS: &fakeDNS{
+			// 活动服务还指着 127.0.0.1：那是本次接管留下的，必须清掉。
 			current: DNSState{Service: "Ethernet", Kind: KindManual, Servers: []string{"127.0.0.1"}},
 			capture: DNSState{Service: "Wi-Fi", Kind: KindManual, Servers: []string{"1.1.1.1"}},
 		},
 		active: "Ethernet",
+		activeState: DNSState{
+			Service: "Ethernet", Kind: KindManual, Servers: []string{"127.0.0.1"},
+		},
 	}
 	manager := NewManager(store, dns, &fakeLauncher{})
 	if err := store.Save(RecoveryRecord{
@@ -305,5 +318,36 @@ func TestManager_RestoreAlsoReleasesTheActiveServiceAfterANetworkChange(t *testi
 	}
 	if !released {
 		t.Fatalf("the active service was not released: %+v", dns.setCalls)
+	}
+}
+
+func TestManager_RestoreKeepsTheUsersOwnDNSOnTheActiveService(t *testing.T) {
+	// 用户在新网络上自己配了 DNS（8.8.8.8）：无条件清成 DHCP 就是把用户
+	// 的配置静默丢掉，而且 marker 已清，找不回来。
+	store := NewFileStore(t.TempDir())
+	dns := &activeServiceDNS{
+		fakeDNS: &fakeDNS{
+			current: DNSState{Service: "Ethernet", Kind: KindManual, Servers: []string{"8.8.8.8"}},
+			capture: DNSState{Service: "Wi-Fi", Kind: KindManual, Servers: []string{"1.1.1.1"}},
+		},
+		active: "Ethernet",
+		activeState: DNSState{
+			Service: "Ethernet", Kind: KindManual, Servers: []string{"8.8.8.8"},
+		},
+	}
+	manager := NewManager(store, dns, &fakeLauncher{})
+	if err := store.Save(RecoveryRecord{
+		Original: DNSState{Service: "Wi-Fi", Kind: KindManual, Servers: []string{"1.1.1.1"}},
+		Owner:    Owner{PID: 4242, Instance: "gone"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover(): %v", err)
+	}
+	for _, call := range dns.setCalls {
+		if call.Service == "Ethernet" {
+			t.Fatalf("the user's own DNS was overwritten: %+v", call)
+		}
 	}
 }

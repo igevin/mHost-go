@@ -176,7 +176,8 @@ func Prepare(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
-	runtime, rules, runtimeErr := dnsRuntime(dataDir)
+	runtime, rules, ruleIssues, runtimeErr := dnsRuntime(dataDir)
+	issues = append(issues, ruleIssues...)
 	if runtimeErr != nil {
 		// DNS 模式起不来不该挡住应用启动：记一条 issue，DNS 页只保留
 		// Profile 管理。
