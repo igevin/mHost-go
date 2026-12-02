@@ -87,3 +87,48 @@ func TestManager_RecoverForceRestoresAnotherLiveInstanceDNS(t *testing.T) {
 		t.Fatalf("pending = %v, err = %v", pending, err)
 	}
 }
+
+func TestManager_StopRestoresRecordFromSamePID(t *testing.T) {
+	// 同一个进程里的第二个 Manager（或者旧实例崩了、PID 被本进程复用）：
+	// 记录是我们自己的，要能恢复。
+	dns := &fakeDNS{current: loopbackDNS}
+	manager, store := newTestManager(t, dns, &fakeLauncher{})
+	manager = managerWithOwner(manager, Owner{PID: 999, Instance: "mine"}, true)
+	manager.inspector = &stubInspector{owned: map[int]bool{999: true}}
+	if err := store.Save(RecoveryRecord{
+		Original: originalDNS,
+		Owner:    Owner{PID: 999, Instance: "older-manager"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := manager.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop(): %v", err)
+	}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, originalDNS) {
+		t.Fatalf("system DNS was not restored: %+v", got)
+	}
+}
+
+func TestManager_StopDoesNotRestoreOwnerlessRecordOfLiveInstance(t *testing.T) {
+	// 没有实例标识的旧记录：如果它的主人还活着且确实是本应用，说明有人
+	// 正在服务，不能抢。
+	dns := &fakeDNS{current: loopbackDNS}
+	manager, store := newTestManager(t, dns, &fakeLauncher{})
+	manager = managerWithOwner(manager, Owner{PID: 999, Instance: "mine"}, true)
+	manager.inspector = &stubInspector{owned: map[int]bool{4242: true}}
+	if err := store.Save(RecoveryRecord{
+		Original: originalDNS,
+		Owner:    Owner{PID: 4242},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	err := manager.Stop(context.Background())
+	if !errors.Is(err, ErrAnotherInstanceRunning) {
+		t.Fatalf("error = %v, want ErrAnotherInstanceRunning", err)
+	}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, loopbackDNS) {
+		t.Fatalf("system DNS was touched: %+v", got)
+	}
+}

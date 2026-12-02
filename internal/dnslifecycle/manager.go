@@ -202,7 +202,13 @@ const (
 // statusOf 判断恢复记录的归属。
 func (m *Manager) statusOf(record RecoveryRecord) ownerStatus {
 	owner := record.Owner
-	if owner.Instance == "" || owner.Instance == m.owner.Instance {
+	if owner.Instance != "" && owner.Instance == m.owner.Instance {
+		return ownerOurs
+	}
+	// PID 相同就是同一个进程：同一进程里的第二个 Manager 写下的记录也算
+	// 自己的，否则它会把自己写的记录当成别人的而拒绝恢复，用户的 DNS 就
+	// 一直停在 127.0.0.1。旧进程崩了、PID 被本进程复用时同理。
+	if owner.PID > 0 && owner.PID == m.owner.PID {
 		return ownerOurs
 	}
 	if owner.PID <= 0 || !m.processAlive(owner.PID) {
