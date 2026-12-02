@@ -22,6 +22,7 @@ type fakeDNS struct {
 	current    DNSState
 	capture    DNSState
 	setErr     error
+	setAnyErr  error
 	currentErr error
 	setCalls   []DNSState
 	setStarted chan struct{}
@@ -45,6 +46,10 @@ func (f *fakeDNS) Set(_ context.Context, state DNSState) error {
 	f.setCalls = append(f.setCalls, cloneState(state))
 	if f.setErr != nil && len(state.Servers) == 1 && state.Servers[0] == "127.0.0.1" {
 		return f.setErr
+	}
+	if f.setAnyErr != nil {
+		// 模拟“写系统 DNS 失败”，用来验证恢复失败时的处理。
+		return f.setAnyErr
 	}
 	if f.ignoreSets {
 		// 模拟“命令报成功但系统没真的换 DNS”。
@@ -202,7 +207,12 @@ func TestManager_StartFailureRestoresAndStopsProxy(t *testing.T) {
 	}
 }
 
-func TestManager_StopFailureRestoresButKeepsMarker(t *testing.T) {
+func TestManager_StopFailureStillRestoresDNS(t *testing.T) {
+	// proxy 停不掉时，系统 DNS 仍然要恢复回去：用户能不能解析跟 proxy
+	// 停没停掉没关系。恢复记录也随之清掉 —— 系统 DNS 已经是好的，留着
+	// 只会让下次启动再弹一次授权框重复恢复同一份 DNS。
+	//
+	// 停不掉的孤儿 proxy 由下次启动的 StopStale 清（不依赖恢复标记）。
 	dns := &fakeDNS{capture: originalDNS, current: originalDNS}
 	launcher := &fakeLauncher{}
 	manager, store := newTestManager(t, dns, launcher)
@@ -217,7 +227,7 @@ func TestManager_StopFailureRestoresButKeepsMarker(t *testing.T) {
 		t.Fatalf("DNS after failed proxy stop = %+v", got)
 	}
 	pending, err := store.Pending()
-	if err != nil || !pending {
+	if err != nil || pending {
 		t.Fatalf("pending = %v, err = %v", pending, err)
 	}
 }

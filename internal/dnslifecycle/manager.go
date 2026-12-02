@@ -24,6 +24,13 @@ var (
 	ErrDNSChangedManually = errors.New("the system DNS changed outside mHost-go")
 	// ErrVerifyFailed 表示写入系统 DNS 后读回验证没过。
 	ErrVerifyFailed = errors.New("system DNS verification failed")
+	// ErrManualRecoveryRequired 表示系统 DNS 没能恢复回去，需要用户手动
+	// 处理。
+	//
+	// 典型场景：恢复写回失败（提权被拒、系统设置被占用），系统 DNS 还指
+	// 着 127.0.0.1，用户会完全没有解析能力。这种情况不能静默丢弃：恢复
+	// 记录要留着（下次启动还能再试），同时要明确提示用户手动改回去。
+	ErrManualRecoveryRequired = errors.New("system DNS could not be restored, manual recovery required")
 )
 
 type SystemDNS interface {
@@ -56,6 +63,13 @@ type Manager struct {
 	process   ProxyProcess
 	errors    chan error
 }
+
+// manualRecoveryHint 是恢复失败时给用户的指引。
+//
+// 恢复失败意味着系统 DNS 还指着 127.0.0.1，用户会完全没有解析能力，
+// 必须明确告诉他要手动改回去，不能只留一句“恢复失败”。
+const manualRecoveryHint = "the system DNS may still point to 127.0.0.1; " +
+	"restore it manually in System Settings (Network > Advanced > DNS) or restart mHost-go"
 
 // Option 是 Manager 的可选配置。
 type Option func(*Manager)
@@ -155,10 +169,23 @@ func (m *Manager) start(ctx context.Context, force bool) error {
 	if err := m.store.Save(RecoveryRecord{Original: original, Owner: m.owner}); err != nil {
 		return fmt.Errorf("persist DNS recovery state: %w", err)
 	}
+
+	// 启动前先清掉上一轮留下的孤儿 proxy：它还占着 53 端口的话，新 proxy
+	// 起不来，用户看到的只是“端口被占用”。这一步不依赖恢复标记 —— 标记
+	// 可能在上一轮就清掉了，孤儿进程却还在。
+	//
+	// 清不掉不算致命：pid 文件里的 PID 可能已经被别的进程复用了，这时
+	// 每次都会报“不属于本应用”。此时继续往下走（新 proxy 若真起不来，
+	// 会明确报“端口被占用”），总比把 DNS 模式彻底堵死强。
+	if err := m.launcher.StopStale(ctx); err != nil {
+		m.report(fmt.Errorf("clean up stale DNS proxy: %w", err))
+	}
+	m.prepareProxyContext()
 	process, err := m.launcher.Start(ctx)
 	if err != nil {
 		staleErr := m.launcher.StopStale(ctx)
-		recoveryErr := m.restorePendingWithPolicyLocked(ctx, staleErr == nil, false)
+		// 恢复成功就清掉标记（恢复本身失败时它会保留标记）。
+		recoveryErr := m.restorePendingWithPolicyLocked(ctx, true, false)
 		return errors.Join(fmt.Errorf("start DNS proxy: %w", err), staleErr, recoveryErr)
 	}
 	m.mu.Lock()
@@ -170,7 +197,7 @@ func (m *Manager) start(ctx context.Context, force bool) error {
 		m.mu.Lock()
 		m.process = nil
 		m.mu.Unlock()
-		recoveryErr := m.restorePendingWithPolicyLocked(context.Background(), stopErr == nil, false)
+		recoveryErr := m.restorePendingWithPolicyLocked(context.Background(), true, false)
 		return errors.Join(fmt.Errorf("point system DNS at proxy: %w", err), stopErr, recoveryErr)
 	}
 	// 写完必须读回验证：networksetup 报成功不等于系统真的换了 DNS，
@@ -180,7 +207,7 @@ func (m *Manager) start(ctx context.Context, force bool) error {
 		m.mu.Lock()
 		m.process = nil
 		m.mu.Unlock()
-		recoveryErr := m.restorePendingWithPolicyLocked(context.Background(), stopErr == nil, false)
+		recoveryErr := m.restorePendingWithPolicyLocked(context.Background(), true, false)
 		return errors.Join(err, stopErr, recoveryErr)
 	}
 	go m.monitor(process)
@@ -220,6 +247,27 @@ func (m *Manager) statusOf(record RecoveryRecord) ownerStatus {
 		return ownerStale
 	}
 	return ownerLive
+}
+
+// prepareProxyContext 把主人 PID 与恢复记录路径交给启动器。
+//
+// proxy 以 root 运行：主人（应用进程）没了的时候，它可以自己把系统 DNS
+// 恢复回去。应用被 kill -9、崩溃或登出时，下一次启动之前系统 DNS 不能
+// 一直指着 127.0.0.1。
+func (m *Manager) prepareProxyContext() {
+	aware, ok := m.launcher.(ProxyContextAware)
+	if !ok {
+		return
+	}
+	proxyContext := ProxyContext{
+		OwnerPID:      m.owner.PID,
+		OwnerInstance: m.owner.Instance,
+		OwnerPath:     m.owner.Path,
+	}
+	if provider, ok := m.store.(RecoveryPathProvider); ok {
+		proxyContext.RecoveryFile = provider.RecoveryPath()
+	}
+	aware.SetProxyContext(proxyContext)
 }
 
 // ensureExclusive 检查有没有别的实例正在接管系统 DNS。
@@ -288,6 +336,15 @@ func (m *Manager) Stop(ctx context.Context) error {
 	process := m.process
 	m.process = nil
 	m.mu.Unlock()
+
+	// 先恢复系统 DNS，再停 proxy。
+	//
+	// 反过来的话，这两步之间应用被 kill -9，就会留下“系统 DNS 还指着
+	// 127.0.0.1、proxy 已经死了”的状态：兜底的 guardian 也跟着 proxy
+	// 一起死了，用户就没有解析能力了。先恢复的话，中间被打断也只是多留
+	// 一个孤儿 proxy（下次启动会清掉），系统 DNS 已经是好的。
+	restoreErr := m.restorePendingWithPolicyLocked(ctx, true, false)
+
 	var stopErr error
 	if process != nil {
 		stopErr = process.Stop(ctx)
@@ -295,7 +352,7 @@ func (m *Manager) Stop(ctx context.Context) error {
 			stopErr = fmt.Errorf("stop DNS proxy: %w", stopErr)
 		}
 	}
-	return errors.Join(stopErr, m.restorePendingWithPolicyLocked(ctx, stopErr == nil, false))
+	return errors.Join(stopErr, restoreErr)
 }
 
 func (m *Manager) Recover(ctx context.Context) error {
@@ -320,6 +377,18 @@ func (m *Manager) RecoverForce(ctx context.Context) error {
 }
 
 func (m *Manager) recoverLocked(ctx context.Context, force bool) error {
+	m.mu.Lock()
+	running := m.process != nil
+	m.mu.Unlock()
+	if running && !force {
+		// 已经有会话在跑：不能再恢复。启动恢复是异步的，可能和用户
+		// “开启 DNS 模式”撞上 —— 那样会把刚起来的会话的 127.0.0.1 撤掉，
+		// 界面却还显示运行中。
+		//
+		// 强制恢复不受这个限制：用户明确要求“把我的 DNS 还给我”时，
+		// 哪怕会话还在跑也要照做。
+		return fmt.Errorf("a DNS session is already running")
+	}
 	pending, err := m.store.Pending()
 	if err != nil {
 		return err
@@ -386,14 +455,20 @@ func (m *Manager) restorePendingWithPolicyLocked(ctx context.Context, clear bool
 	}
 	original := record.Original
 	if err := m.dns.Set(ctx, original); err != nil {
-		return fmt.Errorf("restore original DNS: %w", err)
+		return fmt.Errorf("%w: restore original DNS: %v (%s)", ErrManualRecoveryRequired, err, manualRecoveryHint)
 	}
 	current, err := m.dns.Current(ctx, original.Service)
 	if err != nil {
-		return fmt.Errorf("verify restored DNS: %w", err)
+		return fmt.Errorf("%w: verify restored DNS: %v (%s)", ErrManualRecoveryRequired, err, manualRecoveryHint)
 	}
 	if !statesEqual(current, original) {
-		return fmt.Errorf("verify restored DNS: got %+v, want %+v", current, original)
+		return fmt.Errorf(
+			"%w: verify restored DNS: got %+v, want %+v (%s)",
+			ErrManualRecoveryRequired,
+			current,
+			original,
+			manualRecoveryHint,
+		)
 	}
 	// 恢复后的状态就是“上次看到的系统 DNS”，记下来，下次启动才知道
 	// 用户有没有手动改过。
@@ -440,7 +515,13 @@ func describeState(state DNSState) string {
 
 // defaultOwner 生成本实例的标识：进程 PID 加一个随机实例 ID。
 func defaultOwner() Owner {
-	return Owner{PID: os.Getpid(), Instance: newInstanceID()}
+	owner := Owner{PID: os.Getpid(), Instance: newInstanceID()}
+	// 应用自己的可执行路径：提权 proxy 要用它确认“这个 PID 确实还是那个
+	// 应用”—— PID 会被复用，只看存活会一直等着不恢复系统 DNS。
+	if path, err := os.Executable(); err == nil {
+		owner.Path = path
+	}
+	return owner
 }
 
 // newInstanceID 生成一个随机实例 ID。

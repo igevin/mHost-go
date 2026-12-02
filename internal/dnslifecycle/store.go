@@ -29,6 +29,12 @@ type DNSState struct {
 type Owner struct {
 	PID      int    `json:"pid,omitempty"`
 	Instance string `json:"instance,omitempty"`
+	// Path 是留下这份记录的应用的可执行路径。
+	//
+	// PID 会被复用：光看 PID 存活会把别的程序当成“主人还活着”，提权
+	// proxy 会一直等着不恢复系统 DNS。有了路径就能确认这个 PID 确实
+	// 还是那个应用。
+	Path string `json:"path,omitempty"`
 }
 
 // RecoveryRecord 是一次 DNS 接管会话的恢复记录：原始 DNS 加上留下这份
@@ -49,8 +55,33 @@ type Store interface {
 	LoadBaseline() (DNSState, bool, error)
 }
 
+// RecoveryMarkerFileName 是恢复标记的文件名。
+//
+// 提权 proxy 恢复完系统 DNS 后要清掉标记：它没有存储对象，只能按名字找。
+const RecoveryMarkerFileName = "recovery_pending"
+
+// RecoveryPathProvider 可选：存储能给出恢复记录的文件路径。
+//
+// 提权 proxy 要读这份记录：主人没了的时候它得知道系统 DNS 该恢复成什么
+// 样子。
+type RecoveryPathProvider interface {
+	RecoveryPath() string
+	// RecoveryMarkerPath 返回恢复标记的文件路径。
+	RecoveryMarkerPath() string
+}
+
 type FileStore struct {
 	directory string
+}
+
+// RecoveryPath 返回恢复记录的文件路径。
+func (s *FileStore) RecoveryPath() string {
+	return s.originalPath()
+}
+
+// RecoveryMarkerPath 返回恢复标记的文件路径。
+func (s *FileStore) RecoveryMarkerPath() string {
+	return s.markerPath()
 }
 
 func NewFileStore(directory string) *FileStore {
@@ -182,7 +213,7 @@ func (s *FileStore) originalPath() string {
 }
 
 func (s *FileStore) markerPath() string {
-	return filepath.Join(s.directory, "recovery_pending")
+	return filepath.Join(s.directory, RecoveryMarkerFileName)
 }
 
 func writePrivateFile(path string, data []byte) (returnErr error) {

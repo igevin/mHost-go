@@ -3,7 +3,9 @@ package dnslifecycle
 import (
 	"context"
 	"errors"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -131,4 +133,134 @@ func TestManager_StopDoesNotRestoreOwnerlessRecordOfLiveInstance(t *testing.T) {
 	if got := dns.snapshot(); !reflect.DeepEqual(got, loopbackDNS) {
 		t.Fatalf("system DNS was touched: %+v", got)
 	}
+}
+
+func TestManager_RestoreFailureKeepsRecordAndAsksForManualRecovery(t *testing.T) {
+	// 恢复写回失败时：记录必须留着（下次启动还能恢复），并且要明确告诉
+	// 用户“系统 DNS 还指着 127.0.0.1，请手动处理”，不能静默丢弃。
+	dns := &fakeDNS{capture: originalDNS, current: originalDNS}
+	launcher := &fakeLauncher{}
+	manager, store := newTestManager(t, dns, launcher)
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	dns.mu.Lock()
+	dns.setAnyErr = errors.New("networksetup failed")
+	dns.mu.Unlock()
+
+	err := manager.Stop(context.Background())
+	if !errors.Is(err, ErrManualRecoveryRequired) {
+		t.Fatalf("error = %v, want ErrManualRecoveryRequired", err)
+	}
+	if !strings.Contains(err.Error(), "127.0.0.1") {
+		t.Fatalf("error = %v, want it to mention the loopback DNS", err)
+	}
+	pending, err := store.Pending()
+	if err != nil || !pending {
+		t.Fatalf("pending = %v, err = %v", pending, err)
+	}
+}
+
+func TestManager_PassesOwnerAndRecoveryFileToLauncher(t *testing.T) {
+	// 提权 proxy 要知道两件事：主人是谁、恢复记录在哪 —— 主人没了的时候
+	// 它才能自己把系统 DNS 恢复回去。
+	dns := &fakeDNS{capture: originalDNS, current: originalDNS}
+	launcher := &contextLauncher{}
+	manager := NewManager(NewFileStore(t.TempDir()), dns, launcher)
+	manager = managerWithOwner(manager, Owner{PID: 4321, Instance: "mine"}, true)
+
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	if launcher.context.OwnerPID != 4321 {
+		t.Fatalf("owner pid = %d, want 4321", launcher.context.OwnerPID)
+	}
+	if launcher.context.RecoveryFile == "" {
+		t.Fatal("the recovery file path was not passed to the launcher")
+	}
+	if _, err := os.Stat(launcher.context.RecoveryFile); err != nil {
+		t.Fatalf("the recovery file does not exist: %v", err)
+	}
+}
+
+// contextLauncher 记录启动前收到的上下文。
+type contextLauncher struct {
+	fakeLauncher
+	context ProxyContext
+}
+
+func (l *contextLauncher) SetProxyContext(proxyContext ProxyContext) {
+	l.context = proxyContext
+}
+
+func TestManager_StartContinuesWhenStaleCleanupFails(t *testing.T) {
+	// 清孤儿 proxy 失败（pid 文件里的 PID 已被别的进程复用）不能把 DNS
+	// 模式彻底堵死：继续往下走。
+	dns := &fakeDNS{capture: originalDNS, current: originalDNS}
+	launcher := &fakeLauncher{stopStaleErr: errors.New("pid 4242 belongs to another program")}
+	manager, store := newTestManager(t, dns, launcher)
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	if !manager.Running() {
+		t.Fatal("manager should be running")
+	}
+	pending, err := store.Pending()
+	if err != nil || !pending {
+		t.Fatalf("pending = %v, err = %v", pending, err)
+	}
+}
+
+func TestManager_StartFailureClearsTheRecordItJustWrote(t *testing.T) {
+	// 启动失败时不能留下恢复记录：系统 DNS 根本没被改过，下次启动却要
+	// 为它再弹一次管理员密码框。
+	dns := &fakeDNS{capture: originalDNS, current: originalDNS}
+	launcher := &fakeLauncher{startErr: errors.New("authorization failed")}
+	manager, store := newTestManager(t, dns, launcher)
+	if err := manager.Start(context.Background()); err == nil {
+		t.Fatal("expected start error")
+	}
+	pending, err := store.Pending()
+	if err != nil || pending {
+		t.Fatalf("pending = %v, err = %v", pending, err)
+	}
+}
+
+func TestManager_RecoverRefusesWhileASessionIsRunning(t *testing.T) {
+	// 启动恢复是异步的，可能和用户“开启 DNS 模式”撞上：这时不能把刚起
+	// 来的会话的 127.0.0.1 撤掉（界面却还显示运行中）。
+	dns := &fakeDNS{capture: originalDNS, current: originalDNS}
+	launcher := &fakeLauncher{}
+	manager, store := newTestManager(t, dns, launcher)
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Recover(context.Background()); err == nil {
+		t.Fatal("expected the recovery to be refused while a session is running")
+	}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, loopbackDNS) {
+		t.Fatalf("the running session was disturbed: %+v", got)
+	}
+	pending, err := store.Pending()
+	if err != nil || !pending {
+		t.Fatalf("pending = %v, err = %v", pending, err)
+	}
+}
+
+func TestManager_RecoverForceRunsWhileASessionIsRunning(t *testing.T) {
+	// 强制恢复不受“会话在跑就拒绝恢复”的限制：用户明确要求“我的 DNS 还
+	// 给我”时，哪怕会话还在跑也要照做。
+	dns := &fakeDNS{capture: originalDNS, current: originalDNS}
+	launcher := &fakeLauncher{}
+	manager, store := newTestManager(t, dns, launcher)
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.RecoverForce(context.Background()); err != nil {
+		t.Fatalf("RecoverForce(): %v", err)
+	}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, originalDNS) {
+		t.Fatalf("system DNS was not restored: %+v", got)
+	}
+	_ = store
 }

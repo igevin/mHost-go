@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/igevin/mHost-go/internal/dnslifecycle"
 	"github.com/igevin/mHost-go/internal/dnsrule"
@@ -54,12 +55,14 @@ func (p *stubProcess) Wait() error {
 
 // stubLauncher 记录启动次数。
 type stubLauncher struct {
-	starts int
+	starts  int
+	process *stubProcess
 }
 
 func (l *stubLauncher) Start(context.Context) (dnslifecycle.ProxyProcess, error) {
 	l.starts++
-	return &stubProcess{wait: make(chan error, 1)}, nil
+	l.process = &stubProcess{wait: make(chan error, 1)}
+	return l.process, nil
 }
 
 func (l *stubLauncher) StopStale(context.Context) error {
@@ -290,4 +293,144 @@ func TestRuntimeStartFailureDoesNotTouchAnotherInstanceDNS(t *testing.T) {
 	if err != nil || !pending {
 		t.Fatalf("pending = %v, err = %v", pending, err)
 	}
+}
+
+func TestRuntime_ShutdownIsIdempotent(t *testing.T) {
+	// 多个退出入口都会调清理：只能执行一次，不能重复恢复系统 DNS。
+	upstream := &stubUpstreamSource{servers: []string{"1.1.1.1"}}
+	runtime, system, launcher := newTestRuntime(t, upstream)
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	if err := runtime.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown(): %v", err)
+	}
+	first := len(system.current.Servers)
+	if err := runtime.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown() again: %v", err)
+	}
+	if len(system.current.Servers) != first {
+		t.Fatal("second shutdown changed the system DNS again")
+	}
+	if launcher.starts != 1 {
+		t.Fatalf("proxy started %d times, want 1", launcher.starts)
+	}
+}
+
+func TestRuntime_RecoverLeftoversRestoresStaleSession(t *testing.T) {
+	// 上一次崩了：系统 DNS 还指着 127.0.0.1，残留记录还在。启动时要先把
+	// 上一轮收拾干净，再允许开启新的 DNS 会话。
+	system := &stubSystemDNS{
+		capture: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}},
+		current: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"127.0.0.1"}},
+	}
+	store := dnslifecycle.NewFileStore(t.TempDir())
+	stale := dnslifecycle.RecoveryRecord{
+		Original: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}},
+		Owner:    dnslifecycle.Owner{PID: 4242, Instance: "crashed"},
+	}
+	if err := store.Save(stale); err != nil {
+		t.Fatal(err)
+	}
+	upstream := &stubUpstreamSource{servers: []string{"1.1.1.1"}}
+	runtime, err := New(Options{
+		Store:          store,
+		SystemDNS:      system,
+		Launcher:       &stubLauncher{},
+		UpstreamSource: upstream,
+		LocalAddresses: func() ([]netip.Addr, error) { return nil, nil },
+		ManagerOptions: []dnslifecycle.Option{
+			dnslifecycle.WithOwner(dnslifecycle.Owner{PID: 999, Instance: "mine"}),
+			dnslifecycle.WithProcessAlive(func(int) bool { return false }),
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+
+	if err := runtime.RecoverLeftovers(context.Background()); err != nil {
+		t.Fatalf("RecoverLeftovers(): %v", err)
+	}
+	if got := system.current.Servers; len(got) != 1 || got[0] != "1.1.1.1" {
+		t.Fatalf("system DNS was not restored: %+v", system.current)
+	}
+	pending, err := store.Pending()
+	if err != nil || pending {
+		t.Fatalf("pending = %v, err = %v", pending, err)
+	}
+}
+
+func TestRuntime_RecoverLeftoversKeepsRecordWhenRestoreFails(t *testing.T) {
+	// 恢复失败：记录必须留着（下次启动还能再试），并且明确报出来需要
+	// 用户手动处理。
+	system := &stubSystemDNS{
+		capture: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}},
+		current: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"127.0.0.1"}},
+		setErr:  errors.New("networksetup failed"),
+	}
+	store := dnslifecycle.NewFileStore(t.TempDir())
+	stale := dnslifecycle.RecoveryRecord{
+		Original: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}},
+		Owner:    dnslifecycle.Owner{PID: 4242, Instance: "crashed"},
+	}
+	if err := store.Save(stale); err != nil {
+		t.Fatal(err)
+	}
+	upstream := &stubUpstreamSource{servers: []string{"1.1.1.1"}}
+	runtime, err := New(Options{
+		Store:          store,
+		SystemDNS:      system,
+		Launcher:       &stubLauncher{},
+		UpstreamSource: upstream,
+		LocalAddresses: func() ([]netip.Addr, error) { return nil, nil },
+		ManagerOptions: []dnslifecycle.Option{
+			dnslifecycle.WithOwner(dnslifecycle.Owner{PID: 999, Instance: "mine"}),
+			dnslifecycle.WithProcessAlive(func(int) bool { return false }),
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+
+	err = runtime.RecoverLeftovers(context.Background())
+	if !errors.Is(err, dnslifecycle.ErrManualRecoveryRequired) {
+		t.Fatalf("error = %v, want ErrManualRecoveryRequired", err)
+	}
+	pending, err := store.Pending()
+	if err != nil || !pending {
+		t.Fatalf("pending = %v, err = %v", pending, err)
+	}
+}
+
+func TestRuntime_ReportsProxyDeathAndRestoresDNS(t *testing.T) {
+	// proxy 运行中猝死：系统 DNS 要立刻恢复回去，并把错误上报给界面
+	// （用户看到的是“DNS 代理已退出”，而不是“DNS 坏了却没提示”）。
+	upstream := &stubUpstreamSource{servers: []string{"1.1.1.1"}}
+	runtime, system, launcher := newTestRuntime(t, upstream)
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	if got := system.current.Servers; len(got) != 1 || got[0] != "127.0.0.1" {
+		t.Fatalf("system DNS was not taken over: %+v", system.current)
+	}
+
+	launcher.process.wait <- errors.New("killed")
+
+	select {
+	case err := <-runtime.Errors():
+		if err == nil {
+			t.Fatal("expected the proxy death to be reported")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("proxy death was not reported")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := system.current.Servers; len(got) == 1 && got[0] == "1.1.1.1" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("system DNS was not restored: %+v", system.current)
 }
