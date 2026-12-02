@@ -130,6 +130,23 @@ func answerPacket(t *testing.T, name string, address string, ttl uint32) []byte 
 	return packet
 }
 
+func nxdomainPacket(t *testing.T, name string) []byte {
+	t.Helper()
+	message := dnsmessage.Message{
+		Header: dnsmessage.Header{ID: 0, Response: true, RCode: dnsmessage.RCodeNameError},
+		Questions: []dnsmessage.Question{{
+			Name:  dnsmessage.MustNewName(name),
+			Type:  dnsmessage.TypeA,
+			Class: dnsmessage.ClassINET,
+		}},
+	}
+	packet, err := message.Pack()
+	if err != nil {
+		t.Fatalf("pack nxdomain: %v", err)
+	}
+	return packet
+}
+
 func rulesWith(t *testing.T, version string, rules ...dnsrule.Rule) *dnsrule.RuleSet {
 	t.Helper()
 	return dnsrule.NewRuleSet(version, rules)
@@ -255,6 +272,53 @@ func TestResolveRewritesIDOnCacheHit(t *testing.T) {
 	}
 	if message.ID != 99 {
 		t.Fatalf("response ID = %d, want 99", message.ID)
+	}
+}
+
+func TestResolveCachesNegativeResponse(t *testing.T) {
+	now := time.Unix(0, 0)
+	upstream := &fakeUpstream{response: nxdomainPacket(t, "missing.test.")}
+	cache := dnscache.New(dnscache.Options{
+		Now:         func() time.Time { return now },
+		NegativeTTL: 30 * time.Second,
+	})
+	engine := NewEngine(EngineOptions{Upstream: upstream, Cache: cache})
+
+	query := queryPacket(t, 1, "missing.test.", dnsmessage.TypeA, false)
+	if _, err := engine.Resolve(context.Background(), query); err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	if _, err := engine.Resolve(context.Background(), query); err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	if upstream.callCount() != 1 {
+		t.Fatalf("upstream was queried %d times, want 1", upstream.callCount())
+	}
+
+	// 否定应答的 TTL 比正常应答短：过了负缓存时间就要重新问上游。
+	now = now.Add(31 * time.Second)
+	if _, err := engine.Resolve(context.Background(), query); err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	if upstream.callCount() != 2 {
+		t.Fatalf("upstream was queried %d times, want 2", upstream.callCount())
+	}
+}
+
+func TestResolveUpstreamNXDOMAINIsReturned(t *testing.T) {
+	upstream := &fakeUpstream{response: nxdomainPacket(t, "missing.test.")}
+	engine := NewEngine(EngineOptions{Upstream: upstream})
+
+	response, err := engine.Resolve(context.Background(), queryPacket(t, 1, "missing.test.", dnsmessage.TypeA, false))
+	if err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	rcode, _, _, ok := parseResponseInfo(response)
+	if !ok {
+		t.Fatal("failed to parse the response")
+	}
+	if rcode != uint16(dnsmessage.RCodeNameError) {
+		t.Fatalf("rcode = %d, want %d", rcode, dnsmessage.RCodeNameError)
 	}
 }
 
