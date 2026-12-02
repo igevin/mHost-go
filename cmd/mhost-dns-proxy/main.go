@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/igevin/mHost-go/internal/dnsguardian"
 	"github.com/igevin/mHost-go/internal/dnsproxy"
 )
 
@@ -26,6 +28,8 @@ func main() {
 	target := flag.String("target", "127.0.0.1:1053", "loopback DNS service address")
 	readyFile := flag.String("ready-file", "", "write the proxy pid after listening")
 	shutdownFile := flag.String("shutdown-file", "", "stop when this file exists")
+	ownerPID := flag.Int("owner-pid", 0, "application pid to watch; when it dies the system DNS is restored")
+	recoveryFile := flag.String("recovery-file", "", "recovery record describing the DNS state to restore")
 	check := flag.Bool("check", false, "check the packaged executable without binding a port")
 	flag.Parse()
 	if *check {
@@ -55,6 +59,28 @@ func main() {
 		}()
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 主人（应用进程）没了就把系统 DNS 恢复回去，然后自己退出。
+	//
+	// 应用被 kill -9、崩溃或登出时，proxy 不会跟着死：这时系统 DNS 还
+	// 指着 127.0.0.1，而 127.0.0.1 上已经没人应答，用户会彻底没有解析
+	// 能力。proxy 是 root，恢复不需要再弹授权框。
+	if *ownerPID > 0 && *recoveryFile != "" {
+		guardian, err := dnsguardian.NewFromFile(ctx, *ownerPID, *recoveryFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "prepare DNS guardian: %v\n", err)
+			os.Exit(1)
+		}
+		go func() {
+			if err := guardian.Run(ctx); err != nil && ctx.Err() == nil {
+				fmt.Fprintf(os.Stderr, "DNS guardian: %v\n", err)
+			}
+			cancel()
+		}()
+	}
+
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(signals)
@@ -62,6 +88,8 @@ func main() {
 	defer ticker.Stop()
 	for {
 		select {
+		case <-ctx.Done():
+			return
 		case <-signals:
 			return
 		case <-ticker.C:

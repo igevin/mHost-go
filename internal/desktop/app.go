@@ -1,14 +1,16 @@
 package desktop
 
 import (
+	"context"
 	"log"
-	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/app/appname"
+	"github.com/igevin/mHost-go/internal/lifecycle"
 )
 
 // AppModel is what App requires of a workbench model. Both the storage
@@ -21,6 +23,14 @@ type AppModel interface {
 	SetDispatch(func(func()))
 	SetOnSafeToQuit(func())
 	SetProblem(*app.UIError)
+}
+
+// StartupRecoverer 可选接口：模型在应用启动后收拾上一轮留下的残留状态。
+//
+// 例如 DNS 模式：上一轮崩溃或被 kill -9 时，系统 DNS 可能还指着
+// 127.0.0.1，恢复要在允许用户开启新的 DNS 会话之前完成。
+type StartupRecoverer interface {
+	RecoverOnStartup(context.Context) error
 }
 
 // TitledModel 可选提供窗口标题；App 用它设置窗口与托盘文案。
@@ -48,14 +58,42 @@ type App struct {
 
 	quitting       bool
 	deferredQuit   bool
-	cleanupOnce    sync.Once
+	cleanup        lifecycle.Coordinator
 	cleanupStarted atomic.Bool
-	cleanupDone    atomic.Bool
-	cleanupErr     error
 }
 
+// cleanupTimeout 是退出清理的时间上限。
+//
+// 清理里可能有提权操作（恢复系统 DNS），但用户已经在等退出了，不能一直
+// 挂着。
+const cleanupTimeout = 30 * time.Second
+
+// sessionEndingTimeout 是系统登出时的清理时间上限。
+//
+// 登出时不能再弹授权框让人输密码，只能尽力而为：恢复失败就留着记录，
+// 下次启动再恢复。
+const sessionEndingTimeout = 3 * time.Second
+
 func NewApp(model AppModel) *App {
-	return &App{Model: model}
+	application := &App{Model: model}
+	application.cleanup.Add(lifecycle.Step{
+		Name: "close model",
+		Run: func(context.Context) error {
+			if application.Model != nil {
+				return application.Model.Close()
+			}
+			return nil
+		},
+	})
+	return application
+}
+
+// AddCleanupStep 追加一步退出清理。
+//
+// 所有退出入口（托盘 Quit、Cmd-Q、SIGINT、SIGTERM、系统登出）都走同一套
+// 流程，步骤只执行一次。恢复系统 DNS 这类带系统副作用的清理放在这里。
+func (a *App) AddCleanupStep(step lifecycle.Step) {
+	a.cleanup.Add(step)
 }
 
 func (a *App) Run() error {
@@ -65,7 +103,7 @@ func (a *App) Run() error {
 		{Role: mygo.RoleWindowMenu},
 	}))
 	mygo.App.OnBeforeQuit(func(event *mygo.QuitEvent) {
-		if a.cleanupDone.Load() {
+		if a.cleanup.Cleaned() {
 			a.quitting = true
 			return
 		}
@@ -76,7 +114,11 @@ func (a *App) Run() error {
 		}
 		a.quitting = true
 		if event.SessionEnding {
-			_ = a.Cleanup()
+			// 登出：不能再弹授权框，只能尽力恢复，失败就留着记录等下次
+			// 启动再恢复。
+			if err := a.cleanupWithTimeout(sessionEndingTimeout); err != nil {
+				log.Printf("%s: 退出清理失败: %v", appname.Name, err)
+			}
 			return
 		}
 		event.PreventDefault()
@@ -84,7 +126,7 @@ func (a *App) Run() error {
 	})
 	mygo.App.OnQuitCanceled(a.quitCanceled)
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
-		if !a.cleanupDone.Load() {
+		if !a.cleanup.Cleaned() {
 			_ = a.Cleanup()
 		}
 		if a.tray != nil {
@@ -100,17 +142,26 @@ func (a *App) Run() error {
 	defer func() {
 		_ = a.Cleanup()
 	}()
+	// SIGINT / SIGTERM 走同一套清理流程，然后退出。
+	stopSignals := lifecycle.WatchSignals(context.Background(), &a.cleanup, func() {
+		a.finishQuit()
+	})
+	defer stopSignals()
 	return mygo.App.Run()
 }
 
+// Cleanup 执行退出清理。
+//
+// 幂等：所有退出入口都调它，重复调用不会重复执行（比如重复恢复系统 DNS）。
 func (a *App) Cleanup() error {
-	a.cleanupOnce.Do(func() {
-		defer a.cleanupDone.Store(true)
-		if a.Model != nil {
-			a.cleanupErr = a.Model.Close()
-		}
-	})
-	return a.cleanupErr
+	return a.cleanupWithTimeout(cleanupTimeout)
+}
+
+// cleanupWithTimeout 用给定时限执行清理。
+func (a *App) cleanupWithTimeout(timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return a.cleanup.Cleanup(ctx)
 }
 
 func (a *App) finishQuit() {
@@ -137,7 +188,23 @@ func (a *App) shouldHideOnClose() bool {
 	return !a.quitting
 }
 
+// recoverLeftovers 在应用启动后收拾上一轮留下的残留状态。
+func (a *App) recoverLeftovers(ctx context.Context) {
+	if a.Model == nil {
+		return
+	}
+	recoverer, ok := a.Model.(StartupRecoverer)
+	if !ok {
+		return
+	}
+	if err := recoverer.RecoverOnStartup(ctx); err != nil {
+		log.Printf("%s: 启动恢复失败: %v", appname.Name, err)
+		a.Model.SetProblem(classifyUIError("recover_leftovers", err))
+	}
+}
+
 func (a *App) ready() {
+	a.recoverLeftovers(context.Background())
 	title := windowTitle(a.Model)
 	// Dock 图标：打包后的 .app 由 Info.plist 提供，但 `go run` 与 dlv 调试
 	// 跑的是裸可执行文件，不在 bundle 里，Dock 只能显示通用占位图。

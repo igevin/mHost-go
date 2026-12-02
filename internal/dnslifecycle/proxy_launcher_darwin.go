@@ -17,6 +17,11 @@ import (
 	"github.com/igevin/mHost-go/internal/elevate"
 )
 
+// SetProxyContext 记下启动 proxy 时要传的上下文。
+func (l *OSProxyLauncher) SetProxyContext(proxyContext ProxyContext) {
+	l.proxyContext = proxyContext
+}
+
 func (l *OSProxyLauncher) Start(ctx context.Context) (ProxyProcess, error) {
 	if err := validateProxyExecutable(l.proxyPath); err != nil {
 		return nil, err
@@ -33,7 +38,7 @@ func (l *OSProxyLauncher) Start(ctx context.Context) (ProxyProcess, error) {
 			return nil, fmt.Errorf("clear stale proxy %s: %w", name, err)
 		}
 	}
-	script := administratorScript(proxyCommand(l.proxyPath, l.runtimeDir))
+	script := administratorScript(proxyCommand(l.proxyPath, l.runtimeDir, l.proxyContext))
 	// 授权框要留够时间让人输密码，所以给宽松的上限；调用方的 ctx 仍然
 	// 优先。跟 networksetup 的写操作保持同一套策略。
 	privilegedCtx, cancel := context.WithTimeout(ctx, privilegedTimeout)

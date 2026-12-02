@@ -75,6 +75,9 @@ type Runtime struct {
 	mu     sync.Mutex
 	server *dnsserver.Server
 	closed bool
+
+	shutdownOnce sync.Once
+	shutdownErr  error
 }
 
 // New 创建运行时。
@@ -151,6 +154,29 @@ func (r *Runtime) Start(ctx context.Context) error {
 	return nil
 }
 
+// Shutdown 是退出清理入口：停 proxy、恢复系统 DNS、关掉本地 DNS server。
+//
+// 幂等：多个退出入口（Tray Quit、Cmd-Q、信号、登出）都会调它，只能执行
+// 一次，重复调用不会重复恢复系统 DNS。
+func (r *Runtime) Shutdown(ctx context.Context) error {
+	r.shutdownOnce.Do(func() {
+		r.shutdownErr = r.Stop(ctx)
+	})
+	return r.shutdownErr
+}
+
+// RecoverLeftovers 收拾上一轮留下的残留状态。
+//
+// 上一轮崩了或被 kill -9 时，系统 DNS 可能还指着 127.0.0.1，残留记录和
+// 孤儿 proxy 进程也都还在。应用启动时先调用它：清掉孤儿 proxy、把系统
+// DNS 恢复回去，之后才允许开启新的 DNS 会话。
+//
+// 恢复失败时记录会留着（下次启动还能再试），错误里带着需要用户手动处理
+// 的提示。
+func (r *Runtime) RecoverLeftovers(ctx context.Context) error {
+	return r.manager.Recover(ctx)
+}
+
 // Stop 恢复系统 DNS 并关掉本地 DNS server。
 func (r *Runtime) Stop(ctx context.Context) error {
 	managerErr := r.manager.Stop(ctx)
@@ -164,6 +190,14 @@ func (r *Runtime) Stop(ctx context.Context) error {
 		serverErr = server.Close()
 	}
 	return errors.Join(managerErr, serverErr)
+}
+
+// Errors 返回运行时错误通道。
+//
+// 提权 proxy 猝死这类后台故障走这里：界面订阅它才能把“DNS 代理已退出”
+// 告诉用户，而不是让用户对着坏掉的 DNS 发呆。
+func (r *Runtime) Errors() <-chan error {
+	return r.manager.Errors()
 }
 
 // ServerAddr 返回应用内 DNS server 的实际地址，没启动时返回空串。

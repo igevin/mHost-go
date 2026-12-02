@@ -7,6 +7,11 @@ import (
 	"fmt"
 )
 
+// SetProxyContext 记下启动 proxy 时要传的上下文。
+func (l *OSProxyLauncher) SetProxyContext(proxyContext ProxyContext) {
+	l.proxyContext = proxyContext
+}
+
 func (l *OSProxyLauncher) Start(context.Context) (ProxyProcess, error) {
 	return nil, fmt.Errorf("privileged DNS proxy is only supported on macOS")
 }

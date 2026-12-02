@@ -22,6 +22,7 @@ type fakeDNS struct {
 	current    DNSState
 	capture    DNSState
 	setErr     error
+	setAnyErr  error
 	currentErr error
 	setCalls   []DNSState
 	setStarted chan struct{}
@@ -45,6 +46,10 @@ func (f *fakeDNS) Set(_ context.Context, state DNSState) error {
 	f.setCalls = append(f.setCalls, cloneState(state))
 	if f.setErr != nil && len(state.Servers) == 1 && state.Servers[0] == "127.0.0.1" {
 		return f.setErr
+	}
+	if f.setAnyErr != nil {
+		// 模拟“写系统 DNS 失败”，用来验证恢复失败时的处理。
+		return f.setAnyErr
 	}
 	if f.ignoreSets {
 		// 模拟“命令报成功但系统没真的换 DNS”。

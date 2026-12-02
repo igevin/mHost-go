@@ -49,8 +49,21 @@ type Store interface {
 	LoadBaseline() (DNSState, bool, error)
 }
 
+// RecoveryPathProvider 可选：存储能给出恢复记录的文件路径。
+//
+// 提权 proxy 要读这份记录：主人没了的时候它得知道系统 DNS 该恢复成什么
+// 样子。
+type RecoveryPathProvider interface {
+	RecoveryPath() string
+}
+
 type FileStore struct {
 	directory string
+}
+
+// RecoveryPath 返回恢复记录的文件路径。
+func (s *FileStore) RecoveryPath() string {
+	return s.originalPath()
 }
 
 func NewFileStore(directory string) *FileStore {

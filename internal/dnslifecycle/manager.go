@@ -24,6 +24,13 @@ var (
 	ErrDNSChangedManually = errors.New("the system DNS changed outside mHost-go")
 	// ErrVerifyFailed 表示写入系统 DNS 后读回验证没过。
 	ErrVerifyFailed = errors.New("system DNS verification failed")
+	// ErrManualRecoveryRequired 表示系统 DNS 没能恢复回去，需要用户手动
+	// 处理。
+	//
+	// 典型场景：恢复写回失败（提权被拒、系统设置被占用），系统 DNS 还指
+	// 着 127.0.0.1，用户会完全没有解析能力。这种情况不能静默丢弃：恢复
+	// 记录要留着（下次启动还能再试），同时要明确提示用户手动改回去。
+	ErrManualRecoveryRequired = errors.New("system DNS could not be restored, manual recovery required")
 )
 
 type SystemDNS interface {
@@ -56,6 +63,13 @@ type Manager struct {
 	process   ProxyProcess
 	errors    chan error
 }
+
+// manualRecoveryHint 是恢复失败时给用户的指引。
+//
+// 恢复失败意味着系统 DNS 还指着 127.0.0.1，用户会完全没有解析能力，
+// 必须明确告诉他要手动改回去，不能只留一句“恢复失败”。
+const manualRecoveryHint = "the system DNS may still point to 127.0.0.1; " +
+	"restore it manually in System Settings (Network > Advanced > DNS) or restart mHost-go"
 
 // Option 是 Manager 的可选配置。
 type Option func(*Manager)
@@ -155,6 +169,7 @@ func (m *Manager) start(ctx context.Context, force bool) error {
 	if err := m.store.Save(RecoveryRecord{Original: original, Owner: m.owner}); err != nil {
 		return fmt.Errorf("persist DNS recovery state: %w", err)
 	}
+	m.prepareProxyContext()
 	process, err := m.launcher.Start(ctx)
 	if err != nil {
 		staleErr := m.launcher.StopStale(ctx)
@@ -220,6 +235,23 @@ func (m *Manager) statusOf(record RecoveryRecord) ownerStatus {
 		return ownerStale
 	}
 	return ownerLive
+}
+
+// prepareProxyContext 把主人 PID 与恢复记录路径交给启动器。
+//
+// proxy 以 root 运行：主人（应用进程）没了的时候，它可以自己把系统 DNS
+// 恢复回去。应用被 kill -9、崩溃或登出时，下一次启动之前系统 DNS 不能
+// 一直指着 127.0.0.1。
+func (m *Manager) prepareProxyContext() {
+	aware, ok := m.launcher.(ProxyContextAware)
+	if !ok {
+		return
+	}
+	proxyContext := ProxyContext{OwnerPID: m.owner.PID}
+	if provider, ok := m.store.(RecoveryPathProvider); ok {
+		proxyContext.RecoveryFile = provider.RecoveryPath()
+	}
+	aware.SetProxyContext(proxyContext)
 }
 
 // ensureExclusive 检查有没有别的实例正在接管系统 DNS。
@@ -386,14 +418,20 @@ func (m *Manager) restorePendingWithPolicyLocked(ctx context.Context, clear bool
 	}
 	original := record.Original
 	if err := m.dns.Set(ctx, original); err != nil {
-		return fmt.Errorf("restore original DNS: %w", err)
+		return fmt.Errorf("%w: restore original DNS: %v (%s)", ErrManualRecoveryRequired, err, manualRecoveryHint)
 	}
 	current, err := m.dns.Current(ctx, original.Service)
 	if err != nil {
-		return fmt.Errorf("verify restored DNS: %w", err)
+		return fmt.Errorf("%w: verify restored DNS: %v (%s)", ErrManualRecoveryRequired, err, manualRecoveryHint)
 	}
 	if !statesEqual(current, original) {
-		return fmt.Errorf("verify restored DNS: got %+v, want %+v", current, original)
+		return fmt.Errorf(
+			"%w: verify restored DNS: got %+v, want %+v (%s)",
+			ErrManualRecoveryRequired,
+			current,
+			original,
+			manualRecoveryHint,
+		)
 	}
 	// 恢复后的状态就是“上次看到的系统 DNS”，记下来，下次启动才知道
 	// 用户有没有手动改过。

@@ -3,6 +3,7 @@ package dnslifecycle
 import (
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +17,22 @@ const (
 	proxyLogFile      = "proxy.log"
 )
 
+// ProxyContext 是启动 proxy 时要告诉它的上下文。
+type ProxyContext struct {
+	// OwnerPID 是应用进程的 PID。
+	//
+	// proxy 以 root 运行，主人消失时它能自己把系统 DNS 恢复回去，不用再
+	// 等应用下一次启动。
+	OwnerPID int
+	// RecoveryFile 是恢复记录的文件路径，proxy 从里面读出接管前的 DNS。
+	RecoveryFile string
+}
+
+// ProxyContextAware 可选：启动器需要在启动 proxy 前拿到上下文。
+type ProxyContextAware interface {
+	SetProxyContext(ProxyContext)
+}
+
 // privilegedTimeout 是提权调用的宽松上限。
 //
 // 授权框要留够时间让人输密码；但不能没有上限：调用方传了
@@ -25,6 +42,8 @@ const privilegedTimeout = 5 * time.Minute
 type OSProxyLauncher struct {
 	proxyPath  string
 	runtimeDir string
+	// proxyContext 是启动 proxy 时要传给它的上下文。
+	proxyContext ProxyContext
 }
 
 func NewOSProxyLauncher(proxyPath, runtimeDir string) *OSProxyLauncher {
@@ -35,13 +54,21 @@ func (l *OSProxyLauncher) path(name string) string {
 	return filepath.Join(l.runtimeDir, name)
 }
 
-func proxyCommand(proxyPath, runtimeDir string) string {
+func proxyCommand(proxyPath, runtimeDir string, proxyContext ProxyContext) string {
 	arguments := []string{
 		proxyPath,
 		"-listen", "127.0.0.1:53",
 		"-target", "127.0.0.1:1053",
 		"-ready-file", filepath.Join(runtimeDir, proxyReadyFile),
 		"-shutdown-file", filepath.Join(runtimeDir, proxyShutdownFile),
+	}
+	if proxyContext.OwnerPID > 0 && proxyContext.RecoveryFile != "" {
+		// 主人没了就让 proxy 自己恢复系统 DNS：应用被 kill -9、崩溃或登出
+		// 时，proxy 不会跟着死，系统 DNS 不能一直指着 127.0.0.1。
+		arguments = append(arguments,
+			"-owner-pid", strconv.Itoa(proxyContext.OwnerPID),
+			"-recovery-file", proxyContext.RecoveryFile,
+		)
 	}
 	for index := range arguments {
 		arguments[index] = shellQuote(arguments[index])
