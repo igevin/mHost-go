@@ -470,6 +470,20 @@ func TestResolveNonAddressTypeGoesUpstream(t *testing.T) {
 	}
 }
 
+// sendUDP 只发查询不读应答：用来占住并发额度。
+func sendUDP(t *testing.T, addr string, packet []byte) {
+	t.Helper()
+	connection, err := net.Dial("udp", addr)
+	if err != nil {
+		t.Errorf("dial %s: %v", addr, err)
+		return
+	}
+	defer func() { _ = connection.Close() }()
+	if _, err := connection.Write(packet); err != nil {
+		t.Errorf("write query: %v", err)
+	}
+}
+
 func exchangeUDP(t *testing.T, addr string, packet []byte) []byte {
 	t.Helper()
 	connection, err := net.Dial("udp", addr)
@@ -518,6 +532,71 @@ func TestServerAnswersOverUDP(t *testing.T) {
 	if answer.A != [4]byte{192, 0, 2, 10} {
 		t.Fatalf("answer = %v", answer.A)
 	}
+}
+
+// selectiveUpstream 对指定域名不回应，其余域名正常应答。
+type selectiveUpstream struct {
+	response []byte
+	slowName string
+}
+
+func (s *selectiveUpstream) Exchange(ctx context.Context, query []byte) ([]byte, error) {
+	parsed, err := parseWireQuery(query)
+	if err == nil && parsed.Question.Name.String() == s.slowName {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return s.response, nil
+}
+
+func TestResolveTimeoutDoesNotBlockOtherQueries(t *testing.T) {
+	upstream := &selectiveUpstream{
+		response: answerPacket(t, "fast.test.", "203.0.113.9", 30),
+		slowName: "slow.test.",
+	}
+	engine := NewEngine(EngineOptions{Upstream: upstream, Timeout: 50 * time.Millisecond})
+
+	if _, err := engine.Resolve(context.Background(), queryPacket(t, 1, "slow.test.", dnsmessage.TypeA, false)); err == nil {
+		t.Fatal("expected the slow query to fail")
+	}
+	if _, err := engine.Resolve(context.Background(), queryPacket(t, 2, "fast.test.", dnsmessage.TypeA, false)); err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+}
+
+func TestServerAnswersServfailWhenOverloaded(t *testing.T) {
+	upstream := &fakeUpstream{
+		response: answerPacket(t, "example.com.", "203.0.113.9", 30),
+		block:    make(chan struct{}),
+	}
+	server, err := Start(Options{
+		Listen:        "127.0.0.1:0",
+		Upstream:      upstream,
+		MaxConcurrent: 1,
+		Timeout:       30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	// 第一个查询占住并发额度（它会一直等上游）。
+	go sendUDP(t, server.Addr(), queryPacket(t, 1, "example.com.", dnsmessage.TypeA, false))
+
+	deadline := time.Now().Add(2 * time.Second)
+	for upstream.callCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+
+	response := exchangeUDP(t, server.Addr(), queryPacket(t, 2, "example.com.", dnsmessage.TypeA, false))
+	var message dnsmessage.Message
+	if err := message.Unpack(response); err != nil {
+		t.Fatalf("unpack response: %v", err)
+	}
+	if message.RCode != dnsmessage.RCodeServerFailure {
+		t.Fatalf("rcode = %s, want SERVFAIL", message.RCode)
+	}
+	close(upstream.block)
 }
 
 func TestServerCloseIsIdempotent(t *testing.T) {
