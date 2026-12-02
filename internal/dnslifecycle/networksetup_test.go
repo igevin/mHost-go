@@ -91,8 +91,12 @@ func TestNetworkSetup_OperationsHaveBoundedTimeout(t *testing.T) {
 			_, err := dns.Capture(context.Background())
 			return err
 		}},
+		// 提权调用不套内部超时（不能把用户输密码的时间算进去），
+		// 边界由调用方的 ctx 决定。
 		{name: "set", operation: func(dns *NetworkSetup) error {
-			return dns.Set(context.Background(), originalDNS)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			return dns.Set(ctx, originalDNS)
 		}},
 		{name: "current", operation: func(dns *NetworkSetup) error {
 			_, err := dns.Current(context.Background(), "Wi-Fi")

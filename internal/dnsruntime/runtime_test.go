@@ -70,14 +70,16 @@ func (l *stubLauncher) StopStale(context.Context) error {
 type stubUpstreamSource struct {
 	servers  []string
 	fallback []string
+	dhcp     bool
 }
 
 func (s *stubUpstreamSource) Servers(context.Context) ([]string, error) {
 	return s.servers, nil
 }
 
-func (s *stubUpstreamSource) SetFallback(servers []string) {
+func (s *stubUpstreamSource) SetFallback(servers []string, dhcp bool) {
 	s.fallback = servers
+	s.dhcp = dhcp
 }
 
 func newTestRuntime(t *testing.T, upstream *stubUpstreamSource) (*Runtime, *stubSystemDNS, *stubLauncher) {

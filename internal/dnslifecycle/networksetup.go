@@ -56,8 +56,6 @@ func (n *NetworkSetup) Capture(ctx context.Context) (DNSState, error) {
 }
 
 func (n *NetworkSetup) Set(ctx context.Context, state DNSState) error {
-	ctx, cancel := n.withTimeout(ctx)
-	defer cancel()
 	if err := validateService(state.Service); err != nil {
 		return err
 	}
@@ -82,6 +80,10 @@ func (n *NetworkSetup) Set(ctx context.Context, state DNSState) error {
 		return fmt.Errorf("networksetup is only supported on macOS")
 	}
 	script := administratorScript(shellCommand("networksetup", arguments...))
+	// 提权调用不套内部超时：osascript 会阻塞等用户在密码框里输密码，
+	// 内部 deadline 会把“人类输密码”的时间算进去，用户超过 15 秒就被
+	// 杀掉，看到的只是超时。AppleScript 侧的超时已经被 elevate.Script
+	// 关掉，这里用调用方的 ctx 兜底。
 	output, err := n.runner.Run(ctx, "/usr/bin/osascript", "-e", script)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -111,12 +113,19 @@ func (n *NetworkSetup) Current(ctx context.Context, service string) (DNSState, e
 }
 
 func (n *NetworkSetup) activeService(ctx context.Context) (string, error) {
+	_, service, err := n.activeDevice(ctx)
+	return service, err
+}
+
+// activeDevice 返回默认路由所在的设备名（en0 这样的）与它对应的网络
+// 服务名（Wi-Fi 这样的）。
+func (n *NetworkSetup) activeDevice(ctx context.Context) (string, string, error) {
 	if n.runner == nil {
-		return "", fmt.Errorf("networksetup is only supported on macOS")
+		return "", "", fmt.Errorf("networksetup is only supported on macOS")
 	}
 	route, err := n.runner.Run(ctx, "route", "-n", "get", "default")
 	if err != nil {
-		return "", fmt.Errorf("detect default route: %w", err)
+		return "", "", fmt.Errorf("detect default route: %w", err)
 	}
 	device := ""
 	for _, line := range strings.Split(string(route), "\n") {
@@ -125,17 +134,17 @@ func (n *NetworkSetup) activeService(ctx context.Context) (string, error) {
 		}
 	}
 	if device == "" {
-		return "", fmt.Errorf("default route has no interface")
+		return "", "", fmt.Errorf("default route has no interface")
 	}
 	ports, err := n.runner.Run(ctx, "networksetup", "-listallhardwareports")
 	if err != nil {
-		return "", fmt.Errorf("list hardware ports: %w", err)
+		return "", "", fmt.Errorf("list hardware ports: %w", err)
 	}
 	service := hardwarePortForDevice(string(ports), device)
 	if err := validateService(service); err != nil {
-		return "", fmt.Errorf("active device %q: %w", device, err)
+		return "", "", fmt.Errorf("active device %q: %w", device, err)
 	}
-	return service, nil
+	return device, service, nil
 }
 
 func (n *NetworkSetup) readServers(ctx context.Context, service string) ([]string, error) {

@@ -164,3 +164,23 @@ func TestFileStore_BaselineIsPrivate(t *testing.T) {
 		t.Fatalf("baseline mode = %o, want 600", got)
 	}
 }
+
+func TestManager_RecoverRefusesToStealAnotherLiveInstance(t *testing.T) {
+	dns := &fakeDNS{current: loopbackDNS}
+	launcher := &fakeLauncher{}
+	manager, store := newTestManager(t, dns, launcher)
+	manager = managerWithOwner(manager, Owner{PID: 999, Instance: "mine"}, true)
+
+	foreign := RecoveryRecord{Original: originalDNS, Owner: Owner{PID: 4242, Instance: "other"}}
+	if err := store.Save(foreign); err != nil {
+		t.Fatal(err)
+	}
+
+	err := manager.Recover(context.Background())
+	if !errors.Is(err, ErrAnotherInstanceRunning) {
+		t.Fatalf("error = %v, want ErrAnotherInstanceRunning", err)
+	}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, loopbackDNS) {
+		t.Fatalf("system DNS was restored while another instance is serving: %+v", got)
+	}
+}

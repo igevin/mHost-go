@@ -241,6 +241,11 @@ func (m *Manager) Stop(ctx context.Context) error {
 func (m *Manager) Recover(ctx context.Context) error {
 	m.operation.Lock()
 	defer m.operation.Unlock()
+	// 互斥检查要在恢复之前：另一个实例还活着时，不能把人家正在服务的
+	// 系统 DNS 恢复掉。
+	if err := m.ensureExclusive(ctx); err != nil {
+		return err
+	}
 	return m.recoverLocked(ctx)
 }
 

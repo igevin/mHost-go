@@ -194,10 +194,13 @@ func (r *Runtime) EncryptedDNS(ctx context.Context) (dnslifecycle.EncryptedDNSSt
 
 // fallbackSetter 是能接收“接管前原始 DNS”的上游来源。
 type fallbackSetter interface {
-	SetFallback(servers []string)
+	SetFallback(servers []string, dhcp bool)
 }
 
 // captureUpstreamFallback 把接管前的系统 DNS 记给上游来源。
+//
+// dhcp 表示接管前没有手动 DNS：那种情况下上游要跟着当前网络走，用
+// ipconfig 读 DHCP 下发的地址，而不是用接管前那一版（切网络后就过期了）。
 func (r *Runtime) captureUpstreamFallback(ctx context.Context) {
 	setter, ok := r.options.UpstreamSource.(fallbackSetter)
 	if !ok {
@@ -207,7 +210,7 @@ func (r *Runtime) captureUpstreamFallback(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	setter.SetFallback(original.Servers)
+	setter.SetFallback(original.Servers, original.Kind == dnslifecycle.KindDHCPEmpty)
 }
 
 // setUpstream 把新的上游接给本地 DNS server。
