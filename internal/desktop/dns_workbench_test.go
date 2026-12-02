@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/app/alphaboot"
 	"github.com/igevin/mHost-go/internal/app/dnssvc"
+	"github.com/igevin/mHost-go/internal/app/hostssvc"
 	"github.com/igevin/mHost-go/internal/storage"
 )
 
@@ -331,7 +333,7 @@ func TestAlphaQuitIsBlockedByUnsavedDNSDrafts(t *testing.T) {
 	if model.RequestQuit() {
 		t.Fatal("quitting must be blocked while a DNS draft is unsaved")
 	}
-	if !model.dnsQuitPending {
+	if !model.quitPrompt {
 		t.Fatal("the quit prompt was not raised")
 	}
 }
@@ -348,5 +350,53 @@ func TestAlphaQuitIsAllowedWhenNothingIsUnsaved(t *testing.T) {
 
 	if !model.RequestQuit() {
 		t.Fatal("quitting should be allowed when nothing is unsaved")
+	}
+}
+
+func TestAlphaQuitPromptCoversBothWorkbenches(t *testing.T) {
+	// hosts 与 DNS 都有未保存草稿时，提示要同时说清两边：只处理一边会
+	// 让另一边的规则被静默丢弃。
+	hostsPath := filepath.Join(t.TempDir(), "hosts")
+	if err := os.WriteFile(hostsPath, []byte("127.0.0.1 localhost\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	boot := &alphaboot.Result{DataDir: t.TempDir(), HostsPath: hostsPath}
+	boot.Service = hostssvc.New(boot.DataDir, boot.HostsPath, filepath.Join(boot.DataDir, "apply-backups"), storage.NewOSVolume())
+	if _, err := boot.Service.CreateProfile(context.Background(), "Hosts", "127.0.0.1 a.example.com\n"); err != nil {
+		t.Fatal(err)
+	}
+	boot.DNS = dnssvc.New(boot.DataDir, storage.NewOSVolume())
+	model := NewAlphaModel(boot, nil)
+	model.Hosts.Async = func(fn func()) { fn() }
+	model.Hosts.Dispatch = func(fn func()) { fn() }
+	model.DNS.Async = func(fn func()) { fn() }
+	model.DNS.Dispatch = func(fn func()) { fn() }
+
+	model.Hosts.Load()
+	model.Hosts.SelectProfile(model.Hosts.Profiles[0].ID)
+	model.Hosts.SyncFromEditor()
+	model.Hosts.Editor.Select(0, 0)
+	model.Hosts.Editor.Insert("# draft\n")
+	model.Hosts.SyncFromEditor()
+
+	model.DNS.Load()
+	model.DNS.RequestCreateProfile()
+	model.DNS.createName = "Office"
+	model.DNS.ConfirmCreateProfile()
+	model.DNS.SelectProfile(model.DNS.Profiles[0].ID)
+	model.DNS.SyncFromEditor()
+	model.DNS.Editor.Select(0, 0)
+	model.DNS.Editor.Insert("5.6.7.8 vpn.example.com\n")
+	model.DNS.SyncFromEditor()
+
+	if model.RequestQuit() {
+		t.Fatal("quitting must be blocked while drafts are unsaved")
+	}
+	if model.quitPromptHosts == 0 || model.quitPromptDNS == 0 {
+		t.Fatalf("the prompt must cover both workbenches: hosts=%d dns=%d", model.quitPromptHosts, model.quitPromptDNS)
+	}
+	message := model.quitPromptMessage()
+	if !strings.Contains(message, "hosts profile") || !strings.Contains(message, "DNS profile") {
+		t.Fatalf("message = %q", message)
 	}
 }
