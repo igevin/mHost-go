@@ -1,0 +1,229 @@
+package desktop
+
+import (
+	"context"
+	"time"
+
+	app "github.com/igevin/mHost-go/internal/app"
+	"github.com/igevin/mHost-go/internal/dnslifecycle"
+	"github.com/igevin/mHost-go/internal/dnsruntime"
+	"github.com/igevin/mHost-go/internal/dnsstatus"
+)
+
+// DNSRuntime 是界面需要的运行时能力。
+//
+// 抽成接口是为了让界面能在没有系统 DNS 权限的环境里被测（CI 上跑不
+// 起 macOS 的 networksetup）。生产实现是 dnsruntime.Runtime。
+type DNSRuntime interface {
+	// Start 开启 DNS 模式：接管系统 DNS。
+	Start(ctx context.Context) error
+	// Stop 停止 DNS 模式：恢复系统 DNS 并停掉 proxy。
+	Stop(ctx context.Context) error
+	// Shutdown 退出时的清理：恢复系统 DNS。
+	Shutdown(ctx context.Context) error
+	// RecoverLeftovers 收拾上一轮留下的残留接管。
+	RecoverLeftovers(ctx context.Context) error
+	// Status 采集运行时的状态快照。
+	Status(ctx context.Context) (dnsruntime.Status, error)
+	// Running 报告 DNS 模式是否还开着。
+	Running() bool
+	// Errors 报告运行期错误（比如 proxy 猝死）。
+	Errors() <-chan error
+}
+
+// dnsStatusTimeout 是状态采集的超时。
+//
+// 状态采集要读系统设置（networksetup/scutil），不能无限等：界面会卡住。
+const dnsStatusTimeout = 5 * time.Second
+
+// snapshotFrom 把运行时状态转成状态判定的输入。
+func snapshotFrom(status dnsruntime.Status) dnsstatus.Snapshot {
+	return dnsstatus.Snapshot{
+		Running:         status.Running,
+		ProxyAlive:      status.ProxyAlive,
+		SystemServers:   status.SystemServers,
+		LocalServers:    status.LocalServers,
+		Encrypted:       status.Encrypted.Enabled,
+		PendingRecovery: status.PendingRecovery,
+		ManualRecovery:  status.ManualRecovery,
+	}
+}
+
+// RefreshStatus 采集运行时状态并更新判定。
+//
+// 采集在 worker 侧做（要跑系统命令），结果回到界面线程。状态是给人
+// 看的，采集失败时保留上一次的判定，不要把已知的状态抹掉。
+func (m *DNSWorkbenchModel) RefreshStatus() {
+	if m.Runtime == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), dnsStatusTimeout)
+	go func() {
+		defer cancel()
+		status, err := m.Runtime.Status(ctx)
+		m.dispatch(func() {
+			if m.closed.Load() {
+				return
+			}
+			if err != nil {
+				m.statusErr = err
+				return
+			}
+			m.statusErr = nil
+			m.Status = status
+			m.Verdict = dnsstatus.Evaluate(snapshotFrom(status))
+		})
+	}()
+}
+
+// watchRuntimeErrors 盯着运行期的错误：proxy 猝死之类的事必须让用户
+// 看见，不能只写在日志里。
+func (m *DNSWorkbenchModel) watchRuntimeErrors() {
+	if m.Runtime == nil {
+		return
+	}
+	go func() {
+		for err := range m.Runtime.Errors() {
+			m.dispatch(func() {
+				if m.closed.Load() {
+					return
+				}
+				problem := &app.UIError{
+					Kind:    app.ErrorInternal,
+					Message: "The DNS proxy stopped unexpectedly.",
+					Detail:  err.Error(),
+				}
+				m.Problem = problem
+				if m.OnProblem != nil {
+					m.OnProblem(problem)
+				}
+				m.RefreshStatus()
+			})
+		}
+	}()
+}
+
+// StartDNSMode 开启 DNS 模式。
+//
+// 接管系统 DNS 要提权：会弹管理员授权框，可能要等用户输密码，所以放
+// 在 worker 侧做。
+func (m *DNSWorkbenchModel) StartDNSMode() {
+	if m.busy() || m.Runtime == nil {
+		return
+	}
+	if m.recovering.Load() {
+		// 启动恢复还在跑：这时开启会话会被恢复流程撤掉接管。
+		m.Problem = &app.UIError{
+			Kind:    app.ErrorInternal,
+			Message: "Still restoring the system DNS from the last session; try again in a moment.",
+		}
+		return
+	}
+	id, ctx := m.beginOperation()
+	m.Phase = DNSPhaseOperating
+	m.BusyLabel = "Turning DNS mode on…"
+	m.Problem = nil
+	m.runAsync(func() {
+		// 会话还活着时不能直接 Start：旧的 server 还占着端口，新 server
+		// 起不来，用户只会看到 “address already in use”。先停后开。
+		var err error
+		if m.Runtime.Running() {
+			if stopErr := m.Runtime.Stop(ctx); stopErr != nil {
+				err = stopErr
+			}
+		}
+		if err == nil {
+			err = m.Runtime.Start(ctx)
+		}
+		m.dispatch(func() {
+			if !m.current(id) {
+				return
+			}
+			m.Phase = DNSPhaseIdle
+			m.finishOperation()
+			if err != nil {
+				m.setError("start_dns", err)
+				m.RefreshStatus()
+				return
+			}
+			m.Info = "DNS mode is on."
+			m.RefreshStatus()
+		})
+	})
+}
+
+// StopDNSMode 停止 DNS 模式：恢复系统 DNS 并停掉 proxy。
+func (m *DNSWorkbenchModel) StopDNSMode() {
+	if m.busy() || m.Runtime == nil {
+		return
+	}
+	id, ctx := m.beginOperation()
+	m.Phase = DNSPhaseOperating
+	m.BusyLabel = "Turning DNS mode off…"
+	m.Problem = nil
+	m.runAsync(func() {
+		err := m.Runtime.Stop(ctx)
+		m.dispatch(func() {
+			if !m.current(id) {
+				return
+			}
+			m.Phase = DNSPhaseIdle
+			m.finishOperation()
+			if err != nil {
+				m.setError("stop_dns", err)
+				m.RefreshStatus()
+				return
+			}
+			m.Info = "DNS mode is off; the system DNS is back to normal."
+			m.RefreshStatus()
+		})
+	})
+}
+
+// RestoreSystemDNS 把系统 DNS 恢复成接管前的状态。
+//
+// 这是「状态不一致」「proxy 没了」「上次没收干净」时的出路：用户点一下
+// 就把系统 DNS 还回去，不用自己去翻网络设置。
+func (m *DNSWorkbenchModel) RestoreSystemDNS() {
+	if m.busy() || m.Runtime == nil {
+		return
+	}
+	id, ctx := m.beginOperation()
+	m.Phase = DNSPhaseOperating
+	m.BusyLabel = "Restoring the system DNS…"
+	m.Problem = nil
+	m.runAsync(func() {
+		err := m.Runtime.Stop(ctx)
+		m.dispatch(func() {
+			if !m.current(id) {
+				return
+			}
+			m.Phase = DNSPhaseIdle
+			m.finishOperation()
+			if err != nil {
+				m.setError("restore_dns", err)
+				m.RefreshStatus()
+				return
+			}
+			m.Info = "The system DNS was restored."
+			m.RefreshStatus()
+		})
+	})
+}
+
+// BeginStartupRecovery 标记启动恢复开始。
+func (m *DNSWorkbenchModel) BeginStartupRecovery() { m.recovering.Store(true) }
+
+// EndStartupRecovery 标记启动恢复结束。
+func (m *DNSWorkbenchModel) EndStartupRecovery() { m.recovering.Store(false) }
+
+// Recovering 报告启动恢复是否还在跑。
+func (m *DNSWorkbenchModel) Recovering() bool { return m.recovering.Load() }
+
+// encryptedDNSNotice 返回加密 DNS 的提示文案（没有开启时为空）。
+func encryptedDNSNotice(state dnslifecycle.EncryptedDNSState) string {
+	if !state.Enabled {
+		return ""
+	}
+	return "The system encrypted DNS is on. Encrypted lookups may bypass this app, so some domains will not follow your DNS profiles."
+}

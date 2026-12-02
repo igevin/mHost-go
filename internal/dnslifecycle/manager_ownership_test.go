@@ -264,3 +264,54 @@ func TestManager_RecoverForceRunsWhileASessionIsRunning(t *testing.T) {
 	}
 	_ = store
 }
+
+// activeServiceDNS 是能说出活动网络服务的假系统 DNS。
+type activeServiceDNS struct {
+	*fakeDNS
+	active string
+	// activeState 是活动服务自己的 DNS 状态（每个服务的 DNS 是独立的）。
+	activeState DNSState
+}
+
+func (f *activeServiceDNS) ActiveService(context.Context) (string, error) {
+	return f.active, nil
+}
+
+func (f *activeServiceDNS) Current(ctx context.Context, service string) (DNSState, error) {
+	if service == f.active {
+		return cloneState(f.activeState), nil
+	}
+	return f.fakeDNS.Current(ctx, service)
+}
+
+func TestManager_RestoreLeavesTheActiveServiceAlone(t *testing.T) {
+	// 用户在接管期间换了网络（Wi-Fi → 以太网）：接管只写过记录里的那个
+	// 服务，所以活动服务上的 DNS 不是本应用留下的 —— 恢复时不该动它
+	// （那可能是用户自己的本地解析器配置）。
+	store := NewFileStore(t.TempDir())
+	dns := &activeServiceDNS{
+		fakeDNS: &fakeDNS{
+			current: DNSState{Service: "Wi-Fi", Kind: KindManual, Servers: []string{"127.0.0.1"}},
+			capture: DNSState{Service: "Wi-Fi", Kind: KindManual, Servers: []string{"1.1.1.1"}},
+		},
+		active: "Ethernet",
+		activeState: DNSState{
+			Service: "Ethernet", Kind: KindManual, Servers: []string{"127.0.0.1"},
+		},
+	}
+	manager := NewManager(store, dns, &fakeLauncher{})
+	if err := store.Save(RecoveryRecord{
+		Original: DNSState{Service: "Wi-Fi", Kind: KindManual, Servers: []string{"1.1.1.1"}},
+		Owner:    Owner{PID: 4242, Instance: "gone"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover(): %v", err)
+	}
+	for _, call := range dns.setCalls {
+		if call.Service == "Ethernet" {
+			t.Fatalf("the active service was touched: %+v", call)
+		}
+	}
+}

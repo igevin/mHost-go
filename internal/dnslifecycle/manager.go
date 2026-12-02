@@ -486,6 +486,14 @@ func (m *Manager) restorePendingWithPolicyLocked(ctx context.Context, clear bool
 	return nil
 }
 
+// ActiveServiceProvider 可选：能说出当前活动网络服务的系统 DNS 实现。
+//
+// 接管只写记录里的那一个服务，所以活动服务上的 DNS 不是本应用留下的 ——
+// 恢复时不该动它（那可能是用户自己的本地解析器配置）。
+type ActiveServiceProvider interface {
+	ActiveService(context.Context) (string, error)
+}
+
 func (m *Manager) report(err error) {
 	if err == nil {
 		return

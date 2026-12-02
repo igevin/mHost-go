@@ -47,6 +47,10 @@ type AlphaModel struct {
 	quitPromptDNS   int
 	// onSafeToQuit 是 App 注入的“可以安全退出了”回调。
 	onSafeToQuit func()
+	// dnsCancel 取消 DNS 侧的后台任务（规则监视、状态轮询）。
+	dnsCancel context.CancelFunc
+	// dnsStop 停掉状态轮询 goroutine。
+	dnsStop chan struct{}
 	// problem 是壳层自己的问题横幅：跨页可见。只写在某一页的横幅里，
 	// 用户停在别的页面时看到的就是“按了没反应”。
 	problem     *app.UIError
@@ -107,6 +111,22 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 		dns := NewDNSWorkbenchModel(boot.DNS)
 		dns.Admin = boot.DNS
 		dns.Picker = picker
+		if boot.DNSRuntime != nil {
+			dns.Runtime = boot.DNSRuntime
+		}
+		if boot.DNSRules != nil {
+			// 保存 Profile 后立刻重载规则：不用等文件监视器发现变化。
+			dns.OnProfileSaved = func() {
+				if err := boot.DNSRules.Reload(); err != nil {
+					dns.Problem = classifyUIError("reload_dns_rules", err)
+				}
+			}
+		}
+		// 运行期错误（proxy 猝死之类）走壳层横幅：用户可能停在 Hosts 页，
+		// 只写在 DNS 页就等于没有提示。
+		dns.OnProblem = func(problem *app.UIError) {
+			model.problem = problem
+		}
 		model.DNS = dns
 	}
 	return model
@@ -124,6 +144,86 @@ func (m *AlphaModel) Start() {
 	}
 	m.started = true
 	m.Hosts.Load()
+	m.startDNS()
+}
+
+// startDNS 启动 DNS 模式的后台部分：规则热加载、状态轮询与运行期
+// 错误监听。
+func (m *AlphaModel) startDNS() {
+	if m.DNS == nil {
+		return
+	}
+	if m.Boot != nil && m.Boot.DNSRules != nil {
+		// 规则文件被外部改过时也要跟着变：轮询文件指纹。
+		//
+		// 回调在工作线程上跑：问题要经 dispatch 回到界面线程再写，不能
+		// 直接改界面状态。ctx 随模型关闭取消，否则这个 goroutine 会在
+		// 应用退出后一直轮询。
+		ctx, cancel := context.WithCancel(context.Background())
+		m.dnsCancel = cancel
+		go func() {
+			_ = m.Boot.DNSRules.Watch(ctx, dnsRulesWatchInterval, func(err error) {
+				m.DNS.Dispatch(func() {
+					m.DNS.Problem = classifyUIError("reload_dns_rules", err)
+				})
+			})
+		}()
+	}
+	if m.DNS.Runtime == nil {
+		return
+	}
+	m.DNS.watchRuntimeErrors()
+	stop := make(chan struct{})
+	m.dnsStop = stop
+	go func() {
+		ticker := time.NewTicker(dnsStatusInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				if m.closed.Load() {
+					return
+				}
+				m.DNS.RefreshStatus()
+			case <-stop:
+				return
+			}
+		}
+	}()
+	m.DNS.RefreshStatus()
+}
+
+// dnsRulesWatchInterval 是规则文件的轮询间隔。
+const dnsRulesWatchInterval = 2 * time.Second
+
+// dnsStatusInterval 是状态刷新间隔。
+//
+// 状态采集要跑系统命令，不能太密；也不能太疏，否则用户改了系统 DNS
+// 之后界面迟迟不更新。
+const dnsStatusInterval = 3 * time.Second
+
+// RecoverOnStartup 收拾上一轮留下的残留接管（#70）。
+//
+// 实现 desktop.StartupRecoverer：应用启动时把上次没收干净的接管恢复
+// 掉，再允许用户开启新的 DNS 会话。
+func (m *AlphaModel) RecoverOnStartup(ctx context.Context) error {
+	if m.DNS == nil || m.DNS.Runtime == nil {
+		return nil
+	}
+	m.DNS.BeginStartupRecovery()
+	defer m.DNS.EndStartupRecovery()
+	return m.DNS.Runtime.RecoverLeftovers(ctx)
+}
+
+// ShutdownDNS 是退出清理的一步：恢复系统 DNS。
+//
+// 实现 desktop.DNSCleaner：退出时把系统 DNS 还回去，否则用户离开
+// 应用后系统还在指着 127.0.0.1。
+func (m *AlphaModel) ShutdownDNS(ctx context.Context) error {
+	if m.DNS == nil || m.DNS.Runtime == nil {
+		return nil
+	}
+	return m.DNS.Runtime.Shutdown(ctx)
 }
 
 func (m *AlphaModel) View(c *ui.Context) {
@@ -804,6 +904,12 @@ func (m *AlphaModel) CancelQuit() {
 }
 func (m *AlphaModel) Close() error {
 	m.closed.Store(true)
+	if m.dnsCancel != nil {
+		m.dnsCancel()
+	}
+	if m.dnsStop != nil {
+		close(m.dnsStop)
+	}
 	if m.DNS != nil {
 		_ = m.DNS.Close()
 	}
@@ -837,4 +943,11 @@ func (m *AlphaModel) gateSafeQuit() {
 	}
 	m.quitNow()
 }
-func (m *AlphaModel) SetProblem(p *app.UIError) { m.Hosts.SetProblem(p) }
+
+// SetProblem 设置问题提示。
+//
+// 壳层横幅跨页可见：DNS 模式的问题如果只显示在 DNS 页，用户停在 Hosts
+// 页时看到的就是“出了事但没有任何提示”。
+func (m *AlphaModel) SetProblem(p *app.UIError) {
+	m.problem = p
+}

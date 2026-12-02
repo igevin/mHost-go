@@ -119,6 +119,15 @@ func (n *NetworkSetup) activeService(ctx context.Context) (string, error) {
 	return service, err
 }
 
+// ActiveService 返回当前活动的网络服务名（默认路由所在设备对应的服务）。
+//
+// 导出给恢复流程用：用户可能在接管期间换了网络（Wi-Fi → 以太网），
+// 那时记录里的服务已经不是活动的那个，只恢复它的话，当前活动服务仍然
+// 指着 127.0.0.1 —— 用户没有解析能力。
+func (n *NetworkSetup) ActiveService(ctx context.Context) (string, error) {
+	return n.activeService(ctx)
+}
+
 // activeDevice 返回默认路由所在的设备名（en0 这样的）与它对应的网络
 // 服务名（Wi-Fi 这样的）。
 func (n *NetworkSetup) activeDevice(ctx context.Context) (string, string, error) {

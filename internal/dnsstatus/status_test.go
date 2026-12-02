@@ -1,0 +1,137 @@
+package dnsstatus
+
+import "testing"
+
+func TestEvaluateOffWhenNothingIsRunning(t *testing.T) {
+	verdict := Evaluate(Snapshot{})
+	if verdict.State != StateOff {
+		t.Fatalf("state = %q", verdict.State)
+	}
+	if len(verdict.Actions) != 1 || verdict.Actions[0] != ActionStart {
+		t.Fatalf("actions = %v", verdict.Actions)
+	}
+}
+
+func TestEvaluateRunningWhenTheSystemPointsAtTheLocalResolver(t *testing.T) {
+	verdict := Evaluate(Snapshot{
+		Running:       true,
+		ProxyAlive:    true,
+		SystemServers: []string{"127.0.0.1"},
+		LocalServers:  []string{"127.0.0.1"},
+	})
+	if verdict.State != StateRunning {
+		t.Fatalf("state = %q", verdict.State)
+	}
+	if verdict.Warning {
+		t.Fatal("a healthy session should not be a warning")
+	}
+	if len(verdict.Actions) != 1 || verdict.Actions[0] != ActionStop {
+		t.Fatalf("actions = %v", verdict.Actions)
+	}
+}
+
+func TestEvaluateMismatchWhenTheSystemDNSWasChanged(t *testing.T) {
+	// 用户手改了系统 DNS：界面不能说“运行中”——规则其实已经不生效。
+	verdict := Evaluate(Snapshot{
+		Running:       true,
+		ProxyAlive:    true,
+		SystemServers: []string{"1.1.1.1"},
+		LocalServers:  []string{"127.0.0.1"},
+	})
+	if verdict.State != StateMismatch {
+		t.Fatalf("state = %q", verdict.State)
+	}
+	if !verdict.Warning {
+		t.Fatal("a mismatch should be a warning")
+	}
+}
+
+func TestEvaluateProxyGone(t *testing.T) {
+	// proxy 进程没了：规则实际已不生效。
+	verdict := Evaluate(Snapshot{
+		Running:       true,
+		ProxyAlive:    false,
+		SystemServers: []string{"127.0.0.1"},
+		LocalServers:  []string{"127.0.0.1"},
+	})
+	if verdict.State != StateProxyGone {
+		t.Fatalf("state = %q", verdict.State)
+	}
+}
+
+func TestEvaluateManualRecoveryWinsOverEverything(t *testing.T) {
+	// 上次没收干净：用户可能已经上不了网，这是最该先说的。
+	verdict := Evaluate(Snapshot{
+		Running:        true,
+		ProxyAlive:     true,
+		SystemServers:  []string{"127.0.0.1"},
+		LocalServers:   []string{"127.0.0.1"},
+		ManualRecovery: true,
+	})
+	if verdict.State != StateNeedsManualRecovery {
+		t.Fatalf("state = %q", verdict.State)
+	}
+	if !verdict.Warning {
+		t.Fatal("a manual recovery should be a warning")
+	}
+}
+
+func TestEvaluateLeftoverAfterACrash(t *testing.T) {
+	// 应用崩了，留下没收干净的接管记录。
+	verdict := Evaluate(Snapshot{PendingRecovery: true})
+	if verdict.State != StateLeftover {
+		t.Fatalf("state = %q", verdict.State)
+	}
+	if len(verdict.Actions) != 1 || verdict.Actions[0] != ActionRestore {
+		t.Fatalf("actions = %v", verdict.Actions)
+	}
+}
+
+func TestEvaluateWarnsAboutEncryptedDNS(t *testing.T) {
+	// 系统开着加密 DNS：它可能绕过本地 proxy，规则对加密查询不生效。
+	verdict := Evaluate(Snapshot{
+		Running:       true,
+		ProxyAlive:    true,
+		SystemServers: []string{"127.0.0.1"},
+		LocalServers:  []string{"127.0.0.1"},
+		Encrypted:     true,
+	})
+	if verdict.State != StateRunning {
+		t.Fatalf("state = %q", verdict.State)
+	}
+	if !verdict.Warning {
+		t.Fatal("the encrypted DNS hint should be a warning")
+	}
+	// 提示文字由界面单独一行给出，判定里不重复一遍。
+	if contains(verdict.Detail, "encrypted") {
+		t.Fatalf("detail = %q", verdict.Detail)
+	}
+}
+
+func TestPointsToLocalNeedsBothSides(t *testing.T) {
+	if pointsToLocal(nil, []string{"127.0.0.1"}) {
+		t.Fatal("an empty system DNS list is not pointing at the local resolver")
+	}
+	if pointsToLocal([]string{"127.0.0.1"}, nil) {
+		t.Fatal("without local servers there is nothing to point at")
+	}
+	if !pointsToLocal([]string{"127.0.0.1"}, []string{"127.0.0.1"}) {
+		t.Fatal("the local resolver should be recognised")
+	}
+	if pointsToLocal([]string{"127.0.0.1", "1.1.1.1"}, []string{"127.0.0.1"}) {
+		t.Fatal("extra system servers mean something else took over")
+	}
+}
+
+func contains(text, needle string) bool {
+	return len(text) >= len(needle) && (text == needle || indexOf(text, needle) >= 0)
+}
+
+func indexOf(text, needle string) int {
+	for i := 0; i+len(needle) <= len(text); i++ {
+		if text[i:i+len(needle)] == needle {
+			return i
+		}
+	}
+	return -1
+}

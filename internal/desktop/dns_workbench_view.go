@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	app "github.com/igevin/mHost-go/internal/app"
+	"github.com/igevin/mHost-go/internal/dnsstatus"
 )
 
 // View 渲染 DNS 工作台。
@@ -49,6 +50,7 @@ func (m *DNSWorkbenchModel) View(c *ui.Context) {
 			})
 		}
 		m.importResultsPanel(c)
+		m.statusCard(c)
 
 		if m.Phase == DNSPhaseLoading && len(m.Profiles) == 0 {
 			// 加载中不能显示“没有 profile”：DNS 不是默认页，用户每次
@@ -77,6 +79,61 @@ func (m *DNSWorkbenchModel) View(c *ui.Context) {
 	m.createProfileDialog(c)
 	m.renameProfileDialog(c)
 	m.deleteProfileDialog(c)
+}
+
+// statusCard 是 DNS 模式的状态卡。
+//
+// 状态不是“一个开关”：系统 DNS 可能被用户改掉了、proxy 可能已经退出、
+// 上一轮可能留下没收干净的接管 —— 这些情况下界面如果说“运行中”，用户
+// 会以为规则生效着。
+func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
+	if m.Runtime == nil {
+		return
+	}
+	theme := c.Theme()
+	verdict := m.Verdict
+	border := theme.Border
+	if verdict.Warning {
+		border = theme.Warning
+	}
+	ui.Column(c).Gap(6).Padding(10).BorderWidth(1).BorderColor(border).Children(func() {
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, verdict.Title).Bold().Grow(1).MinWidth(0)
+			if m.busy() {
+				ui.Text(c, m.BusyLabel).FontSize(12).TextColor(theme.TextMuted)
+			}
+		})
+		if verdict.Detail != "" {
+			ui.Text(c, verdict.Detail).FontSize(12).TextColor(theme.TextMuted)
+		}
+		if notice := encryptedDNSNotice(m.Status.Encrypted); notice != "" {
+			ui.Text(c, notice).FontSize(12).TextColor(theme.Warning)
+		}
+		if m.statusErr != nil {
+			ui.Text(c, "Cannot read the DNS status: "+m.statusErr.Error()).FontSize(12).TextColor(theme.TextMuted)
+		}
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			for _, action := range verdict.Actions {
+				switch action {
+				case dnsstatus.ActionStart:
+					if ui.PrimaryButton(c, "Turn On").Disabled(m.busy()).Clicked() {
+						m.StartDNSMode()
+					}
+				case dnsstatus.ActionStop:
+					if ui.Button(c, "Turn Off").Disabled(m.busy()).Clicked() {
+						m.StopDNSMode()
+					}
+				case dnsstatus.ActionRestore:
+					if ui.Button(c, "Restore System DNS").Disabled(m.busy()).Clicked() {
+						m.RestoreSystemDNS()
+					}
+				}
+			}
+			if ui.Button(c, "Refresh Status").Disabled(m.busy()).Clicked() {
+				m.RefreshStatus()
+			}
+		})
+	})
 }
 
 // updateDNSDiagnostics 按编辑器版本刷新行内诊断。

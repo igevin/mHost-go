@@ -14,6 +14,8 @@ import (
 	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/app/appname"
 	"github.com/igevin/mHost-go/internal/dnsprofile"
+	"github.com/igevin/mHost-go/internal/dnsruntime"
+	"github.com/igevin/mHost-go/internal/dnsstatus"
 )
 
 // DNSPhase 是 DNS 工作台的阶段。
@@ -65,6 +67,23 @@ type DNSWorkbenchModel struct {
 
 	Picker        app.DirectoryPicker
 	ImportResults []app.ProfileImportResult
+
+	// Runtime 是 DNS 模式的运行时（开启/停止/恢复系统 DNS）。为空时
+	// 界面只做 Profile 管理，不显示状态与开关。
+	Runtime DNSRuntime
+	// OnProfileSaved 在 Profile 保存成功后调用（规则热加载用）。
+	OnProfileSaved func()
+	// OnProblem 把问题交给壳层（跨页可见的横幅）。
+	OnProblem func(*app.UIError)
+	// recovering 表示启动恢复还在跑：这时不能开启新的 DNS 会话 ——
+	// 恢复会把刚接管的系统 DNS 撤掉，界面却显示运行中。
+	recovering atomic.Bool
+	// Status 是最近一次采集到的运行时状态。
+	Status dnsruntime.Status
+	// Verdict 是由状态判定出来的、对用户可读的状态。
+	Verdict dnsstatus.Verdict
+	// statusErr 是最近一次状态采集的错误（保留上一次的判定）。
+	statusErr error
 
 	drafts            map[string]*dnsDraft
 	operation         uint64
@@ -342,6 +361,10 @@ func (m *DNSWorkbenchModel) Save() {
 			m.applySavedDetail(detail)
 			m.Phase = DNSPhaseIdle
 			m.finishOperation()
+			// 规则要立刻生效：保存完就重载，不用等文件监视器发现变化。
+			if m.OnProfileSaved != nil {
+				m.OnProfileSaved()
+			}
 		})
 	})
 }
