@@ -364,3 +364,27 @@ func writeProfile(t *testing.T, dir string, profile storage.Profile) {
 		t.Fatal(err)
 	}
 }
+
+func TestDuplicateDNSProfileAvoidsCaseInsensitiveConflicts(t *testing.T) {
+	// 复制出来的名字不能和已有名字只差大小写：判重是大小写不敏感的，
+	// 那样会出现两个 “Office copy”，此后新建/重命名都会被判 “already used”。
+	service := newService(t)
+	office, err := service.CreateDNSProfile(context.Background(), "Office", "1.2.3.4 a.example.com\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := service.DuplicateDNSProfile(context.Background(), office.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Name != "Office copy" {
+		t.Fatalf("name = %q", first.Name)
+	}
+	second, err := service.DuplicateDNSProfile(context.Background(), office.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.EqualFold(second.Name, first.Name) {
+		t.Fatalf("the copies share a name: %q and %q", first.Name, second.Name)
+	}
+}

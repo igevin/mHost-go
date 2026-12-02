@@ -279,13 +279,18 @@ func isProfileNameInUse(err error) bool {
 	return errors.Is(err, errProfileNameInUse)
 }
 
+// uniqueCopyName 给复制出来的 Profile 找一个不冲突的名字。
+//
+// 去重按大小写不敏感：判重（profileNameInUse）用 EqualFold，这里如果按
+// 大小写敏感去重，就会造出两个只差大小写的 Profile —— 此后新建或重命名
+// 都会被判 “already used”。
 func uniqueCopyName(base string, all []storage.Profile) string {
 	existing := map[string]bool{}
 	for _, profile := range all {
-		existing[profile.Name] = true
+		existing[strings.ToLower(profile.Name)] = true
 	}
 	candidate := base + " copy"
-	for i := 2; existing[candidate]; i++ {
+	for i := 2; existing[strings.ToLower(candidate)]; i++ {
 		candidate = fmt.Sprintf("%s copy %d", base, i)
 	}
 	return candidate

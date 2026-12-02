@@ -287,6 +287,14 @@ func (m *DNSWorkbenchModel) SaveAllAsync(onDone func(error)) {
 					draft.savedContent = detail.Content
 					draft.revision = detail.Revision
 				}
+				// 服务端会规范化文本（丢空行、合并空格、补尾换行）：编辑器
+				// 里必须换成规范化后的版本。否则下一帧 SyncFromEditor 会把
+				// 原文写回草稿，基线立刻对不上 —— 界面显示“未保存”，退出
+				// 时还会反复弹同一个对话框。
+				if item.profileID == m.SelectedID {
+					m.Editor.Buffer.Reset(detail.Content)
+					m.diagnosticVersion = 0
+				}
 				m.replaceProfile(detail.DNSProfile)
 			})
 		}

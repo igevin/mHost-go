@@ -552,3 +552,36 @@ func TestAlphaHostsSafeQuitGoesThroughTheDNSGate(t *testing.T) {
 		t.Fatal("the merged quit prompt was not raised")
 	}
 }
+
+func TestDNSWorkbenchSaveAllNormalizesTheEditor(t *testing.T) {
+	// 服务端保存后会把文本规范化（丢空行、补尾换行）。编辑器必须换成
+	// 规范化后的版本：否则草稿基线立刻对不上，界面显示“未保存”，退出
+	// 时还会反复弹同一个对话框。
+	model := newTestDNSWorkbench(t)
+	model.Load()
+	model.RequestCreateProfile()
+	model.createName = "Office"
+	model.ConfirmCreateProfile()
+	model.SelectProfile(model.Profiles[0].ID)
+	model.SyncFromEditor()
+	model.Editor.Buffer.Reset("1.2.3.4 a.example.com\n\n\n")
+	model.SyncFromEditor()
+
+	done := false
+	model.SaveAllAsync(func(err error) {
+		if err != nil {
+			t.Errorf("SaveAllAsync: %v", err)
+		}
+		done = true
+	})
+	if !done {
+		t.Fatal("the completion callback was not called")
+	}
+	model.SyncFromEditor()
+	if model.Modified() {
+		t.Fatalf("the draft is still modified: %q", model.editorContent())
+	}
+	if model.editorContent() != "1.2.3.4 a.example.com\n" {
+		t.Fatalf("editor = %q", model.editorContent())
+	}
+}
