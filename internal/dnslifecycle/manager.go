@@ -470,18 +470,6 @@ func (m *Manager) restorePendingWithPolicyLocked(ctx context.Context, clear bool
 			manualRecoveryHint,
 		)
 	}
-	// 用户可能在接管期间换了网络：记录里的服务已经不是活动的那个。只
-	// 恢复它的话，当前活动服务仍然指着 127.0.0.1 —— 用户没有解析能力，
-	// 而且 marker 被清掉之后下次启动也不会再恢复。
-	//
-	// 这里把活动服务清成 DHCP：让系统自己拿 DNS，比写回旧网络的手动
-	// DNS 更安全（旧地址在新网络上根本用不了）。
-	//
-	// 放在验证之后：验证读的是“这个服务现在的 DNS”，先把活动服务换掉
-	// 会让验证读到别的服务的状态。
-	if err := m.releaseActiveService(ctx, original.Service); err != nil {
-		return fmt.Errorf("%w: restore the active network service: %v (%s)", ErrManualRecoveryRequired, err, manualRecoveryHint)
-	}
 	// 恢复后的状态就是“上次看到的系统 DNS”，记下来，下次启动才知道
 	// 用户有没有手动改过。
 	//
@@ -499,34 +487,11 @@ func (m *Manager) restorePendingWithPolicyLocked(ctx context.Context, clear bool
 }
 
 // ActiveServiceProvider 可选：能说出当前活动网络服务的系统 DNS 实现。
+//
+// 接管只写记录里的那一个服务，所以活动服务上的 DNS 不是本应用留下的 ——
+// 恢复时不该动它（那可能是用户自己的本地解析器配置）。
 type ActiveServiceProvider interface {
 	ActiveService(context.Context) (string, error)
-}
-
-// releaseActiveService 在活动服务与记录里的服务不一致时，把活动服务
-// 的 DNS 清成 DHCP。
-//
-// 一致时什么都不做（正常情况）。
-func (m *Manager) releaseActiveService(ctx context.Context, restoredService string) error {
-	provider, ok := m.dns.(ActiveServiceProvider)
-	if !ok {
-		return nil
-	}
-	active, err := provider.ActiveService(ctx)
-	if err != nil || active == "" || active == restoredService {
-		return nil
-	}
-	// 只有活动服务确实指着回环地址才清空：用户可能自己在新网络上配了
-	// DNS（8.8.8.8 之类），无条件抹掉就是把用户的配置静默丢掉，而且
-	// marker 已清，找不回来。
-	current, err := m.dns.Current(ctx, active)
-	if err != nil {
-		return err
-	}
-	if !hasLoopback(current.Servers) {
-		return nil
-	}
-	return m.dns.Set(ctx, DNSState{Service: active, Kind: KindDHCPEmpty})
 }
 
 func (m *Manager) report(err error) {
@@ -537,20 +502,6 @@ func (m *Manager) report(err error) {
 	case m.errors <- err:
 	default:
 	}
-}
-
-// hasLoopback 判断服务器列表里有没有回环地址（127.0.0.1 之类）。
-func hasLoopback(servers []string) bool {
-	for _, server := range servers {
-		address, err := netip.ParseAddr(server)
-		if err != nil {
-			continue
-		}
-		if address.IsLoopback() {
-			return true
-		}
-	}
-	return false
 }
 
 func statesEqual(left, right DNSState) bool {

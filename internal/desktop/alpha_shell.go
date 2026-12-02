@@ -49,6 +49,8 @@ type AlphaModel struct {
 	onSafeToQuit func()
 	// dnsCancel 取消 DNS 侧的后台任务（规则监视、状态轮询）。
 	dnsCancel context.CancelFunc
+	// dnsStop 停掉状态轮询 goroutine。
+	dnsStop chan struct{}
 	// problem 是壳层自己的问题横幅：跨页可见。只写在某一页的横幅里，
 	// 用户停在别的页面时看到的就是“按了没反应”。
 	problem     *app.UIError
@@ -172,6 +174,7 @@ func (m *AlphaModel) startDNS() {
 	}
 	m.DNS.watchRuntimeErrors()
 	stop := make(chan struct{})
+	m.dnsStop = stop
 	go func() {
 		ticker := time.NewTicker(dnsStatusInterval)
 		defer ticker.Stop()
@@ -903,6 +906,9 @@ func (m *AlphaModel) Close() error {
 	m.closed.Store(true)
 	if m.dnsCancel != nil {
 		m.dnsCancel()
+	}
+	if m.dnsStop != nil {
+		close(m.dnsStop)
 	}
 	if m.DNS != nil {
 		_ = m.DNS.Close()

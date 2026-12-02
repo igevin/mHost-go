@@ -42,23 +42,26 @@ func dnsRuntime(dataDir string) (*dnsruntime.Runtime, *dnsreload.Controller, []a
 
 	var issues []app.StorageIssue
 	rules, err := source.Load()
-	if err != nil {
-		// 规则坏了不该让整个应用起不来：DNS 模式先不接管系统 DNS。
-		//
-		// 但问题必须可见：规则文件坏了而界面不说，用户只看到“DNS 模式
+	switch {
+	case rules == nil:
+		// 整批规则读不出来（目录读不了、JSON 坏掉）：一条规则都用不上。
+		// 问题必须可见：规则文件坏了而界面不说，用户只看到“DNS 模式
 		// 运行中”却一条规则都不生效。文件监视器只在内容变化时才重载，
 		// 所以这条错误不会自己消失。
 		issues = append(issues, app.StorageIssue{
 			Code: "dns_rules_unreadable", Severity: app.SeverityError,
 			Message: "The DNS rules could not be loaded",
-			Detail:  err.Error(), Recoverable: true,
+			Detail:  errorDetail(err), Recoverable: true,
 		})
-	}
-	if rules == nil {
-		// 整批规则读不出来：没有规则可用，但也不要拿空规则冒充“加载
-		// 成功”。空规则集与 nil 的区别在这里不重要（DNS 模式还没开），
-		// 真正的问题是上面的 issue 已经把原因说清楚了。
 		rules = dnsrule.NewRuleSet("fs-empty", nil)
+	case err != nil:
+		// 部分规则有问题（某条规则的域名非法）：其余规则照常生效。
+		// 说成“完全加载不出来”就是骗用户了 —— 大多数规则已经在工作。
+		issues = append(issues, app.StorageIssue{
+			Code: "dns_rules_partially_broken", Severity: app.SeverityWarning,
+			Message: "Some DNS rules were skipped",
+			Detail:  errorDetail(err), Recoverable: true,
+		})
 	}
 	runtime, err := dnsruntime.New(dnsruntime.Options{
 		Store:          store,
@@ -74,6 +77,14 @@ func dnsRuntime(dataDir string) (*dnsruntime.Runtime, *dnsreload.Controller, []a
 	}
 	controller := dnsreload.NewController(source, runtime)
 	return runtime, controller, issues, nil
+}
+
+// errorDetail 取错误的可读说明。
+func errorDetail(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // helperExecutablePath 找出打包里的提权 helper。

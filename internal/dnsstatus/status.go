@@ -117,7 +117,7 @@ func Evaluate(snapshot Snapshot) Verdict {
 		return Verdict{
 			State:   StateProxyGone,
 			Title:   "The DNS proxy is no longer running",
-			Detail:  "The rules are not being applied any more. Restore the system DNS to get your usual network behaviour back.",
+			Detail:  "The rules are not being applied any more. Restoring the system DNS puts it back to the value it had before this app took over, and the DNS profiles stop answering.",
 			Actions: []Action{ActionRestore, ActionStart},
 			Warning: true,
 		}
@@ -127,7 +127,7 @@ func Evaluate(snapshot Snapshot) Verdict {
 		return Verdict{
 			State:   StateMismatch,
 			Title:   "The system DNS no longer points at this app",
-			Detail:  "The system DNS was changed outside this app, so the DNS profiles are not being applied. Restore it to hand the domains back to the local resolver.",
+			Detail:  "The system DNS was changed outside this app, so the DNS profiles are not being applied. Restoring puts the system DNS back to the value it had before this app took over — the domains then resolve the way they did before, not through your DNS profiles.",
 			Actions: []Action{ActionRestore, ActionStart},
 			Warning: true,
 		}
