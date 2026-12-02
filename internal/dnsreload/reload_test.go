@@ -96,26 +96,15 @@ func TestSourceLoadIgnoresNonDNSProfiles(t *testing.T) {
 	}
 }
 
-func TestSourceLoadSkipsUnreadableFiles(t *testing.T) {
+func TestSourceLoadReportsUnreadableFile(t *testing.T) {
 	dir := t.TempDir()
 	writeProfile(t, dir, "good.json", dnsProfileJSON)
 	writeProfile(t, dir, "broken.json", "{not json")
 
-	var problems []string
-	source := NewSource(dir)
-	source.SetProblemHandler(func(file string, err error) {
-		problems = append(problems, file)
-	})
-
-	ruleSet, err := source.Load()
-	if err != nil {
-		t.Fatalf("Load(): %v", err)
-	}
-	if ruleSet == nil || ruleSet.Len() != 1 {
-		t.Fatalf("expected the valid profile to still be compiled, got %+v", ruleSet)
-	}
-	if len(problems) != 1 {
-		t.Fatalf("problems = %v, want one report for the unreadable file", problems)
+	// 目录里放的都是 DNS Profile，坏文件意味着那个 Profile 的规则会
+	// 静默消失，所以必须报错让调用方保留旧规则。
+	if _, err := NewSource(dir).Load(); err == nil {
+		t.Fatal("expected an error for the unreadable file")
 	}
 }
 
@@ -124,12 +113,8 @@ func TestSourceLoadReportsBrokenDNSProfile(t *testing.T) {
 	writeProfile(t, dir, "good.json", dnsProfileJSON)
 	writeProfile(t, dir, "broken-dns.json", brokenDNSProfileJSON)
 
-	ruleSet, err := NewSource(dir).Load()
-	if err == nil {
+	if _, err := NewSource(dir).Load(); err == nil {
 		t.Fatal("expected an error for the broken DNS profile")
-	}
-	if ruleSet == nil || ruleSet.Len() != 1 {
-		t.Fatalf("expected the valid profile to still be compiled, got %+v", ruleSet)
 	}
 }
 
@@ -157,6 +142,46 @@ func TestSourceVersionChangesWithContent(t *testing.T) {
 	}
 	if third.Version == first.Version {
 		t.Fatalf("version did not change after the content changed: %q", third.Version)
+	}
+}
+
+func TestSourceVersionIgnoresUnrelatedFiles(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "profile.json", dnsProfileJSON)
+	writeProfile(t, dir, "hosts.json", `{
+  "id": "55555555-5555-4555-8555-555555555555",
+  "name": "hosts",
+  "enabled": true,
+  "protected": false,
+  "tags": [],
+  "rules": [],
+  "mode": "hosts",
+  "created_at": "2024-06-03T10:00:00Z",
+  "updated_at": "2024-06-04T10:00:00Z"
+}`)
+	source := NewSource(dir)
+
+	first, err := source.Load()
+	if err != nil {
+		t.Fatalf("Load(): %v", err)
+	}
+	writeProfile(t, dir, "hosts.json", `{
+  "id": "55555555-5555-4555-8555-555555555555",
+  "name": "hosts renamed",
+  "enabled": true,
+  "protected": false,
+  "tags": [],
+  "rules": [],
+  "mode": "hosts",
+  "created_at": "2024-06-03T10:00:00Z",
+  "updated_at": "2024-06-04T10:00:00Z"
+}`)
+	second, err := source.Load()
+	if err != nil {
+		t.Fatalf("Load(): %v", err)
+	}
+	if first.Version != second.Version {
+		t.Fatalf("version changed after an unrelated file changed: %q vs %q", first.Version, second.Version)
 	}
 }
 

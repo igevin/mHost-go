@@ -101,5 +101,11 @@ func (u *UDPUpstream) exchangeOne(ctx context.Context, address netip.AddrPort, q
 	if err != nil {
 		return nil, fmt.Errorf("read from upstream %s: %w", address, err)
 	}
-	return buffer[:n], nil
+	response := buffer[:n]
+	// 回包必须跟这次查询对得上：陈旧包或伪造包不能当成应答，
+	// 而是当成这个上游不可用，继续试下一个上游。
+	if err := validateUpstreamResponse(query, response); err != nil {
+		return nil, fmt.Errorf("upstream %s: %w", address, err)
+	}
+	return response, nil
 }

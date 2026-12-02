@@ -11,7 +11,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -54,10 +53,12 @@ func (s *Source) Dir() string {
 //
 // 容错分两级：
 //
-//   - 读不出、JSON 坏掉、mode 不是 dns 的文件：无法判定归属，跳过即可，
-//     通过问题回调报一声，不阻断其它规则；
-//   - 确定是 DNS Profile 但内容坏了（缺字段、错类型）：这是 DNS 规则
-//     本身的问题，返回错误让调用方保留旧规则，别让规则静默失效。
+//   - mode 不是 dns 的文件：不是 DNS 规则，静默跳过；
+//   - 其它一切问题（读不出、JSON 坏掉、是 DNS Profile 但内容坏了）：
+//     目录里放的就是 DNS Profile，坏掉意味着那个 Profile 的规则会静默
+//     消失，所以返回错误让调用方保留旧规则。
+//
+// 规则里单个域名非法只跳过那一条规则，其余规则照常生效。
 func (s *Source) Load() (*dnsrule.RuleSet, error) {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
@@ -72,33 +73,38 @@ func (s *Source) Load() (*dnsrule.RuleSet, error) {
 	}
 	sort.Strings(names)
 
-	profiles := make([]storage.Profile, 0, len(names))
-	var fatal []error
-	digest := sha256.New()
+	type sourceFile struct {
+		name string
+		data []byte
+	}
+	files := make([]sourceFile, 0, len(names))
 	for _, name := range names {
-		path := filepath.Join(s.dir, name)
-		data, err := os.ReadFile(path)
+		data, err := os.ReadFile(filepath.Join(s.dir, name))
 		if err != nil {
-			s.problem(name, fmt.Errorf("read: %w", err))
-			continue
+			return nil, fmt.Errorf("read %s: %w", name, err)
 		}
-		digest.Write([]byte(name))
-		digest.Write(data)
+		files = append(files, sourceFile{name: name, data: data})
+	}
 
-		isDNS, err := looksLikeDNSProfile(data)
+	profiles := make([]storage.Profile, 0, len(files))
+	digest := sha256.New()
+	for _, file := range files {
+		isDNS, err := looksLikeDNSProfile(file.data)
 		if err != nil {
-			s.problem(name, err)
-			continue
+			return nil, fmt.Errorf("read %s: %w", file.name, err)
 		}
 		if !isDNS {
 			continue
 		}
 		var profile storage.Profile
-		if err := json.Unmarshal(data, &profile); err != nil {
-			fatal = append(fatal, fmt.Errorf("decode %s: %w", name, err))
-			continue
+		if err := json.Unmarshal(file.data, &profile); err != nil {
+			return nil, fmt.Errorf("decode %s: %w", file.name, err)
 		}
 		profiles = append(profiles, profile)
+		// 版本摘要只算参与编译的文件：与 DNS 无关的文件改了，不该换版本
+		// 号，也就不该连带作废整块 DNS 缓存。
+		digest.Write([]byte(file.name))
+		digest.Write(file.data)
 	}
 
 	version := "fs-" + hex.EncodeToString(digest.Sum(nil))[:16]
@@ -107,12 +113,12 @@ func (s *Source) Load() (*dnsrule.RuleSet, error) {
 		// 坏域名只跳过那一条规则，其余规则照常生效，不阻断整批重载。
 		s.problem("", compileErr)
 	}
-	return ruleSet, errors.Join(fatal...)
+	return ruleSet, nil
 }
 
 // looksLikeDNSProfile 判断一个文件是不是 DNS Profile：先当普通 JSON
-// 读一遍看 mode 字段。读不出来就不是 DNS Profile（或者文件坏了），
-// 交给调用方当非致命问题处理。
+// 读一遍看 mode 字段。读不出来就是坏文件，目录里放的都是 DNS Profile，
+// 坏文件不能悄悄跳过。
 func looksLikeDNSProfile(data []byte) (bool, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
