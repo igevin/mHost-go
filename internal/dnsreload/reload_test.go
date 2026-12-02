@@ -29,6 +29,19 @@ const dnsProfileJSON = `{
   "updated_at": "2024-06-04T10:00:00Z"
 }`
 
+// brokenDNSProfileJSON 是一个内容坏了的 DNS Profile（ID 不是 UUID）。
+const brokenDNSProfileJSON = `{
+  "id": "not-a-uuid",
+  "name": "broken",
+  "enabled": true,
+  "protected": false,
+  "tags": [],
+  "rules": [],
+  "mode": "dns",
+  "created_at": "2024-06-03T10:00:00Z",
+  "updated_at": "2024-06-04T10:00:00Z"
+}`
+
 func writeProfile(t *testing.T, dir string, name string, content string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
@@ -83,14 +96,37 @@ func TestSourceLoadIgnoresNonDNSProfiles(t *testing.T) {
 	}
 }
 
-func TestSourceLoadReportsBrokenFiles(t *testing.T) {
+func TestSourceLoadSkipsUnreadableFiles(t *testing.T) {
 	dir := t.TempDir()
 	writeProfile(t, dir, "good.json", dnsProfileJSON)
 	writeProfile(t, dir, "broken.json", "{not json")
 
+	var problems []string
+	source := NewSource(dir)
+	source.SetProblemHandler(func(file string, err error) {
+		problems = append(problems, file)
+	})
+
+	ruleSet, err := source.Load()
+	if err != nil {
+		t.Fatalf("Load(): %v", err)
+	}
+	if ruleSet == nil || ruleSet.Len() != 1 {
+		t.Fatalf("expected the valid profile to still be compiled, got %+v", ruleSet)
+	}
+	if len(problems) != 1 {
+		t.Fatalf("problems = %v, want one report for the unreadable file", problems)
+	}
+}
+
+func TestSourceLoadReportsBrokenDNSProfile(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "good.json", dnsProfileJSON)
+	writeProfile(t, dir, "broken-dns.json", brokenDNSProfileJSON)
+
 	ruleSet, err := NewSource(dir).Load()
 	if err == nil {
-		t.Fatal("expected an error for the broken profile")
+		t.Fatal("expected an error for the broken DNS profile")
 	}
 	if ruleSet == nil || ruleSet.Len() != 1 {
 		t.Fatalf("expected the valid profile to still be compiled, got %+v", ruleSet)

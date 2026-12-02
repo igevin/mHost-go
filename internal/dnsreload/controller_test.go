@@ -68,7 +68,7 @@ func TestControllerReloadKeepsOldRulesOnBrokenFile(t *testing.T) {
 	}
 	first := engine.last()
 
-	writeProfile(t, dir, "broken.json", "{not json")
+	writeProfile(t, dir, "broken-dns.json", brokenDNSProfileJSON)
 	err := controller.Reload()
 	if err == nil {
 		t.Fatal("expected an error for the broken profile")
@@ -123,7 +123,7 @@ func TestControllerWatchReportsReloadErrors(t *testing.T) {
 	}()
 
 	time.Sleep(50 * time.Millisecond)
-	writeProfile(t, dir, "broken.json", "{not json")
+	writeProfile(t, dir, "broken-dns.json", brokenDNSProfileJSON)
 
 	select {
 	case err := <-failures:
