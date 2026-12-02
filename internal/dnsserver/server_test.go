@@ -18,12 +18,12 @@ import (
 
 // fakeUpstream 是测试用的上游替身：记录收到的查询，按需返回应答。
 type fakeUpstream struct {
-	mu       sync.Mutex
-	calls    int
-	queries  [][]byte
-	response []byte
-	err      error
-	block    chan struct{}
+	mu      sync.Mutex
+	calls   int
+	queries [][]byte
+	respond func(query []byte) []byte
+	err     error
+	block   chan struct{}
 }
 
 func (f *fakeUpstream) Exchange(ctx context.Context, query []byte) ([]byte, error) {
@@ -42,7 +42,83 @@ func (f *fakeUpstream) Exchange(ctx context.Context, query []byte) ([]byte, erro
 	if f.err != nil {
 		return nil, f.err
 	}
-	return f.response, nil
+	if f.respond == nil {
+		return nil, errors.New("fake upstream has no response configured")
+	}
+	return f.respond(query), nil
+}
+
+// answerUpstream 是回正常应答的上游替身：按请求的问题段作答。
+func answerUpstream(address string, ttl uint32) *fakeUpstream {
+	return &fakeUpstream{respond: func(query []byte) []byte {
+		return buildUpstreamResponse(query, address, ttl, dnsmessage.RCodeSuccess)
+	}}
+}
+
+// nxdomainUpstream 是回 NXDOMAIN 的上游替身。
+func nxdomainUpstream() *fakeUpstream {
+	return &fakeUpstream{respond: func(query []byte) []byte {
+		return buildUpstreamResponse(query, "", 0, dnsmessage.RCodeNameError)
+	}}
+}
+
+// servfailUpstream 是回 SERVFAIL 的上游替身。
+func servfailUpstream() *fakeUpstream {
+	return &fakeUpstream{respond: func(query []byte) []byte {
+		return buildUpstreamResponse(query, "", 0, dnsmessage.RCodeServerFailure)
+	}}
+}
+
+// buildUpstreamResponse 按请求的问题段生成上游应答：真实上游会把问题段
+// 原样带回来，事务 ID 也与请求一致。
+func buildUpstreamResponse(query []byte, address string, ttl uint32, rcode dnsmessage.RCode) []byte {
+	parsed, err := parseWireQuery(query)
+	if err != nil {
+		return nil
+	}
+	message := dnsmessage.Message{
+		Header: dnsmessage.Header{
+			ID:                 parsed.Header.ID,
+			Response:           true,
+			RecursionDesired:   parsed.Header.RecursionDesired,
+			RecursionAvailable: true,
+			RCode:              rcode,
+		},
+		Questions: []dnsmessage.Question{parsed.Question},
+	}
+	if address != "" && rcode == dnsmessage.RCodeSuccess {
+		parsedAddress, err := netip.ParseAddr(address)
+		if err == nil {
+			unmapped := parsedAddress.Unmap()
+			switch {
+			case parsed.Question.Type == dnsmessage.TypeAAAA && unmapped.Is6():
+				message.Answers = []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{
+						Name:  parsed.Question.Name,
+						Type:  dnsmessage.TypeAAAA,
+						Class: dnsmessage.ClassINET,
+						TTL:   ttl,
+					},
+					Body: &dnsmessage.AAAAResource{AAAA: unmapped.As16()},
+				}}
+			case unmapped.Is4():
+				message.Answers = []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{
+						Name:  parsed.Question.Name,
+						Type:  dnsmessage.TypeA,
+						Class: dnsmessage.ClassINET,
+						TTL:   ttl,
+					},
+					Body: &dnsmessage.AResource{A: unmapped.As4()},
+				}}
+			}
+		}
+	}
+	packet, err := message.Pack()
+	if err != nil {
+		return nil
+	}
+	return packet
 }
 
 func (f *fakeUpstream) callCount() int {
@@ -197,7 +273,7 @@ func TestStartRejectsLoopbackUpstream(t *testing.T) {
 }
 
 func TestResolveAnswersFromRule(t *testing.T) {
-	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 30)}
+	upstream := answerUpstream("203.0.113.9", 30)
 	rules := rulesWith(t, "v1", rule(t, "r1", dnsrule.KindExact, "example.com", "192.0.2.10"))
 
 	engine := NewEngine(EngineOptions{Rules: rules, Upstream: upstream})
@@ -229,7 +305,9 @@ func TestResolveAnswersFromRule(t *testing.T) {
 }
 
 func TestResolveAAAAWithoutIPv6RuleGoesUpstream(t *testing.T) {
-	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "2001:db8::1", 30)}
+	upstream := &fakeUpstream{respond: func(query []byte) []byte {
+		return buildUpstreamResponse(query, "2001:db8::1", 30, dnsmessage.RCodeSuccess)
+	}}
 	rules := rulesWith(t, "v1", rule(t, "r1", dnsrule.KindExact, "example.com", "192.0.2.10"))
 
 	engine := NewEngine(EngineOptions{Rules: rules, Upstream: upstream})
@@ -242,7 +320,7 @@ func TestResolveAAAAWithoutIPv6RuleGoesUpstream(t *testing.T) {
 }
 
 func TestResolveCachesUpstreamResponse(t *testing.T) {
-	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 30)}
+	upstream := answerUpstream("203.0.113.9", 30)
 	engine := NewEngine(EngineOptions{Upstream: upstream})
 
 	for index := 0; index < 3; index++ {
@@ -257,7 +335,7 @@ func TestResolveCachesUpstreamResponse(t *testing.T) {
 
 func TestResolveCacheEntryExpires(t *testing.T) {
 	now := time.Unix(0, 0)
-	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 1)}
+	upstream := answerUpstream("203.0.113.9", 1)
 	cache := dnscache.New(dnscache.Options{Now: func() time.Time { return now }})
 	engine := NewEngine(EngineOptions{Upstream: upstream, Cache: cache})
 
@@ -274,7 +352,7 @@ func TestResolveCacheEntryExpires(t *testing.T) {
 }
 
 func TestResolveRewritesIDOnCacheHit(t *testing.T) {
-	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 30)}
+	upstream := answerUpstream("203.0.113.9", 30)
 	engine := NewEngine(EngineOptions{Upstream: upstream})
 
 	if _, err := engine.Resolve(context.Background(), queryPacket(t, 1, "example.com.", dnsmessage.TypeA, false)); err != nil {
@@ -295,7 +373,7 @@ func TestResolveRewritesIDOnCacheHit(t *testing.T) {
 
 func TestResolveCachesNegativeResponse(t *testing.T) {
 	now := time.Unix(0, 0)
-	upstream := &fakeUpstream{response: nxdomainPacket(t, "missing.test.")}
+	upstream := nxdomainUpstream()
 	cache := dnscache.New(dnscache.Options{
 		Now:         func() time.Time { return now },
 		NegativeTTL: 30 * time.Second,
@@ -324,7 +402,7 @@ func TestResolveCachesNegativeResponse(t *testing.T) {
 }
 
 func TestResolveUpstreamNXDOMAINIsReturned(t *testing.T) {
-	upstream := &fakeUpstream{response: nxdomainPacket(t, "missing.test.")}
+	upstream := nxdomainUpstream()
 	engine := NewEngine(EngineOptions{Upstream: upstream})
 
 	response, err := engine.Resolve(context.Background(), queryPacket(t, 1, "missing.test.", dnsmessage.TypeA, false))
@@ -340,8 +418,59 @@ func TestResolveUpstreamNXDOMAINIsReturned(t *testing.T) {
 	}
 }
 
+func TestResolveRejectsMismatchedUpstreamResponse(t *testing.T) {
+	cases := []struct {
+		name    string
+		respond func(query []byte) []byte
+	}{
+		{
+			name: "wrong transaction id",
+			respond: func(query []byte) []byte {
+				response := buildUpstreamResponse(query, "203.0.113.9", 30, dnsmessage.RCodeSuccess)
+				if len(response) >= 2 {
+					response[0] = response[0] ^ 0xFF
+				}
+				return response
+			},
+		},
+		{
+			name: "response is a query",
+			respond: func(query []byte) []byte {
+				return query
+			},
+		},
+		{
+			name: "response is for another name",
+			respond: func(query []byte) []byte {
+				other := queryPacket(t, 1, "other.test.", dnsmessage.TypeA, false)
+				return buildUpstreamResponse(other, "203.0.113.9", 30, dnsmessage.RCodeSuccess)
+			},
+		},
+		{
+			name: "response is for another type",
+			respond: func(query []byte) []byte {
+				other := queryPacket(t, 1, "example.com.", dnsmessage.TypeAAAA, false)
+				return buildUpstreamResponse(other, "203.0.113.9", 30, dnsmessage.RCodeSuccess)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &fakeUpstream{respond: tc.respond}
+			engine := NewEngine(EngineOptions{Upstream: upstream})
+
+			if _, err := engine.Resolve(context.Background(), queryPacket(t, 1, "example.com.", dnsmessage.TypeA, false)); err == nil {
+				t.Fatal("expected the mismatched response to be rejected")
+			}
+			if engine.Cache().Len() != 0 {
+				t.Fatalf("cache holds %d entries, want 0", engine.Cache().Len())
+			}
+		})
+	}
+}
+
 func TestResolveDoesNotCacheServfail(t *testing.T) {
-	upstream := &fakeUpstream{response: servfailPacket(t, "broken.test.")}
+	upstream := servfailUpstream()
 	engine := NewEngine(EngineOptions{Upstream: upstream})
 
 	query := queryPacket(t, 1, "broken.test.", dnsmessage.TypeA, false)
@@ -356,7 +485,7 @@ func TestResolveDoesNotCacheServfail(t *testing.T) {
 }
 
 func TestResolveSeparatesEDNSQueriesInCache(t *testing.T) {
-	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 300)}
+	upstream := answerUpstream("203.0.113.9", 300)
 	engine := NewEngine(EngineOptions{Upstream: upstream})
 
 	// 带 EDNS0（DO 位为 1）的查询与不带的不共用缓存条目：缓存里存的是
@@ -373,7 +502,7 @@ func TestResolveSeparatesEDNSQueriesInCache(t *testing.T) {
 }
 
 func TestDefaultCacheIsBounded(t *testing.T) {
-	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 3600)}
+	upstream := answerUpstream("203.0.113.9", 3600)
 	engine := NewEngine(EngineOptions{Upstream: upstream})
 
 	for index := 0; index < defaultMaxCacheEntries+10; index++ {
@@ -388,7 +517,7 @@ func TestDefaultCacheIsBounded(t *testing.T) {
 }
 
 func TestSetRulesClearsCacheOnVersionChange(t *testing.T) {
-	upstream := &fakeUpstream{response: answerPacket(t, "other.test.", "203.0.113.9", 300)}
+	upstream := answerUpstream("203.0.113.9", 300)
 	engine := NewEngine(EngineOptions{
 		Upstream: upstream,
 		Rules:    rulesWith(t, "v1", rule(t, "r1", dnsrule.KindExact, "example.com", "192.0.2.10")),
@@ -422,7 +551,7 @@ func TestSetRulesClearsCacheOnVersionChange(t *testing.T) {
 }
 
 func TestRuleWinsOverCachedUpstreamAnswer(t *testing.T) {
-	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 300)}
+	upstream := answerUpstream("203.0.113.9", 300)
 	engine := NewEngine(EngineOptions{Upstream: upstream})
 
 	query := queryPacket(t, 1, "example.com.", dnsmessage.TypeA, false)
@@ -450,8 +579,10 @@ func TestRuleWinsOverCachedUpstreamAnswer(t *testing.T) {
 
 func TestResolveFailsFastWhenOverloaded(t *testing.T) {
 	upstream := &fakeUpstream{
-		response: answerPacket(t, "example.com.", "203.0.113.9", 30),
-		block:    make(chan struct{}),
+		respond: func(query []byte) []byte {
+			return buildUpstreamResponse(query, "203.0.113.9", 30, dnsmessage.RCodeSuccess)
+		},
+		block: make(chan struct{}),
 	}
 	engine := NewEngine(EngineOptions{Upstream: upstream, MaxConcurrent: 1})
 
@@ -485,7 +616,7 @@ func TestResolveUpstreamTimeout(t *testing.T) {
 }
 
 func TestResolveForwardsEDNS0(t *testing.T) {
-	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 30)}
+	upstream := answerUpstream("203.0.113.9", 30)
 	engine := NewEngine(EngineOptions{Upstream: upstream})
 
 	query := queryPacket(t, 1, "example.com.", dnsmessage.TypeA, true)
@@ -523,7 +654,7 @@ func TestResolveRuleAnswerKeepsEDNS0(t *testing.T) {
 }
 
 func TestResolveNonAddressTypeGoesUpstream(t *testing.T) {
-	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 30)}
+	upstream := answerUpstream("203.0.113.9", 30)
 	rules := rulesWith(t, "v1", rule(t, "r1", dnsrule.KindExact, "example.com", "192.0.2.10"))
 	engine := NewEngine(EngineOptions{Rules: rules, Upstream: upstream})
 
@@ -571,7 +702,7 @@ func exchangeUDP(t *testing.T, addr string, packet []byte) []byte {
 }
 
 func TestServerAnswersOverUDP(t *testing.T) {
-	upstream := &fakeUpstream{response: answerPacket(t, "example.com.", "203.0.113.9", 30)}
+	upstream := answerUpstream("203.0.113.9", 30)
 	server, err := Start(Options{
 		Listen:   "127.0.0.1:0",
 		Upstream: upstream,
@@ -601,7 +732,7 @@ func TestServerAnswersOverUDP(t *testing.T) {
 
 // selectiveUpstream 对指定域名不回应，其余域名正常应答。
 type selectiveUpstream struct {
-	response []byte
+	respond  func(query []byte) []byte
 	slowName string
 }
 
@@ -611,12 +742,17 @@ func (s *selectiveUpstream) Exchange(ctx context.Context, query []byte) ([]byte,
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	return s.response, nil
+	if s.respond == nil {
+		return nil, errors.New("selective upstream has no response configured")
+	}
+	return s.respond(query), nil
 }
 
 func TestResolveTimeoutDoesNotBlockOtherQueries(t *testing.T) {
 	upstream := &selectiveUpstream{
-		response: answerPacket(t, "fast.test.", "203.0.113.9", 30),
+		respond: func(query []byte) []byte {
+			return buildUpstreamResponse(query, "203.0.113.9", 30, dnsmessage.RCodeSuccess)
+		},
 		slowName: "slow.test.",
 	}
 	engine := NewEngine(EngineOptions{Upstream: upstream, Timeout: 50 * time.Millisecond})
@@ -631,8 +767,10 @@ func TestResolveTimeoutDoesNotBlockOtherQueries(t *testing.T) {
 
 func TestServerAnswersServfailWhenOverloaded(t *testing.T) {
 	upstream := &fakeUpstream{
-		response: answerPacket(t, "example.com.", "203.0.113.9", 30),
-		block:    make(chan struct{}),
+		respond: func(query []byte) []byte {
+			return buildUpstreamResponse(query, "203.0.113.9", 30, dnsmessage.RCodeSuccess)
+		},
+		block: make(chan struct{}),
 	}
 	server, err := Start(Options{
 		Listen:        "127.0.0.1:0",

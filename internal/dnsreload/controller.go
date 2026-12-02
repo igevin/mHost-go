@@ -28,21 +28,26 @@ func NewController(source *Source, engine RuleSetter) *Controller {
 
 // Reload 重新读取规则并交给引擎。UI 保存 Profile 后调用它。
 //
-// 规则文件本身损坏时不算失败：旧规则继续用着，把问题记进日志即可。
+// 读取出错时**不换规则**：旧规则继续用着，把错误返回给调用方。
+// 换成“部分规则”更危险：唯一的 Profile 文件损坏时，规则会静默失效，
+// 用户只看到域名不再被劫持，却不知道为什么。
 func (c *Controller) Reload() error {
 	ruleSet, err := c.source.Load()
 	if err != nil {
-		if ruleSet == nil {
-			return fmt.Errorf("reload DNS rules: %w", err)
-		}
+		return fmt.Errorf("reload DNS rules: %w", err)
 	}
 	c.engine.SetRules(ruleSet)
-	return err
+	return nil
 }
 
 // Watch 监视规则文件，变化了就重载，直到 ctx 取消。
-func (c *Controller) Watch(ctx context.Context, interval time.Duration) error {
+//
+// 重载出错时调 onError（可为 nil）：规则文件损坏、规则编译失败这类问题
+// 不能悄悄过去，否则用户只看到“规则突然不生效了”。
+func (c *Controller) Watch(ctx context.Context, interval time.Duration, onError func(error)) error {
 	return c.source.Watch(ctx, interval, func() {
-		_ = c.Reload()
+		if err := c.Reload(); err != nil && onError != nil {
+			onError(err)
+		}
 	})
 }

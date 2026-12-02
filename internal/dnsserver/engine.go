@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -149,8 +150,41 @@ func (e *Engine) Resolve(ctx context.Context, query []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := validateUpstreamResponse(query, response); err != nil {
+		return nil, err
+	}
 	e.storeInCache(key, response)
 	return withID(response, parsed.Header.ID)
+}
+
+// validateUpstreamResponse 校验上游应答是不是这次查询的应答。
+//
+// 上游回错包（ID 不对、QR 位不对、问题段是别的域名）不能当成正常应答
+// 缓存并分发给所有客户端：缓存里的应答会被当成“这个域名的正确结果”
+// 用上一小时。校验不过就当上游失败。
+func validateUpstreamResponse(query []byte, response []byte) error {
+	expected, err := parseWireQuery(query)
+	if err != nil {
+		return fmt.Errorf("parse query for validation: %w", err)
+	}
+	id, isResponse, question, err := parseResponseQuestion(response)
+	if err != nil {
+		return fmt.Errorf("parse upstream response: %w", err)
+	}
+	if !isResponse {
+		return fmt.Errorf("upstream response is not a response")
+	}
+	if id != expected.Header.ID {
+		return fmt.Errorf("upstream response id %d does not match the query id %d", id, expected.Header.ID)
+	}
+	if !strings.EqualFold(question.Name.String(), expected.Question.Name.String()) {
+		return fmt.Errorf("upstream response is for %q, not %q", question.Name.String(), expected.Question.Name.String())
+	}
+	if question.Type != expected.Question.Type || question.Class != expected.Question.Class {
+		return fmt.Errorf("upstream response question %s/%s does not match the query %s/%s",
+			question.Type, question.Class, expected.Question.Type, expected.Question.Class)
+	}
+	return nil
 }
 
 // answerFromRules 按规则作答。没命中规则时返回 ok=false，交给上游。

@@ -173,6 +173,32 @@ const (
 	rcodeNameError = 3
 )
 
+// parseResponseQuestion 解析应答报文的事务 ID、QR 位与第一个问题。
+func parseResponseQuestion(payload []byte) (id uint16, isResponse bool, question dnsmessage.Question, err error) {
+	if len(payload) < headerSize {
+		return 0, false, dnsmessage.Question{}, fmt.Errorf("DNS response too short: %d bytes", len(payload))
+	}
+	flags := binary.BigEndian.Uint16(payload[2:4])
+	id = binary.BigEndian.Uint16(payload[0:2])
+	questions := int(binary.BigEndian.Uint16(payload[4:6]))
+	if questions == 0 {
+		return 0, false, dnsmessage.Question{}, fmt.Errorf("DNS response has no question")
+	}
+	name, next, err := readWireName(payload, headerSize)
+	if err != nil {
+		return 0, false, dnsmessage.Question{}, fmt.Errorf("parse response question name: %w", err)
+	}
+	if next+4 > len(payload) {
+		return 0, false, dnsmessage.Question{}, fmt.Errorf("truncated response question")
+	}
+	question = dnsmessage.Question{
+		Name:  dnsmessage.MustNewName(name),
+		Type:  dnsmessage.Type(binary.BigEndian.Uint16(payload[next : next+2])),
+		Class: dnsmessage.Class(binary.BigEndian.Uint16(payload[next+2 : next+4])),
+	}
+	return id, flags&0x8000 != 0, question, nil
+}
+
 // parseResponseInfo 解析应答报文，返回应答码、答案条数与答案里的最小 TTL。
 func parseResponseInfo(payload []byte) (rcode uint16, answers int, minimumTTL uint32, ok bool) {
 	if len(payload) < headerSize {

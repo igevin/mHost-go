@@ -106,7 +106,7 @@ func TestCorpusBehaviour(t *testing.T) {
 	loaded := loadCorpus(t)
 	for _, testCase := range loaded.Cases {
 		t.Run(testCase.Name, func(t *testing.T) {
-			upstream := &fakeUpstream{response: answerPacket(t, "upstream.test.", "203.0.113.9", 30)}
+			upstream := answerUpstream("203.0.113.9", 30)
 			engine := NewEngine(EngineOptions{
 				Rules:    corpusRules(t, testCase.Rules),
 				Upstream: upstream,

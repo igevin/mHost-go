@@ -73,8 +73,8 @@ func TestControllerReloadKeepsOldRulesOnBrokenFile(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error for the broken profile")
 	}
-	if engine.last() == first {
-		t.Fatal("expected the rules to be replaced even when one file is broken")
+	if engine.last() != first {
+		t.Fatal("expected the old rules to be kept when a profile file is broken")
 	}
 }
 
@@ -86,7 +86,7 @@ func TestControllerWatchReloadsOnChange(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	go func() { _ = controller.Watch(ctx, 10*time.Millisecond) }()
+	go func() { _ = controller.Watch(ctx, 10*time.Millisecond, nil) }()
 
 	time.Sleep(50 * time.Millisecond)
 	writeProfile(t, dir, "profile.json", strings.Replace(dnsProfileJSON, "192.0.2.10", "192.0.2.11", 1))
@@ -102,6 +102,37 @@ func TestControllerWatchReloadsOnChange(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("expected the watcher to reload the changed rules")
+}
+
+func TestControllerWatchReportsReloadErrors(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "profile.json", dnsProfileJSON)
+	engine := &fakeSetter{}
+	controller := NewController(NewSource(dir), engine)
+
+	failures := make(chan error, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() {
+		_ = controller.Watch(ctx, 10*time.Millisecond, func(err error) {
+			select {
+			case failures <- err:
+			default:
+			}
+		})
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	writeProfile(t, dir, "broken.json", "{not json")
+
+	select {
+	case err := <-failures:
+		if err == nil {
+			t.Fatal("expected a reload error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected the watcher to report the reload error")
+	}
 }
 
 func TestControllerReloadFailsWhenDirectoryIsMissing(t *testing.T) {
