@@ -54,11 +54,12 @@ func (s *Source) Dir() string {
 // 容错分两级：
 //
 //   - mode 不是 dns 的文件：不是 DNS 规则，静默跳过；
-//   - 其它一切问题（读不出、JSON 坏掉、是 DNS Profile 但内容坏了）：
-//     目录里放的就是 DNS Profile，坏掉意味着那个 Profile 的规则会静默
-//     消失，所以返回错误让调用方保留旧规则。
+//   - 目录里放的就是 DNS Profile，读不出、JSON 坏掉、内容坏了都意味着
+//     那个 Profile 的规则会静默消失，所以返回错误（且不返回规则集），
+//     调用方据此保留旧规则。
 //
-// 规则里单个域名非法只跳过那一条规则，其余规则照常生效。
+// 规则里单个域名非法只跳过那一条规则，其余规则照常生效；这类问题不算
+// 致命，但也不会被吞掉：它们跟规则集一起返回给调用方。
 func (s *Source) Load() (*dnsrule.RuleSet, error) {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
@@ -111,9 +112,10 @@ func (s *Source) Load() (*dnsrule.RuleSet, error) {
 	ruleSet, compileErr := dnsrule.Compile(version, profiles)
 	if compileErr != nil {
 		// 坏域名只跳过那一条规则，其余规则照常生效，不阻断整批重载。
+		// 问题照样返回给调用方，不被吞掉。
 		s.problem("", compileErr)
 	}
-	return ruleSet, nil
+	return ruleSet, compileErr
 }
 
 // looksLikeDNSProfile 判断一个文件是不是 DNS Profile：先当普通 JSON

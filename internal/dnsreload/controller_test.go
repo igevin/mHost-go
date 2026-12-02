@@ -135,6 +135,37 @@ func TestControllerWatchReportsReloadErrors(t *testing.T) {
 	}
 }
 
+func TestSourceLoadReportsBadDomainWithoutLosingRules(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "profile.json", strings.Replace(dnsProfileJSON, `"example.com"`, `"not a domain"`, 1))
+
+	ruleSet, err := NewSource(dir).Load()
+	if err == nil {
+		t.Fatal("expected an error for the invalid domain")
+	}
+	if ruleSet == nil {
+		t.Fatal("expected a rule set to be returned")
+	}
+	if ruleSet.Len() != 0 {
+		t.Fatalf("rules = %d, want 0", ruleSet.Len())
+	}
+}
+
+func TestControllerReloadUpdatesRulesAndReportsBadDomain(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "profile.json", strings.Replace(dnsProfileJSON, `"example.com"`, `"not a domain"`, 1))
+	engine := &fakeSetter{}
+	controller := NewController(NewSource(dir), engine)
+
+	err := controller.Reload()
+	if err == nil {
+		t.Fatal("expected the bad domain to be reported")
+	}
+	if engine.last() == nil {
+		t.Fatal("expected the rules to be updated even though one domain is invalid")
+	}
+}
+
 func TestControllerReloadFailsWhenDirectoryIsMissing(t *testing.T) {
 	controller := NewController(NewSource(filepath.Join(t.TempDir(), "missing")), &fakeSetter{})
 	if err := controller.Reload(); err == nil {

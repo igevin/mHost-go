@@ -63,17 +63,25 @@ func New(options Options) *Cache {
 
 // Get 查找缓存的应答。过期条目会被顺手丢掉。
 func (c *Cache) Get(key Key) ([]byte, bool) {
+	payload, _, ok := c.GetWithTTL(key)
+	return payload, ok
+}
+
+// GetWithTTL 查找缓存的应答，并给出它还能活多久。回包时要用这个剩余
+// 时间把应答里的 TTL 改小，不然客户端会把结果再多缓存一个完整周期。
+func (c *Cache) GetWithTTL(key Key) ([]byte, time.Duration, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	found, ok := c.entries[key]
 	if !ok {
-		return nil, false
+		return nil, 0, false
 	}
-	if !found.expiresAt.After(c.now()) {
+	remaining := found.expiresAt.Sub(c.now())
+	if remaining <= 0 {
 		delete(c.entries, key)
-		return nil, false
+		return nil, 0, false
 	}
-	return cloneBytes(found.response), true
+	return cloneBytes(found.response), remaining, true
 }
 
 // Put 缓存一条应答。ttl 不为正时不缓存。

@@ -142,8 +142,14 @@ func (e *Engine) Resolve(ctx context.Context, query []byte) ([]byte, error) {
 		return answer, nil
 	}
 
-	if cached, ok := e.cache.Get(key); ok {
-		return withID(cached, parsed.Header.ID)
+	if cached, remaining, ok := e.cache.GetWithTTL(key); ok {
+		// 回包时把 TTL 改成剩余时间：缓存里的 TTL 是上游给的值，
+		// 原样回给客户端等于让客户端再多缓存一个完整周期。
+		adjusted, err := rewriteTTLs(cached, remaining)
+		if err != nil {
+			return nil, fmt.Errorf("rewrite cached TTL: %w", err)
+		}
+		return withID(adjusted, parsed.Header.ID)
 	}
 
 	response, err := e.exchangeUpstream(ctx, query)
@@ -240,10 +246,14 @@ func (e *Engine) storeInCache(key dnscache.Key, response []byte) {
 // responseTTL 从应答报文里取 TTL，并判断是不是否定应答。
 //
 // 只有 NXDOMAIN 与 NODATA 算否定应答：SERVFAIL、REFUSED 这些是上游出
-// 问题了，缓存下来会把一次瞬时故障放大成持续故障。
+// 问题了，缓存下来会把一次瞬时故障放大成持续故障。截断（TC=1）的应答
+// 表达的是“还有更多内容”，也不该进缓存。
 func responseTTL(response []byte) (time.Duration, bool) {
-	rcode, answers, minimumTTL, ok := parseResponseInfo(response)
+	rcode, truncated, answers, minimumTTL, ok := parseResponseInfo(response)
 	if !ok {
+		return 0, false
+	}
+	if truncated {
 		return 0, false
 	}
 	switch rcode {

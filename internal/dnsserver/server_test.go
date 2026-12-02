@@ -409,7 +409,7 @@ func TestResolveUpstreamNXDOMAINIsReturned(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve(): %v", err)
 	}
-	rcode, _, _, ok := parseResponseInfo(response)
+	rcode, _, _, _, ok := parseResponseInfo(response)
 	if !ok {
 		t.Fatal("failed to parse the response")
 	}
@@ -466,6 +466,54 @@ func TestResolveRejectsMismatchedUpstreamResponse(t *testing.T) {
 				t.Fatalf("cache holds %d entries, want 0", engine.Cache().Len())
 			}
 		})
+	}
+}
+
+func TestResolveDoesNotCacheTruncatedResponse(t *testing.T) {
+	upstream := &fakeUpstream{respond: func(query []byte) []byte {
+		response := buildUpstreamResponse(query, "203.0.113.9", 30, dnsmessage.RCodeSuccess)
+		// 置上截断位：上游表示“还有更多内容”，不是“无此记录”。
+		if len(response) >= 3 {
+			response[2] |= 0x02
+		}
+		return response
+	}}
+	engine := NewEngine(EngineOptions{Upstream: upstream})
+
+	query := queryPacket(t, 1, "example.com.", dnsmessage.TypeA, false)
+	if _, err := engine.Resolve(context.Background(), query); err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	if _, err := engine.Resolve(context.Background(), query); err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	if upstream.callCount() != 2 {
+		t.Fatalf("upstream was queried %d times, want 2 (truncated responses must not be cached)", upstream.callCount())
+	}
+}
+
+func TestResolveCacheHitRewritesTTL(t *testing.T) {
+	now := time.Unix(0, 0)
+	upstream := answerUpstream("203.0.113.9", 300)
+	cache := dnscache.New(dnscache.Options{Now: func() time.Time { return now }})
+	engine := NewEngine(EngineOptions{Upstream: upstream, Cache: cache})
+
+	query := queryPacket(t, 1, "example.com.", dnsmessage.TypeA, false)
+	if _, err := engine.Resolve(context.Background(), query); err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	now = now.Add(100 * time.Second)
+
+	response, err := engine.Resolve(context.Background(), query)
+	if err != nil {
+		t.Fatalf("Resolve(): %v", err)
+	}
+	var message dnsmessage.Message
+	if err := message.Unpack(response); err != nil {
+		t.Fatalf("unpack response: %v", err)
+	}
+	if ttl := message.Answers[0].Header.TTL; ttl != 200 {
+		t.Fatalf("cached answer TTL = %d, want 200 (the remaining time)", ttl)
 	}
 }
 

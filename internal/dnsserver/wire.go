@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"strings"
+	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -199,13 +200,15 @@ func parseResponseQuestion(payload []byte) (id uint16, isResponse bool, question
 	return id, flags&0x8000 != 0, question, nil
 }
 
-// parseResponseInfo 解析应答报文，返回应答码、答案条数与答案里的最小 TTL。
-func parseResponseInfo(payload []byte) (rcode uint16, answers int, minimumTTL uint32, ok bool) {
+// parseResponseInfo 解析应答报文，返回应答码、截断位、答案条数与答案里的
+// 最小 TTL。
+func parseResponseInfo(payload []byte) (rcode uint16, truncated bool, answers int, minimumTTL uint32, ok bool) {
 	if len(payload) < headerSize {
-		return 0, 0, 0, false
+		return 0, false, 0, 0, false
 	}
 	flags := binary.BigEndian.Uint16(payload[2:4])
 	rcode = flags & 0x000F
+	truncated = flags&0x0200 != 0
 	questions := int(binary.BigEndian.Uint16(payload[4:6]))
 	answerCount := int(binary.BigEndian.Uint16(payload[6:8]))
 	authorities := int(binary.BigEndian.Uint16(payload[8:10]))
@@ -214,10 +217,10 @@ func parseResponseInfo(payload []byte) (rcode uint16, answers int, minimumTTL ui
 	for index := 0; index < questions; index++ {
 		_, next, err := readWireName(payload, offset)
 		if err != nil {
-			return 0, 0, 0, false
+			return 0, false, 0, 0, false
 		}
 		if next+4 > len(payload) {
-			return 0, 0, 0, false
+			return 0, false, 0, 0, false
 		}
 		offset = next + 4
 	}
@@ -225,7 +228,7 @@ func parseResponseInfo(payload []byte) (rcode uint16, answers int, minimumTTL ui
 	for index := 0; index < answerCount; index++ {
 		_, _, ttl, next, err := readWireRecordHeader(payload, offset)
 		if err != nil {
-			return 0, 0, 0, false
+			return 0, false, 0, 0, false
 		}
 		offset = next
 		if ttl < minimumTTL {
@@ -235,11 +238,69 @@ func parseResponseInfo(payload []byte) (rcode uint16, answers int, minimumTTL ui
 	for index := 0; index < authorities; index++ {
 		next, err := skipWireRecord(payload, offset)
 		if err != nil {
-			return 0, 0, 0, false
+			return 0, false, 0, 0, false
 		}
 		offset = next
 	}
-	return rcode, answerCount, minimumTTL, true
+	return rcode, truncated, answerCount, minimumTTL, true
+}
+
+// rewriteTTLs 把应答里各条记录的 TTL 改成剩余时间（取原值与剩余时间里
+// 小的那个）。
+//
+// 缓存里的应答是按上游给的 TTL 存的，回给客户端时 TTL 已经是旧值：客户端
+// 会把它再多缓存一个完整周期，规则或记录的生效时间最长翻倍。
+func rewriteTTLs(payload []byte, remaining time.Duration) ([]byte, error) {
+	if len(payload) < headerSize {
+		return nil, fmt.Errorf("DNS response too short: %d bytes", len(payload))
+	}
+	questions := int(binary.BigEndian.Uint16(payload[4:6]))
+	answers := int(binary.BigEndian.Uint16(payload[6:8]))
+	authorities := int(binary.BigEndian.Uint16(payload[8:10]))
+	additionals := int(binary.BigEndian.Uint16(payload[10:12]))
+
+	seconds := uint32(remaining / time.Second)
+	if remaining > 0 && seconds == 0 {
+		seconds = 1
+	}
+
+	offset := headerSize
+	for index := 0; index < questions; index++ {
+		_, next, err := readWireName(payload, offset)
+		if err != nil {
+			return nil, fmt.Errorf("parse question name: %w", err)
+		}
+		if next+4 > len(payload) {
+			return nil, fmt.Errorf("truncated question")
+		}
+		offset = next + 4
+	}
+
+	rewritten := make([]byte, len(payload))
+	copy(rewritten, payload)
+	for index := 0; index < answers+authorities+additionals; index++ {
+		_, next, err := readWireName(payload, offset)
+		if err != nil {
+			return nil, fmt.Errorf("parse record name: %w", err)
+		}
+		if next+10 > len(payload) {
+			return nil, fmt.Errorf("truncated record header")
+		}
+		recordType := binary.BigEndian.Uint16(payload[next : next+2])
+		if recordType != typeOPT {
+			ttl := binary.BigEndian.Uint32(payload[next+4 : next+8])
+			if seconds < ttl {
+				binary.BigEndian.PutUint32(rewritten[next+4:next+8], seconds)
+			}
+		}
+		dataLength := int(binary.BigEndian.Uint16(payload[next+8 : next+10]))
+		end := next + 10 + dataLength
+		if end > len(payload) {
+			return nil, fmt.Errorf("truncated record data")
+		}
+		offset = end
+	}
+	return rewritten, nil
 }
 
 // appendOPT 给应答报文补上 OPT 记录：报文头的附加记录数加一，末尾追加
