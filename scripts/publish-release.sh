@@ -290,7 +290,7 @@ shasum -a 256 -c SHA256SUMS
 
 - tag：\`$tag\`
 - commit：\`${commit:-未知}\`
-- 应用包版本（mygo.json）：\`$app_version\`
+- 应用包版本（mygo.json）：\`$app_version\`（发布时必须与 tag 一致，不一致会被拒绝）
 - 签名方式：\`$signing\`（ad-hoc 自签名，不带证书、未公证）
 - runner 架构：\`${runner_arch:-未知}\`
 - Go：\`${go_version:-未知}\`
