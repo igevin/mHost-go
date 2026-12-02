@@ -362,11 +362,11 @@ scripts/publish-release.sh publish v0.1 --dry-run
 
 `publish` 需要 `GH_TOKEN` 或 `GITHUB_TOKEN`，并且是幂等的：Release 已存在时覆盖同名 asset，不会因为重跑工作流而失败。
 
-### tag 版本与应用包版本不是一回事
+### tag 版本必须等于应用包版本
 
 应用版本只有一个来源：仓库根目录的 `mygo.json` 的 `version`。它同时决定打包出来的 `CFBundleShortVersionString`、DMG 文件名与应用运行时显示的版本；Go 侧的常量在 `internal/app/version`，并有测试盯着它跟 `mygo.json` 不漂移。
 
-发版时用同一个版本号打 tag（如 `v0.1.0-alpha` 对应应用版本 `0.1.0-alpha`），这样 Release 标题、下载到的文件名、应用显示的版本三者完全一致。改版本要同时改 `mygo.json` 和 `internal/app/version` 的常量，测试会拦住只改一处的情况。
+发版时用同一个版本号打 tag（如 `v0.1.2` 对应应用版本 `0.1.2`），这样 Release 标题、下载到的文件名、应用显示的版本三者完全一致。**两者不一致会被发布脚本直接拒绝**（`scripts/publish-release.sh`），校验脚本也会先给一次警告。改版本要同时改 `mygo.json` 和 `internal/app/version` 的常量，测试会拦住只改一处的情况。
 
 ## PR 会自动跑什么
 
