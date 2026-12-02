@@ -54,6 +54,22 @@ case "$stable_note" in
   *) printf 'FAIL 正式版说明没提 ad-hoc：%s\n' "$stable_note"; failures=$((failures + 1)) ;;
 esac
 
+# 版本比较：决定补发旧 tag 时要不要抢 Latest 标记。
+check "v0.1.2 >= v0.1.1" "yes" \
+  "$(version_ge v0.1.2 v0.1.1 && echo yes || echo no)"
+check "v0.1.2 >= v0.1.2" "yes" \
+  "$(version_ge v0.1.2 v0.1.2 && echo yes || echo no)"
+check "v0.1.2 >= v0.2.0" "no" \
+  "$(version_ge v0.1.2 v0.2.0 && echo yes || echo no)"
+check "v0.1.10 >= v0.1.9" "yes" \
+  "$(version_ge v0.1.10 v0.1.9 && echo yes || echo no)"
+check "v0.1.2 >= v0.1.2-alpha" "yes" \
+  "$(version_ge v0.1.2 v0.1.2-alpha && echo yes || echo no)"
+check "v0.1.2-alpha >= v0.1.2" "no" \
+  "$(version_ge v0.1.2-alpha v0.1.2 && echo yes || echo no)"
+check "v1.0.0 >= v0.9.9" "yes" \
+  "$(version_ge v1.0.0 v0.9.9 && echo yes || echo no)"
+
 if [ "$failures" -ne 0 ]; then
   printf '%s 个检查失败\n' "$failures" >&2
   exit 1

@@ -329,7 +329,9 @@ git push origin v0.1
 
 产物直接挂在 tag 页面上（`https://github.com/igevin/mHost-go/releases/tag/v0.1.2` 的 Assets 区），下载者不用去 Actions 里翻 artifact。Release 是不是 prerelease **由 tag 决定**：tag 带预发布后缀（`v0.1.2-alpha`）就是预发布，页面明确写「预发布」，也不抢 Latest；纯数字版本（`v0.1.2`）是正式版，会被标成 Latest。
 
-tag 必须等于应用版本：打包校验脚本会拿 tag 去掉 `v` 前缀后与 `mygo.json` 的 `version` 比对，对不上直接拒绝发布。所以发版前要先改 `mygo.json` 和 `internal/app/version/version.go` 里的版本常量（两处必须一致，有测试盯着）。
+tag 必须等于应用版本：发布脚本（`scripts/publish-release.sh`）会比对 tag 去掉 `v` 前缀后的版本与 `mygo.json` 的 `version`，对不上直接拒绝发布（避免 Release 标题写 v0.1.3、下载的却是 0.1.2 的 DMG）。所以发版前要先改 `mygo.json` 和 `internal/app/version/version.go` 里的版本常量（两处必须一致，有测试盯着）。
+
+正式版（纯数字 tag）会抢 GitHub 的 Latest 标记，但补发旧 tag 不会：只有版本不低于当前 Latest 正式版时才拿 Latest。
 
 > 不用 draft 的原因：draft 的 Release 真实地址是 `.../releases/tag/untagged-<sha>`，而且**draft 的 asset 不出现在 tag 页面的 Assets 区**——那儿的计数只含 GitHub 自动生成的 Source code (zip/tar.gz)。用 draft 发布等于产物没挂到 tag 下，下载的人看到的只有源码。
 

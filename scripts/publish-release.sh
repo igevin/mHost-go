@@ -117,6 +117,43 @@ is_prerelease_tag() {
   esac
 }
 
+# 比较版本号：a >= b 返回 0。纯数字段逐段比；数字段全相同时，带预发布后缀
+# 的更小（v0.1.2-alpha < v0.1.2）。只比发布线用的简单版本号，不处理
+# build metadata（+xxx）。
+version_ge() {
+  local a="${1#v}" b="${2#v}"
+  local a_pre=0 b_pre=0
+  case "$a" in *-*) a_pre=1 ;; esac
+  case "$b" in *-*) b_pre=1 ;; esac
+  local a_core="${a%%-*}" b_core="${b%%-*}"
+  local old_ifs="$IFS"
+  IFS=.
+  # shellcheck disable=SC2206
+  local as=($a_core) bs=($b_core)
+  IFS="$old_ifs"
+  local count=${#as[@]}
+  [ "${#bs[@]}" -gt "$count" ] && count=${#bs[@]}
+  local i x y
+  for ((i = 0; i < count; i++)); do
+    x="${as[$i]:-0}"
+    y="${bs[$i]:-0}"
+    # 非数字段当 0 处理（防御输入）
+    case "$x" in ''|*[!0-9]*) x=0 ;; esac
+    case "$y" in ''|*[!0-9]*) y=0 ;; esac
+    if [ "$x" -gt "$y" ]; then
+      return 0
+    fi
+    if [ "$x" -lt "$y" ]; then
+      return 1
+    fi
+  done
+  # 数字段全相等：带预发布后缀的更小
+  if [ "$a_pre" -eq "$b_pre" ]; then
+    return 0
+  fi
+  [ "$a_pre" -lt "$b_pre" ]
+}
+
 # Release 说明末尾那段按 tag 性质给：预发布与正式版的措辞不能一样。正式版
 # 照样是 ad-hoc 未公证包，不能因为“不是预发布”就把这点藏起来。
 release_kind_note() {
@@ -259,9 +296,8 @@ shasum -a 256 -c SHA256SUMS
 - Go：\`${go_version:-未知}\`
 - MyGo：\`${mygo_version:-未知}\`
 
-> ${release_kind_note}
+${release_kind_note}
 EOF
-
   if [ "$dry_run" = true ]; then
     printf 'DRY RUN: 将准备以下 asset（不访问 GitHub）\n'
     printf '  %s\n' "$(basename "$dmg")" "mHost-go.app.zip" "SHA256SUMS" "build-metadata.txt"
@@ -378,6 +414,17 @@ cmd_publish() {
   dmg=$(resolve_artifact dmg)
   [ -n "$dmg" ] && [ -f "$dmg" ] || die "找不到 .dmg 安装镜像"
 
+  # tag 与应用包版本必须一致：Release 标题写 v0.1.3、下载下去的却是 0.1.2
+  # 的 DMG，下载者无从判断拿的是哪个版本。
+  #
+  # verify 脚本对这种不一致只给提示（历史上“发布线与应用版本是两套编号”），
+  # 真正拦住它的是发布这一步：到这里产物已经打完了，再发出去就是错的版本。
+  local app_version
+  app_version=$(read_meta app_version)
+  if [ -n "$app_version" ] && [ "${tag#v}" != "$app_version" ]; then
+    die "tag ${tag} 与应用包版本 ${app_version} 不一致，拒绝发布：请先把 mygo.json 与 internal/app/version 的版本改成 ${tag#v}"
+  fi
+
   local assets=("$dmg" "$output/mHost-go.app.zip" "$output/SHA256SUMS" "$output/build-metadata.txt")
   for asset in "${assets[@]}"; do
     [ -f "$asset" ] || die "缺少 asset $asset"
@@ -394,6 +441,15 @@ cmd_publish() {
   else
     prerelease_flag=false
     make_latest_flag=true
+    # 补发旧 tag 不能抢 Latest：手动触发的工作流能填任意已存在的 tag，
+    # 把 v0.1.2 补发一次就把 Latest 指针拉回旧版本，下载页默认给的就变旧了。
+    # 只有版本不低于当前 Latest 正式版时才抢。
+    local latest_tag
+    latest_tag=$(gh api "repos/{owner}/{repo}/releases/latest" --jq '.tag_name' 2>/dev/null || true)
+    if [ -n "$latest_tag" ] && ! version_ge "${tag#v}" "${latest_tag#v}"; then
+      make_latest_flag=false
+      printf '注意：%s 低于当前 Latest（%s），不抢 Latest 标记\n' "$tag" "$latest_tag"
+    fi
   fi
 
   if [ "$dry_run" = true ]; then
