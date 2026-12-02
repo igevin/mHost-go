@@ -169,17 +169,23 @@ func (m *Manager) start(ctx context.Context, force bool) error {
 	if err := m.store.Save(RecoveryRecord{Original: original, Owner: m.owner}); err != nil {
 		return fmt.Errorf("persist DNS recovery state: %w", err)
 	}
+
 	// 启动前先清掉上一轮留下的孤儿 proxy：它还占着 53 端口的话，新 proxy
 	// 起不来，用户看到的只是“端口被占用”。这一步不依赖恢复标记 —— 标记
 	// 可能在上一轮就清掉了，孤儿进程却还在。
+	//
+	// 清不掉不算致命：pid 文件里的 PID 可能已经被别的进程复用了，这时
+	// 每次都会报“不属于本应用”。此时继续往下走（新 proxy 若真起不来，
+	// 会明确报“端口被占用”），总比把 DNS 模式彻底堵死强。
 	if err := m.launcher.StopStale(ctx); err != nil {
-		return fmt.Errorf("clean up stale DNS proxy: %w", err)
+		m.report(fmt.Errorf("clean up stale DNS proxy: %w", err))
 	}
 	m.prepareProxyContext()
 	process, err := m.launcher.Start(ctx)
 	if err != nil {
 		staleErr := m.launcher.StopStale(ctx)
-		recoveryErr := m.restorePendingWithPolicyLocked(ctx, staleErr == nil, false)
+		// 恢复成功就清掉标记（恢复本身失败时它会保留标记）。
+		recoveryErr := m.restorePendingWithPolicyLocked(ctx, true, false)
 		return errors.Join(fmt.Errorf("start DNS proxy: %w", err), staleErr, recoveryErr)
 	}
 	m.mu.Lock()
@@ -191,7 +197,7 @@ func (m *Manager) start(ctx context.Context, force bool) error {
 		m.mu.Lock()
 		m.process = nil
 		m.mu.Unlock()
-		recoveryErr := m.restorePendingWithPolicyLocked(context.Background(), stopErr == nil, false)
+		recoveryErr := m.restorePendingWithPolicyLocked(context.Background(), true, false)
 		return errors.Join(fmt.Errorf("point system DNS at proxy: %w", err), stopErr, recoveryErr)
 	}
 	// 写完必须读回验证：networksetup 报成功不等于系统真的换了 DNS，
@@ -201,7 +207,7 @@ func (m *Manager) start(ctx context.Context, force bool) error {
 		m.mu.Lock()
 		m.process = nil
 		m.mu.Unlock()
-		recoveryErr := m.restorePendingWithPolicyLocked(context.Background(), stopErr == nil, false)
+		recoveryErr := m.restorePendingWithPolicyLocked(context.Background(), true, false)
 		return errors.Join(err, stopErr, recoveryErr)
 	}
 	go m.monitor(process)
@@ -497,7 +503,13 @@ func describeState(state DNSState) string {
 
 // defaultOwner 生成本实例的标识：进程 PID 加一个随机实例 ID。
 func defaultOwner() Owner {
-	return Owner{PID: os.Getpid(), Instance: newInstanceID()}
+	owner := Owner{PID: os.Getpid(), Instance: newInstanceID()}
+	// 应用自己的可执行路径：提权 proxy 要用它确认“这个 PID 确实还是那个
+	// 应用”—— PID 会被复用，只看存活会一直等着不恢复系统 DNS。
+	if path, err := os.Executable(); err == nil {
+		owner.Path = path
+	}
+	return owner
 }
 
 // newInstanceID 生成一个随机实例 ID。

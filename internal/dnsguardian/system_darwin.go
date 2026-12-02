@@ -55,6 +55,9 @@ func (s systemDNSImpl) Current(ctx context.Context, service string) (dnslifecycl
 
 // Restore 把系统 DNS 写回指定状态。
 func (s systemDNSImpl) Restore(ctx context.Context, state dnslifecycle.DNSState) error {
+	if err := dnslifecycle.ValidateDNSState(state); err != nil {
+		return fmt.Errorf("refuse to write an invalid DNS state: %w", err)
+	}
 	arguments := []string{"-setdnsservers", state.Service}
 	switch state.Kind {
 	case dnslifecycle.KindDHCPEmpty:

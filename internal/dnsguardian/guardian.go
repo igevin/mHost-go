@@ -75,8 +75,8 @@ func NewFromFile(
 	if err != nil {
 		return nil, err
 	}
-	if err := dnslifecycle.ValidateService(original.Service); err != nil {
-		return nil, fmt.Errorf("recovery record points at an unknown network service: %w", err)
+	if err := dnslifecycle.ValidateDNSState(original); err != nil {
+		return nil, fmt.Errorf("recovery record holds an invalid DNS state: %w", err)
 	}
 	system := systemDNS()
 	return &Guardian{

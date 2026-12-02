@@ -23,6 +23,9 @@ func writeReadyFile(path string, pid int) error {
 	return os.WriteFile(path, []byte(strconv.Itoa(pid)+"\n"), 0o644)
 }
 
+// guardianRetryInterval 是恢复失败后的重试间隔。
+const guardianRetryInterval = 10 * time.Second
+
 func main() {
 	listen := flag.String("listen", "127.0.0.1:53", "loopback DNS proxy listen address")
 	target := flag.String("target", "127.0.0.1:1053", "loopback DNS service address")
@@ -76,10 +79,23 @@ func main() {
 			os.Exit(1)
 		}
 		go func() {
-			if err := guardian.Run(ctx); err != nil && ctx.Err() == nil {
+			for {
+				err := guardian.Run(ctx)
+				if err == nil {
+					// 恢复成功（或本来就不需要恢复）：proxy 可以退出了。
+					cancel()
+					return
+				}
+				// 恢复失败：不能退出。app 已经死了，系统 DNS 还指着
+				// 127.0.0.1，唯一能救的 root 进程就是我自己 —— 留着继续
+				// 重试。
 				fmt.Fprintf(os.Stderr, "DNS guardian: %v\n", err)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(guardianRetryInterval):
+				}
 			}
-			cancel()
 		}()
 	}
 

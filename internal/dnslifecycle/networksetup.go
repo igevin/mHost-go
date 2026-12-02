@@ -206,6 +206,32 @@ func hardwarePortForDevice(output, device string) string {
 	return ""
 }
 
+// ValidateDNSState 检查一份系统 DNS 状态是否合法。
+//
+// 记录文件可能被篡改或损坏：把非法地址写进系统设置会让恢复直接失败，系
+// 统 DNS 就卡在 127.0.0.1。
+func ValidateDNSState(state DNSState) error {
+	if err := ValidateService(state.Service); err != nil {
+		return err
+	}
+	switch state.Kind {
+	case KindDHCPEmpty:
+		return nil
+	case KindManual:
+		if len(state.Servers) == 0 {
+			return fmt.Errorf("manual DNS state requires at least one server")
+		}
+		for _, server := range state.Servers {
+			if _, err := netip.ParseAddr(server); err != nil {
+				return fmt.Errorf("invalid DNS server %q: %w", server, err)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown DNS recovery kind %q", state.Kind)
+	}
+}
+
 // ValidateService 检查网络服务名是否在允许列表里。
 //
 // 记录文件可能被篡改或损坏：把 DNS 写到任意网络服务、写入非法地址都可能

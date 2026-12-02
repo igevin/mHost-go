@@ -102,6 +102,9 @@ func (l *OSProxyLauncher) StopStale(ctx context.Context) error {
 	}
 	// 校验完整路径，不只是文件名：同名文件不能冒充本应用的 proxy。
 	if !sameExecutable(string(output), l.proxyPath) {
+		// pid 文件是陈旧垃圾（PID 被别的进程复用了）：清掉它，否则每次
+		// 启动都会卡在这里，用户再也开不了 DNS 模式。
+		l.cleanup()
 		return fmt.Errorf("pid %d belongs to %q, not %q", pid, strings.TrimSpace(string(output)), l.proxyPath)
 	}
 	process := &OSProxyProcess{pid: pid, launcher: l}

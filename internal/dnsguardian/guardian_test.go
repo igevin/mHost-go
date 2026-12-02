@@ -331,3 +331,16 @@ func TestNewFromFileRejectsMissingRecord(t *testing.T) {
 		t.Fatal("expected a missing recovery record to be rejected")
 	}
 }
+
+func TestNewFromFileRejectsInvalidDNSServer(t *testing.T) {
+	// 记录被损坏：非法地址不能写进系统设置（否则恢复直接失败，系统 DNS
+	// 就卡在 127.0.0.1）。
+	recordPath := filepath.Join(t.TempDir(), "original-dns.json")
+	writeRecord(t, recordPath, dnslifecycle.RecoveryRecord{
+		Original: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"not-an-ip"}},
+		Owner:    dnslifecycle.Owner{PID: 4242, Instance: "mine"},
+	})
+	if _, err := NewFromFile(context.Background(), 4242, "mine", "", recordPath); err == nil {
+		t.Fatal("expected an invalid DNS server to be rejected")
+	}
+}

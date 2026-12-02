@@ -192,3 +192,36 @@ type contextLauncher struct {
 func (l *contextLauncher) SetProxyContext(proxyContext ProxyContext) {
 	l.context = proxyContext
 }
+
+func TestManager_StartContinuesWhenStaleCleanupFails(t *testing.T) {
+	// 清孤儿 proxy 失败（pid 文件里的 PID 已被别的进程复用）不能把 DNS
+	// 模式彻底堵死：继续往下走。
+	dns := &fakeDNS{capture: originalDNS, current: originalDNS}
+	launcher := &fakeLauncher{stopStaleErr: errors.New("pid 4242 belongs to another program")}
+	manager, store := newTestManager(t, dns, launcher)
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	if !manager.Running() {
+		t.Fatal("manager should be running")
+	}
+	pending, err := store.Pending()
+	if err != nil || !pending {
+		t.Fatalf("pending = %v, err = %v", pending, err)
+	}
+}
+
+func TestManager_StartFailureClearsTheRecordItJustWrote(t *testing.T) {
+	// 启动失败时不能留下恢复记录：系统 DNS 根本没被改过，下次启动却要
+	// 为它再弹一次管理员密码框。
+	dns := &fakeDNS{capture: originalDNS, current: originalDNS}
+	launcher := &fakeLauncher{startErr: errors.New("authorization failed")}
+	manager, store := newTestManager(t, dns, launcher)
+	if err := manager.Start(context.Background()); err == nil {
+		t.Fatal("expected start error")
+	}
+	pending, err := store.Pending()
+	if err != nil || pending {
+		t.Fatalf("pending = %v, err = %v", pending, err)
+	}
+}
