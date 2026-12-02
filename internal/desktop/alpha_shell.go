@@ -47,6 +47,8 @@ type AlphaModel struct {
 	quitPromptDNS   int
 	// onSafeToQuit 是 App 注入的“可以安全退出了”回调。
 	onSafeToQuit func()
+	// dnsCancel 取消 DNS 侧的后台任务（规则监视、状态轮询）。
+	dnsCancel context.CancelFunc
 	// problem 是壳层自己的问题横幅：跨页可见。只写在某一页的横幅里，
 	// 用户停在别的页面时看到的就是“按了没反应”。
 	problem     *app.UIError
@@ -146,9 +148,17 @@ func (m *AlphaModel) startDNS() {
 	}
 	if m.Boot != nil && m.Boot.DNSRules != nil {
 		// 规则文件被外部改过时也要跟着变：轮询文件指纹。
+		//
+		// 回调在工作线程上跑：问题要经 dispatch 回到界面线程再写，不能
+		// 直接改界面状态。ctx 随模型关闭取消，否则这个 goroutine 会在
+		// 应用退出后一直轮询。
+		ctx, cancel := context.WithCancel(context.Background())
+		m.dnsCancel = cancel
 		go func() {
-			_ = m.Boot.DNSRules.Watch(context.Background(), dnsRulesWatchInterval, func(err error) {
-				m.DNS.Problem = classifyUIError("reload_dns_rules", err)
+			_ = m.Boot.DNSRules.Watch(ctx, dnsRulesWatchInterval, func(err error) {
+				m.DNS.Dispatch(func() {
+					m.DNS.Problem = classifyUIError("reload_dns_rules", err)
+				})
 			})
 		}()
 	}
@@ -886,6 +896,9 @@ func (m *AlphaModel) CancelQuit() {
 }
 func (m *AlphaModel) Close() error {
 	m.closed.Store(true)
+	if m.dnsCancel != nil {
+		m.dnsCancel()
+	}
 	if m.DNS != nil {
 		_ = m.DNS.Close()
 	}
@@ -919,4 +932,16 @@ func (m *AlphaModel) gateSafeQuit() {
 	}
 	m.quitNow()
 }
-func (m *AlphaModel) SetProblem(p *app.UIError) { m.Hosts.SetProblem(p) }
+
+// SetProblem 设置问题提示。
+//
+// 壳层横幅跨页可见：DNS 模式的问题如果只显示在 DNS 页，用户停在 Hosts
+// 页时看到的就是“出了事但没有任何提示”。
+func (m *AlphaModel) SetProblem(p *app.UIError) {
+	m.Hosts.SetProblem(p)
+	if p == nil {
+		m.problem = nil
+		return
+	}
+	m.problem = p
+}

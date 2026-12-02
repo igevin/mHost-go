@@ -43,6 +43,7 @@ func snapshotFrom(status dnsruntime.Status) dnsstatus.Snapshot {
 		LocalServers:    status.LocalServers,
 		Encrypted:       status.Encrypted.Enabled,
 		PendingRecovery: status.PendingRecovery,
+		ManualRecovery:  status.ManualRecovery,
 	}
 }
 

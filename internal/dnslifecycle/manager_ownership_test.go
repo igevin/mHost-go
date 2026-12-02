@@ -264,3 +264,46 @@ func TestManager_RecoverForceRunsWhileASessionIsRunning(t *testing.T) {
 	}
 	_ = store
 }
+
+// activeServiceDNS 是能说出活动网络服务的假系统 DNS。
+type activeServiceDNS struct {
+	*fakeDNS
+	active string
+}
+
+func (f *activeServiceDNS) ActiveService(context.Context) (string, error) {
+	return f.active, nil
+}
+
+func TestManager_RestoreAlsoReleasesTheActiveServiceAfterANetworkChange(t *testing.T) {
+	// 用户在接管期间换了网络（Wi-Fi → 以太网）：记录里的服务已经不是
+	// 活动的那个。只恢复它的话，当前活动服务仍然指着 127.0.0.1 ——
+	// 用户没有解析能力，而且 marker 被清掉后下次启动也不会再恢复。
+	store := NewFileStore(t.TempDir())
+	dns := &activeServiceDNS{
+		fakeDNS: &fakeDNS{
+			current: DNSState{Service: "Ethernet", Kind: KindManual, Servers: []string{"127.0.0.1"}},
+			capture: DNSState{Service: "Wi-Fi", Kind: KindManual, Servers: []string{"1.1.1.1"}},
+		},
+		active: "Ethernet",
+	}
+	manager := NewManager(store, dns, &fakeLauncher{})
+	if err := store.Save(RecoveryRecord{
+		Original: DNSState{Service: "Wi-Fi", Kind: KindManual, Servers: []string{"1.1.1.1"}},
+		Owner:    Owner{PID: 4242, Instance: "gone"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover(): %v", err)
+	}
+	var released bool
+	for _, call := range dns.setCalls {
+		if call.Service == "Ethernet" && call.Kind == KindDHCPEmpty {
+			released = true
+		}
+	}
+	if !released {
+		t.Fatalf("the active service was not released: %+v", dns.setCalls)
+	}
+}

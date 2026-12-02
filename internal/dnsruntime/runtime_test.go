@@ -13,9 +13,9 @@ import (
 
 // stubSystemDNS 是一份可编程的系统 DNS。
 type stubSystemDNS struct {
+	setErr  error
 	current dnslifecycle.DNSState
 	capture dnslifecycle.DNSState
-	setErr  error
 }
 
 func (s *stubSystemDNS) Capture(context.Context) (dnslifecycle.DNSState, error) {
@@ -433,4 +433,79 @@ func TestRuntime_ReportsProxyDeathAndRestoresDNS(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("system DNS was not restored: %+v", system.current)
+}
+
+func TestRuntimeKeepsRulesChangedWhileTheModeIsOff(t *testing.T) {
+	// DNS 模式没开的时候用户也可能改 Profile：那次重载不能被丢掉，
+	// 否则下一次开启用的还是启动时的旧规则（用户改了规则却不生效）。
+	system := &stubSystemDNS{
+		capture: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}},
+		current: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}},
+	}
+	runtime, err := New(Options{
+		Store:          dnslifecycle.NewFileStore(t.TempDir()),
+		SystemDNS:      system,
+		Launcher:       &stubLauncher{},
+		UpstreamSource: &stubUpstreamSource{},
+		LocalAddresses: func() ([]netip.Addr, error) { return nil, nil },
+		ServerListen:   "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	updated := dnsrule.NewRuleSet("v2", []dnsrule.Rule{{
+		ID:      "r2",
+		Pattern: dnsrule.Pattern{Kind: dnsrule.KindExact, Domain: "later.test"},
+		IP:      netip.MustParseAddr("192.0.2.54"),
+	}})
+	runtime.SetRules(updated)
+
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	defer func() { _ = runtime.Stop(context.Background()) }()
+	rules := runtime.Rules()
+	if rules == nil {
+		t.Fatal("the runtime has no rules")
+	}
+	if len(rules.Rules()) != 1 || rules.Rules()[0].Pattern.Domain != "later.test" {
+		t.Fatalf("the runtime kept the old rules: %+v", rules.Rules())
+	}
+}
+
+func TestRuntimeReportsManualRecovery(t *testing.T) {
+	// 恢复失败时要记住：那种情况下系统 DNS 可能还指着 127.0.0.1，界面
+	// 必须把它显示出来（用户可能已经上不了网）。
+	store := dnslifecycle.NewFileStore(t.TempDir())
+	if err := store.Save(dnslifecycle.RecoveryRecord{
+		Original: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}},
+		Owner:    dnslifecycle.Owner{PID: 4242, Instance: "gone"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	system := &stubSystemDNS{
+		capture: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}},
+		current: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}},
+		setErr:  errors.New("networksetup is not available"),
+	}
+	runtime, err := New(Options{
+		Store:          store,
+		SystemDNS:      system,
+		Launcher:       &stubLauncher{},
+		UpstreamSource: &stubUpstreamSource{},
+		LocalAddresses: func() ([]netip.Addr, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	if err := runtime.RecoverLeftovers(context.Background()); err == nil {
+		t.Fatal("expected the recovery to fail")
+	}
+	status, err := runtime.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status(): %v", err)
+	}
+	if !status.ManualRecovery {
+		t.Fatal("the manual recovery flag was not set")
+	}
 }

@@ -470,6 +470,18 @@ func (m *Manager) restorePendingWithPolicyLocked(ctx context.Context, clear bool
 			manualRecoveryHint,
 		)
 	}
+	// 用户可能在接管期间换了网络：记录里的服务已经不是活动的那个。只
+	// 恢复它的话，当前活动服务仍然指着 127.0.0.1 —— 用户没有解析能力，
+	// 而且 marker 被清掉之后下次启动也不会再恢复。
+	//
+	// 这里把活动服务清成 DHCP：让系统自己拿 DNS，比写回旧网络的手动
+	// DNS 更安全（旧地址在新网络上根本用不了）。
+	//
+	// 放在验证之后：验证读的是“这个服务现在的 DNS”，先把活动服务换掉
+	// 会让验证读到别的服务的状态。
+	if err := m.releaseActiveService(ctx, original.Service); err != nil {
+		return fmt.Errorf("%w: restore the active network service: %v (%s)", ErrManualRecoveryRequired, err, manualRecoveryHint)
+	}
 	// 恢复后的状态就是“上次看到的系统 DNS”，记下来，下次启动才知道
 	// 用户有没有手动改过。
 	//
@@ -484,6 +496,27 @@ func (m *Manager) restorePendingWithPolicyLocked(ctx context.Context, clear bool
 		}
 	}
 	return nil
+}
+
+// ActiveServiceProvider 可选：能说出当前活动网络服务的系统 DNS 实现。
+type ActiveServiceProvider interface {
+	ActiveService(context.Context) (string, error)
+}
+
+// releaseActiveService 在活动服务与记录里的服务不一致时，把活动服务
+// 的 DNS 清成 DHCP。
+//
+// 一致时什么都不做（正常情况）。
+func (m *Manager) releaseActiveService(ctx context.Context, restoredService string) error {
+	provider, ok := m.dns.(ActiveServiceProvider)
+	if !ok {
+		return nil
+	}
+	active, err := provider.ActiveService(ctx)
+	if err != nil || active == "" || active == restoredService {
+		return nil
+	}
+	return m.dns.Set(ctx, DNSState{Service: active, Kind: KindDHCPEmpty})
 }
 
 func (m *Manager) report(err error) {

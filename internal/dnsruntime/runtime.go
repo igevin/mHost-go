@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/igevin/mHost-go/internal/dnslifecycle"
@@ -75,6 +76,14 @@ type Runtime struct {
 	mu     sync.Mutex
 	server *dnsserver.Server
 	closed bool
+	// rules 是最新的规则集。
+	//
+	// 规则在 DNS 模式未开启时也会变（用户编辑 Profile）：那次重载不能
+	// 被丢掉，否则下一次开启用的还是启动时的旧规则。
+	rules *dnsrule.RuleSet
+	// manualRecovery 表示上一次恢复失败、需要用户手工把系统 DNS 改回
+	// 去。界面要把它显示出来：那种情况下用户可能已经上不了网。
+	manualRecovery atomic.Bool
 
 	shutdownOnce sync.Once
 	shutdownErr  error
@@ -108,7 +117,7 @@ func New(options Options) (*Runtime, error) {
 		interval = defaultUpstreamInterval
 	}
 
-	runtime := &Runtime{options: options}
+	runtime := &Runtime{options: options, rules: options.Rules}
 	runtime.manager = dnslifecycle.NewManager(options.Store, options.SystemDNS, options.Launcher, options.ManagerOptions...)
 	runtime.resolver = dnsupstream.NewResolver(dnsupstream.Options{
 		Source:         options.UpstreamSource,
@@ -127,9 +136,17 @@ func New(options Options) (*Runtime, error) {
 // 任何一步失败都要把已经起来的部分收回去：接管失败时本地 server 会关掉，
 // 系统 DNS 由 dnslifecycle 负责恢复。
 func (r *Runtime) Start(ctx context.Context) error {
+	// 用最新的规则集启动：DNS 模式没开的时候用户也可能改过 Profile，
+	// 那次重载不能被丢掉。
+	r.mu.Lock()
+	rules := r.rules
+	r.mu.Unlock()
+	if rules == nil {
+		rules = r.options.Rules
+	}
 	server, err := dnsserver.Start(dnsserver.Options{
 		Listen: r.options.ServerListen,
-		Rules:  r.options.Rules,
+		Rules:  rules,
 	})
 	if err != nil {
 		return fmt.Errorf("start local DNS server: %w", err)
@@ -154,6 +171,19 @@ func (r *Runtime) Start(ctx context.Context) error {
 	return nil
 }
 
+// RecoverLeftovers 收拾上一轮留下的残留接管。
+//
+// 恢复失败（尤其是 ErrManualRecoveryRequired）时要记住：那种情况下系统
+// DNS 可能还指着 127.0.0.1，界面必须把它显示出来。
+func (r *Runtime) RecoverLeftovers(ctx context.Context) error {
+	err := r.manager.Recover(ctx)
+	r.manualRecovery.Store(errors.Is(err, dnslifecycle.ErrManualRecoveryRequired))
+	return err
+}
+
+// ManualRecovery 报告是否需要用户手工恢复系统 DNS。
+func (r *Runtime) ManualRecovery() bool { return r.manualRecovery.Load() }
+
 // Shutdown 是退出清理入口：停 proxy、恢复系统 DNS、关掉本地 DNS server。
 //
 // 幂等：多个退出入口（Tray Quit、Cmd-Q、信号、登出）都会调它，只能执行
@@ -173,13 +203,16 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 //
 // 恢复失败时记录会留着（下次启动还能再试），错误里带着需要用户手动处理
 // 的提示。
-func (r *Runtime) RecoverLeftovers(ctx context.Context) error {
-	return r.manager.Recover(ctx)
-}
-
 // Stop 恢复系统 DNS 并关掉本地 DNS server。
 func (r *Runtime) Stop(ctx context.Context) error {
 	managerErr := r.manager.Stop(ctx)
+	// 恢复失败（尤其是 ErrManualRecoveryRequired）时要记住：那种情况下
+	// 系统 DNS 可能还指着 127.0.0.1，界面必须把它显示出来。
+	if errors.Is(managerErr, dnslifecycle.ErrManualRecoveryRequired) {
+		r.manualRecovery.Store(true)
+	} else if managerErr == nil {
+		r.manualRecovery.Store(false)
+	}
 	r.mu.Lock()
 	server := r.server
 	r.server = nil
@@ -245,6 +278,16 @@ type Status struct {
 	Encrypted dnslifecycle.EncryptedDNSState
 	// PendingRecovery 表示还有恢复记录没收干净。
 	PendingRecovery bool
+	// ManualRecovery 表示上一次恢复失败，系统 DNS 可能还指着 127.0.0.1，
+	// 需要用户手工改回去。
+	ManualRecovery bool
+}
+
+// Rules 返回当前的规则集。
+func (r *Runtime) Rules() *dnsrule.RuleSet {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.rules
 }
 
 // SetRules 换掉规则集（热加载用）。
@@ -252,9 +295,11 @@ type Status struct {
 // 规则版本变了，引擎会把缓存整块作废 —— 规则优先于缓存。
 func (r *Runtime) SetRules(rules *dnsrule.RuleSet) {
 	r.mu.Lock()
+	r.rules = rules
 	server := r.server
 	r.mu.Unlock()
 	if server == nil {
+		// server 还没起：规则存着，下次 Start 用它。
 		return
 	}
 	server.Engine().SetRules(rules)
@@ -278,6 +323,7 @@ func (r *Runtime) Status(ctx context.Context) (Status, error) {
 		return status, err
 	}
 	status.PendingRecovery = pending
+	status.ManualRecovery = r.manualRecovery.Load()
 
 	if record, err := r.options.Store.Load(); err == nil && record.Original.Service != "" {
 		status.Service = record.Original.Service

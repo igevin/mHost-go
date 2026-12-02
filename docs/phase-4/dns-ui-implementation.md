@@ -94,6 +94,7 @@ DNS Profile 落在 `profiles/dns/` 不是实现细节，而是前提：`dnsreloa
 | 状态 | 什么时候 | 用户看到什么 |
 | --- | --- | --- |
 | `needs_manual_recovery` | 上次恢复失败 | 系统 DNS 可能还指着 127.0.0.1，请手工改回或重启应用 |
+
 | `leftover` | 应用崩了，留下没收干净的接管 | 系统 DNS 还指着本地解析器，提供恢复入口 |
 | `proxy_gone` | proxy 进程不在了 | 规则已经不生效，提供恢复入口 |
 | `mismatch` | 系统 DNS 被用户改掉了 | 与系统不一致，提供恢复入口 |
@@ -103,6 +104,11 @@ DNS Profile 落在 `profiles/dns/` 不是实现细节，而是前提：`dnsreloa
 判定输入来自 `dnsruntime.Runtime.Status()`：应用以为的状态（`Running`）、
 proxy 是不是还活着、系统当前实际用的 DNS、有没有没收干净的恢复记录、
 系统加密 DNS 的状态。
+
+**恢复失败要看得见**：`ErrManualRecoveryRequired` 会被记下来（`Runtime` 的
+`manualRecovery` 标记），状态卡据此显示「系统 DNS 可能还指着 127.0.0.1」，
+并给出明确的手工恢复指引。启动恢复的错误也呈现在壳层横幅上 —— 任何页面
+都看得见（那种情况下用户可能已经上不了网）。
 
 **加密 DNS**：系统自带 DoH 开着时，系统的解析请求可能直接走 DoH，不经过
 本机的 127.0.0.1 proxy —— 那些域名就不受 DNS 规则管。状态卡会明确提示。
@@ -117,6 +123,8 @@ DNS 还回去，不用用户自己去翻网络设置。
 - **规则热加载**：UI 保存 Profile 后立刻 `dnsreload.Controller.Reload()`；
   规则文件被外部改过时靠轮询指纹发现。两条路最后汇到同一件事：换规则集，
   版本变了缓存整块作废。
+  DNS 模式**没开**时也要留住新规则 —— 否则用户改了 Profile、下次开启时
+  用的还是启动时的旧规则（改了规则却不生效）。
 - **启动恢复**：`AlphaModel` 实现 `desktop.StartupRecoverer`，启动时收拾
   上一轮的残留接管。恢复没跑完之前不提供「开启 DNS 模式」的入口 ——
   否则恢复流程会把刚接管的系统 DNS 撤掉，界面却显示运行中。
