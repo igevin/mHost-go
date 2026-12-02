@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"strings"
 	"time"
+
+	"github.com/igevin/mHost-go/internal/elevate"
 )
 
 type CommandRunner interface {
@@ -54,8 +56,6 @@ func (n *NetworkSetup) Capture(ctx context.Context) (DNSState, error) {
 }
 
 func (n *NetworkSetup) Set(ctx context.Context, state DNSState) error {
-	ctx, cancel := n.withTimeout(ctx)
-	defer cancel()
 	if err := validateService(state.Service); err != nil {
 		return err
 	}
@@ -80,8 +80,20 @@ func (n *NetworkSetup) Set(ctx context.Context, state DNSState) error {
 		return fmt.Errorf("networksetup is only supported on macOS")
 	}
 	script := administratorScript(shellCommand("networksetup", arguments...))
-	if _, err := n.runner.Run(ctx, "/usr/bin/osascript", "-e", script); err != nil {
-		return fmt.Errorf("privileged networksetup %s: %w", arguments[0], err)
+	// 提权调用不套短超时：osascript 会阻塞等用户在密码框里输密码，短
+	// deadline 会把“人类输密码”的时间算进去，用户超过 15 秒就被杀掉，
+	// 看到的只是超时。给一个宽松的上限兜底（授权框一直没人管时不要
+	// 永远卡住），边界仍然以调用方的 ctx 为准。
+	privilegedCtx, cancel := context.WithTimeout(ctx, n.privilegedTimeout())
+	defer cancel()
+	output, err := n.runner.Run(privilegedCtx, "/usr/bin/osascript", "-e", script)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// 超时/取消要保留上下文错误，调用方靠它判断是不是自己放弃的。
+			return fmt.Errorf("privileged networksetup %s: %w", arguments[0], ctxErr)
+		}
+		// 用户取消与授权失败要分开报：取消时系统 DNS 没被改动。
+		return fmt.Errorf("privileged networksetup %s: %w", arguments[0], elevate.Classify(err, output))
 	}
 	return nil
 }
@@ -103,12 +115,19 @@ func (n *NetworkSetup) Current(ctx context.Context, service string) (DNSState, e
 }
 
 func (n *NetworkSetup) activeService(ctx context.Context) (string, error) {
+	_, service, err := n.activeDevice(ctx)
+	return service, err
+}
+
+// activeDevice 返回默认路由所在的设备名（en0 这样的）与它对应的网络
+// 服务名（Wi-Fi 这样的）。
+func (n *NetworkSetup) activeDevice(ctx context.Context) (string, string, error) {
 	if n.runner == nil {
-		return "", fmt.Errorf("networksetup is only supported on macOS")
+		return "", "", fmt.Errorf("networksetup is only supported on macOS")
 	}
 	route, err := n.runner.Run(ctx, "route", "-n", "get", "default")
 	if err != nil {
-		return "", fmt.Errorf("detect default route: %w", err)
+		return "", "", fmt.Errorf("detect default route: %w", err)
 	}
 	device := ""
 	for _, line := range strings.Split(string(route), "\n") {
@@ -117,17 +136,17 @@ func (n *NetworkSetup) activeService(ctx context.Context) (string, error) {
 		}
 	}
 	if device == "" {
-		return "", fmt.Errorf("default route has no interface")
+		return "", "", fmt.Errorf("default route has no interface")
 	}
 	ports, err := n.runner.Run(ctx, "networksetup", "-listallhardwareports")
 	if err != nil {
-		return "", fmt.Errorf("list hardware ports: %w", err)
+		return "", "", fmt.Errorf("list hardware ports: %w", err)
 	}
 	service := hardwarePortForDevice(string(ports), device)
 	if err := validateService(service); err != nil {
-		return "", fmt.Errorf("active device %q: %w", device, err)
+		return "", "", fmt.Errorf("active device %q: %w", device, err)
 	}
-	return service, nil
+	return device, service, nil
 }
 
 func (n *NetworkSetup) readServers(ctx context.Context, service string) ([]string, error) {
@@ -154,6 +173,14 @@ func (n *NetworkSetup) readServers(ctx context.Context, service string) ([]strin
 		servers = append(servers, server)
 	}
 	return servers, nil
+}
+
+// privilegedTimeout 是提权调用的宽松上限。
+//
+// 授权框要留够时间让人输密码，所以给 5 分钟；但不能没有上限：调用方传了
+// context.Background() 时，授权框被忽略会让调用永远卡住。
+func (n *NetworkSetup) privilegedTimeout() time.Duration {
+	return 5 * time.Minute
 }
 
 func (n *NetworkSetup) withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {

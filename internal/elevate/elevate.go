@@ -62,6 +62,36 @@ func InstallScript(src, target string, mode fs.FileMode) string {
 		"end timeout"
 }
 
+// Script 构造一次提权执行的 AppleScript。
+//
+// 整体包在 `with timeout of 0 seconds` 中：AppleScript 对 do shell script
+// 默认 120 秒超时，会覆盖用户在密码框的输入过程。
+func Script(command string) string {
+	return "with timeout of 0 seconds\n" +
+		`do shell script "` + applescriptEscape(command) + `" with administrator privileges` + "\n" +
+		"end timeout"
+}
+
+// Classify 把提权执行的失败分类：
+// 成功 → nil；用户取消 → %w 包装的 ErrCanceled；密码错误/授权失败 →
+// %w 包装的 ErrAuthFailed；其余 → 含输出的普通错误。
+//
+// DNS 接管路径也要区分这两种情况：用户取消时系统 DNS 没被改动，可以
+// 直接重试；授权失败则要提示密码错误。
+func Classify(err error, output []byte) error {
+	if err == nil {
+		return nil
+	}
+	text := string(output)
+	switch {
+	case strings.Contains(text, "User canceled") || strings.Contains(text, "errAEUserCanceledNumber"):
+		return fmt.Errorf("%w: %v", ErrCanceled, err)
+	case strings.Contains(text, "-60005") || strings.Contains(text, "authorization failed"):
+		return fmt.Errorf("%w: %v", ErrAuthFailed, err)
+	}
+	return fmt.Errorf("privileged command failed: %v: %s", err, strings.TrimSpace(text))
+}
+
 // InstallWith 用给定执行器运行提权安装，并把结果分类：
 // 成功 → nil；用户取消 → %w 包装的 ErrCanceled；密码错误/授权失败 →
 // %w 包装的 ErrAuthFailed；其余 → 含输出的普通错误。
@@ -70,14 +100,7 @@ func InstallWith(runner Runner, src, target string, mode fs.FileMode) error {
 	if err == nil {
 		return nil
 	}
-	text := string(out)
-	switch {
-	case strings.Contains(text, "User canceled") || strings.Contains(text, "errAEUserCanceledNumber"):
-		return fmt.Errorf("%w: %v", ErrCanceled, err)
-	case strings.Contains(text, "-60005") || strings.Contains(text, "authorization failed"):
-		return fmt.Errorf("%w: %v", ErrAuthFailed, err)
-	}
-	return fmt.Errorf("privileged install failed: %v: %s", err, strings.TrimSpace(text))
+	return Classify(err, out)
 }
 
 // shellQuote 按 POSIX shell 单引号惯例包裹路径。

@@ -9,11 +9,12 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/igevin/mHost-go/internal/elevate"
 )
 
 func (l *OSProxyLauncher) Start(ctx context.Context) (ProxyProcess, error) {
@@ -33,9 +34,17 @@ func (l *OSProxyLauncher) Start(ctx context.Context) (ProxyProcess, error) {
 		}
 	}
 	script := administratorScript(proxyCommand(l.proxyPath, l.runtimeDir))
-	output, err := exec.CommandContext(ctx, "/usr/bin/osascript", "-e", script).CombinedOutput()
+	// 授权框要留够时间让人输密码，所以给宽松的上限；调用方的 ctx 仍然
+	// 优先。跟 networksetup 的写操作保持同一套策略。
+	privilegedCtx, cancel := context.WithTimeout(ctx, privilegedTimeout)
+	defer cancel()
+	output, err := exec.CommandContext(privilegedCtx, "/usr/bin/osascript", "-e", script).CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("authorize DNS proxy: %w: %s", err, output)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("authorize DNS proxy: %w", ctxErr)
+		}
+		// 用户取消与授权失败要分开报：前者系统 DNS 没被动过，可以直接重试。
+		return nil, fmt.Errorf("authorize DNS proxy: %w", elevate.Classify(err, output))
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(output)))
 	if err != nil || pid <= 0 {
@@ -49,6 +58,21 @@ func (l *OSProxyLauncher) Start(ctx context.Context) (ProxyProcess, error) {
 		return nil, err
 	}
 	return process, nil
+}
+
+// OwnedByApp 判断 pid 是不是本应用的提权 proxy。
+//
+// PID 会被复用：owner 进程退了之后，PID 可能归了别的程序。只看“PID 还
+// 活着”会把不相干的进程当成另一个实例，既接管不了也恢复不了。
+func (l *OSProxyLauncher) OwnedByApp(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	output, err := exec.Command("/bin/ps", "-p", strconv.Itoa(pid), "-o", "comm=").CombinedOutput()
+	if err != nil {
+		return false
+	}
+	return sameExecutable(string(output), l.proxyPath)
 }
 
 func (l *OSProxyLauncher) StopStale(ctx context.Context) error {
@@ -67,12 +91,13 @@ func (l *OSProxyLauncher) StopStale(ctx context.Context) error {
 		l.cleanup()
 		return nil
 	}
-	output, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "comm=").CombinedOutput()
+	output, err := exec.CommandContext(ctx, "/bin/ps", "-p", strconv.Itoa(pid), "-o", "comm=").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("inspect stale proxy: %w: %s", err, output)
 	}
-	if filepath.Base(strings.TrimSpace(string(output))) != "mhost-dns-proxy" {
-		return fmt.Errorf("pid %d belongs to %q, not mhost-dns-proxy", pid, strings.TrimSpace(string(output)))
+	// 校验完整路径，不只是文件名：同名文件不能冒充本应用的 proxy。
+	if !sameExecutable(string(output), l.proxyPath) {
+		return fmt.Errorf("pid %d belongs to %q, not %q", pid, strings.TrimSpace(string(output)), l.proxyPath)
 	}
 	process := &OSProxyProcess{pid: pid, launcher: l}
 	return process.Stop(ctx)
@@ -92,7 +117,7 @@ func (p *OSProxyProcess) waitReady(ctx context.Context) error {
 			return nil
 		}
 		if !processExists(p.pid) {
-			return fmt.Errorf("DNS proxy exited before readiness; inspect %s", p.launcher.path(proxyLogFile))
+			return fmt.Errorf("DNS proxy exited before readiness: %s", p.launcher.logTail())
 		}
 		select {
 		case <-ctx.Done():
@@ -136,11 +161,27 @@ func (p *OSProxyProcess) Stop(ctx context.Context) error {
 
 func (p *OSProxyProcess) signal(ctx context.Context, signal string) error {
 	command := fmt.Sprintf("/bin/kill -%s %d", signal, p.pid)
-	output, err := exec.CommandContext(ctx, "/usr/bin/osascript", "-e", administratorScript(command)).CombinedOutput()
+	privilegedCtx, cancel := context.WithTimeout(ctx, privilegedTimeout)
+	defer cancel()
+	output, err := exec.CommandContext(privilegedCtx, "/usr/bin/osascript", "-e", administratorScript(command)).CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("authorize proxy signal: %w: %s", err, output)
+		return fmt.Errorf("authorize proxy signal: %w", elevate.Classify(err, output))
 	}
 	return nil
+}
+
+// logTail 读 proxy 日志的末尾，用来解释“它为什么没起来”。
+func (l *OSProxyLauncher) logTail() string {
+	data, err := os.ReadFile(l.path(proxyLogFile))
+	if err != nil {
+		return fmt.Sprintf("(no log at %s)", l.path(proxyLogFile))
+	}
+	const limit = 512
+	text := strings.TrimSpace(string(data))
+	if len(text) > limit {
+		text = "..." + text[len(text)-limit:]
+	}
+	return text
 }
 
 func (l *OSProxyLauncher) cleanup() {

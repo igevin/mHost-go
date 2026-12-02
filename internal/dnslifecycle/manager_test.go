@@ -26,6 +26,7 @@ type fakeDNS struct {
 	setCalls   []DNSState
 	setStarted chan struct{}
 	setBlock   chan struct{}
+	ignoreSets bool
 }
 
 func (f *fakeDNS) Capture(context.Context) (DNSState, error) {
@@ -44,6 +45,10 @@ func (f *fakeDNS) Set(_ context.Context, state DNSState) error {
 	f.setCalls = append(f.setCalls, cloneState(state))
 	if f.setErr != nil && len(state.Servers) == 1 && state.Servers[0] == "127.0.0.1" {
 		return f.setErr
+	}
+	if f.ignoreSets {
+		// 模拟“命令报成功但系统没真的换 DNS”。
+		return nil
 	}
 	f.current = cloneState(state)
 	return nil
@@ -270,7 +275,7 @@ func TestManager_RunningDoesNotBlockDuringUnexpectedRecovery(t *testing.T) {
 		setBlock:   make(chan struct{}),
 	}
 	launcher := &fakeLauncher{}
-	manager, _ := newTestManager(t, dns, launcher)
+	manager, store := newTestManager(t, dns, launcher)
 	if err := manager.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -292,13 +297,19 @@ func TestManager_RunningDoesNotBlockDuringUnexpectedRecovery(t *testing.T) {
 		t.Fatal("Running blocked behind DNS recovery")
 	}
 	unblockRecovery()
+	// 等恢复真正做完再收尾：恢复流程会写恢复记录，测试目录被提前清掉会
+	// 留下“目录非空”的报错。
+	waitFor(t, func() bool {
+		pending, err := store.Pending()
+		return err == nil && !pending
+	})
 }
 
 func TestManager_RecoverAfterApplicationKill(t *testing.T) {
 	dns := &fakeDNS{current: loopbackDNS}
 	launcher := &fakeLauncher{}
 	manager, store := newTestManager(t, dns, launcher)
-	if err := store.Save(originalDNS); err != nil {
+	if err := store.Save(RecoveryRecord{Original: originalDNS}); err != nil {
 		t.Fatal(err)
 	}
 	if err := manager.Recover(context.Background()); err != nil {
@@ -316,22 +327,28 @@ func TestManager_RecoverAfterApplicationKill(t *testing.T) {
 	}
 }
 
-func TestManager_RecoveryFailureRetainsMarker(t *testing.T) {
+func TestManager_RecoveryStillRestoresDNSWhenStaleProxyCannotBeStopped(t *testing.T) {
+	// 停不掉残留 proxy 不等于不能恢复系统 DNS：proxy 已经死了而系统 DNS
+	// 还指着 127.0.0.1 的话，用户一点解析能力都没有。
 	dns := &fakeDNS{current: loopbackDNS}
 	launcher := &fakeLauncher{stopStaleErr: errors.New("proxy still running")}
 	manager, store := newTestManager(t, dns, launcher)
-	if err := store.Save(originalDNS); err != nil {
+	if err := store.Save(RecoveryRecord{Original: originalDNS}); err != nil {
 		t.Fatal(err)
 	}
-	if err := manager.Recover(context.Background()); err == nil {
-		t.Fatal("expected recovery error")
+	err := manager.Recover(context.Background())
+	if err == nil {
+		t.Fatal("expected the stale proxy failure to be reported")
+	}
+	if !strings.Contains(err.Error(), "stop stale DNS proxy") {
+		t.Fatalf("error = %v, want it to mention the stale proxy", err)
+	}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, originalDNS) {
+		t.Fatalf("DNS was not restored: %+v", got)
 	}
 	pending, err := store.Pending()
-	if err != nil || !pending {
+	if err != nil || pending {
 		t.Fatalf("pending = %v, err = %v", pending, err)
-	}
-	if got := dns.snapshot(); !reflect.DeepEqual(got, loopbackDNS) {
-		t.Fatalf("DNS changed despite stale cleanup failure: %+v", got)
 	}
 }
 
@@ -354,11 +371,11 @@ func TestFileStore_PersistsPrivateRecoveryState(t *testing.T) {
 	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("Pending created runtime directory: %v", err)
 	}
-	if err := store.Save(originalDNS); err != nil {
+	if err := store.Save(RecoveryRecord{Original: originalDNS}); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err := store.Load()
-	if err != nil || !reflect.DeepEqual(loaded, originalDNS) {
+	if err != nil || !reflect.DeepEqual(loaded.Original, originalDNS) {
 		t.Fatalf("loaded = %+v, err = %v", loaded, err)
 	}
 	for _, name := range []string{"original-dns.json", "recovery_pending"} {

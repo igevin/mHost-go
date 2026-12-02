@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -62,7 +61,7 @@ func TestNetworkSetup_CaptureDHCP(t *testing.T) {
 
 func TestNetworkSetup_SetUsesAdministratorPrivileges(t *testing.T) {
 	command := "'networksetup' '-setdnsservers' 'Wi-Fi' '1.1.1.1' '8.8.8.8'"
-	script := "do shell script " + strconv.Quote(command) + " with administrator privileges"
+	script := administratorScript(command)
 	runner := &fakeRunner{responses: map[string]string{
 		"/usr/bin/osascript -e " + script: "",
 	}}
@@ -92,8 +91,12 @@ func TestNetworkSetup_OperationsHaveBoundedTimeout(t *testing.T) {
 			_, err := dns.Capture(context.Background())
 			return err
 		}},
+		// 提权调用不套内部超时（不能把用户输密码的时间算进去），
+		// 边界由调用方的 ctx 决定。
 		{name: "set", operation: func(dns *NetworkSetup) error {
-			return dns.Set(context.Background(), originalDNS)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			return dns.Set(ctx, originalDNS)
 		}},
 		{name: "current", operation: func(dns *NetworkSetup) error {
 			_, err := dns.Current(context.Background(), "Wi-Fi")

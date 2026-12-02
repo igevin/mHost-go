@@ -45,6 +45,8 @@ type Server struct {
 	closeOnce  sync.Once
 	closeErr   error
 	workers    sync.WaitGroup
+	mu         sync.Mutex
+	upstream   Upstream
 }
 
 // Start 启动 DNS 服务。
@@ -72,7 +74,7 @@ func Start(options Options) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listen for DNS: %w", err)
 	}
-	server := &Server{connection: connection, engine: engine}
+	server := &Server{connection: connection, engine: engine, upstream: upstream}
 	server.workers.Add(1)
 	go server.serve()
 	return server, nil
@@ -81,6 +83,47 @@ func Start(options Options) (*Server, error) {
 // Addr 返回服务实际监听的地址。
 func (s *Server) Addr() string {
 	return s.connection.LocalAddr().String()
+}
+
+// SetUpstreamServers 换上游服务器列表。地址不带端口时按 53 处理。
+//
+// 上游不能是本机地址：系统 DNS 已经被切到 127.0.0.1，再把上游指向本机
+// 就是自己问自己。带端口的地址按原样使用。
+func (s *Server) SetUpstreamServers(servers []string) {
+	addresses := make([]string, 0, len(servers))
+	for _, server := range servers {
+		if _, _, err := net.SplitHostPort(server); err != nil {
+			server = net.JoinHostPort(server, "53")
+		}
+		addresses = append(addresses, server)
+	}
+	upstream, err := NewUDPUpstream(addresses, 0, false)
+	if err != nil {
+		// 上游配不成就保留原来的：总比没有上游强。
+		return
+	}
+	s.mu.Lock()
+	s.upstream = upstream
+	s.mu.Unlock()
+	s.engine.SetUpstream(upstream)
+}
+
+// UpstreamServers 返回当前上游的地址列表。
+func (s *Server) UpstreamServers() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.upstream == nil {
+		return nil
+	}
+	addresses, ok := s.upstream.(*UDPUpstream)
+	if !ok {
+		return nil
+	}
+	result := make([]string, 0, len(addresses.addresses))
+	for _, address := range addresses.addresses {
+		result = append(result, address.String())
+	}
+	return result
 }
 
 // Engine 返回服务的查询内核，热加载规则用。

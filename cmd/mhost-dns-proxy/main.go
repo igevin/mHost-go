@@ -12,6 +12,15 @@ import (
 	"github.com/igevin/mHost-go/internal/dnsproxy"
 )
 
+// writeReadyFile 写就绪文件。
+//
+// 权限给 0644 而不是 0600：proxy 是以 root 跑的，就绪文件由 root 创建，
+// 而读它的应用进程是普通用户 —— 0600 会让应用读不到，就绪检查永远
+// 不会通过。文件里只有一个 PID，没有敏感信息。
+func writeReadyFile(path string, pid int) error {
+	return os.WriteFile(path, []byte(strconv.Itoa(pid)+"\n"), 0o644)
+}
+
 func main() {
 	listen := flag.String("listen", "127.0.0.1:53", "loopback DNS proxy listen address")
 	target := flag.String("target", "127.0.0.1:1053", "loopback DNS service address")
@@ -35,7 +44,7 @@ func main() {
 		}
 	}()
 	if *readyFile != "" {
-		if err := os.WriteFile(*readyFile, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644); err != nil {
+		if err := writeReadyFile(*readyFile, os.Getpid()); err != nil {
 			fmt.Fprintf(os.Stderr, "write readiness: %v\n", err)
 			os.Exit(1)
 		}
