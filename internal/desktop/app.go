@@ -241,7 +241,6 @@ func (a *App) onUI(fn func()) {
 }
 
 func (a *App) ready() {
-	a.recoverLeftovers(context.Background())
 	title := windowTitle(a.Model)
 	// Dock 图标：打包后的 .app 由 Info.plist 提供，但 `go run` 与 dlv 调试
 	// 跑的是裸可执行文件，不在 bundle 里，Dock 只能显示通用占位图。
@@ -263,6 +262,9 @@ func (a *App) ready() {
 	})
 	a.Model.SetDispatch(a.window.Update)
 	a.dispatch = a.window.Update
+	// 启动恢复要放在 dispatch 就绪之后：恢复失败时要把问题报给界面，
+	// 而 a.dispatch 是界面线程的入口，不能在它还没写好时就被后台读到。
+	a.recoverLeftovers(context.Background())
 	a.Model.SetOnSafeToQuit(a.finishQuit)
 	// Starter 可选接口：窗口就绪后自动加载（Alpha 产品形态无手动 Load）。
 	if starter, ok := a.Model.(interface{ Start() }); ok {

@@ -112,8 +112,12 @@ func processAlive(ownerPath string) func(int) bool {
 		}
 		output, err := exec.Command("/bin/ps", "-p", strconv.Itoa(pid), "-o", "comm=").CombinedOutput()
 		if err != nil {
-			return false
+			// 查不到路径不等于主人死了：判成“还活着”继续等。把主人误判成
+			// 已死是破坏性的 —— 系统 DNS 会被改回去，规则静默失效，界面
+			// 还显示运行中。
+			return true
 		}
+		// PID 确实还活着，但已经不是那个应用了：PID 被复用，当作主人没了。
 		return dnslifecycle.SameExecutable(string(output), ownerPath)
 	}
 }

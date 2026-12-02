@@ -225,3 +225,24 @@ func TestManager_StartFailureClearsTheRecordItJustWrote(t *testing.T) {
 		t.Fatalf("pending = %v, err = %v", pending, err)
 	}
 }
+
+func TestManager_RecoverRefusesWhileASessionIsRunning(t *testing.T) {
+	// 启动恢复是异步的，可能和用户“开启 DNS 模式”撞上：这时不能把刚起
+	// 来的会话的 127.0.0.1 撤掉（界面却还显示运行中）。
+	dns := &fakeDNS{capture: originalDNS, current: originalDNS}
+	launcher := &fakeLauncher{}
+	manager, store := newTestManager(t, dns, launcher)
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Recover(context.Background()); err == nil {
+		t.Fatal("expected the recovery to be refused while a session is running")
+	}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, loopbackDNS) {
+		t.Fatalf("the running session was disturbed: %+v", got)
+	}
+	pending, err := store.Pending()
+	if err != nil || !pending {
+		t.Fatalf("pending = %v, err = %v", pending, err)
+	}
+}

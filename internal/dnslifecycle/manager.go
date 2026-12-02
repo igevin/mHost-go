@@ -377,6 +377,15 @@ func (m *Manager) RecoverForce(ctx context.Context) error {
 }
 
 func (m *Manager) recoverLocked(ctx context.Context, force bool) error {
+	m.mu.Lock()
+	running := m.process != nil
+	m.mu.Unlock()
+	if running {
+		// 已经有会话在跑：不能再恢复。启动恢复是异步的，可能和用户
+		// “开启 DNS 模式”撞上 —— 那样会把刚起来的会话的 127.0.0.1 撤掉，
+		// 界面却还显示运行中。
+		return fmt.Errorf("a DNS session is already running")
+	}
 	pending, err := m.store.Pending()
 	if err != nil {
 		return err
