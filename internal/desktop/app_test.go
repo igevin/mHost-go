@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/igevin/mHost-go/internal/app/demo"
 	"github.com/igevin/mHost-go/internal/lifecycle"
@@ -116,12 +117,20 @@ func (m *recoveringModel) RecoverOnStartup(context.Context) error {
 func TestApp_RecoversLeftoversOnStartup(t *testing.T) {
 	// 上一轮崩溃留下的残留状态（系统 DNS 还指着 127.0.0.1）要在启动时
 	// 收拾干净，之后才允许开启新的 DNS 会话。
+	//
+	// 恢复走提权通道可能要等用户输密码，所以放到后台 goroutine：界面
+	// 线程不能被堵住。
 	model := &recoveringModel{AppModel: NewWorkbenchModel(demo.NewStorageService(), &stubDirectoryPicker{})}
 	app := NewApp(model)
 	app.recoverLeftovers(context.Background())
-	if !model.recovered.Load() {
-		t.Fatal("startup recovery was not called")
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if model.recovered.Load() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
+	t.Fatal("startup recovery was not called")
 }
 
 func TestApp_CleanupWithoutModel(t *testing.T) {
@@ -131,5 +140,38 @@ func TestApp_CleanupWithoutModel(t *testing.T) {
 	}})
 	if err := app.Cleanup(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// orderingModel 记录清理步骤与关闭模型的先后顺序。
+type orderingModel struct {
+	AppModel
+	order *[]string
+}
+
+func (m *orderingModel) Close() error {
+	*m.order = append(*m.order, "close model")
+	return nil
+}
+
+func TestApp_CleanupStepsRunBeforeTheModelCloses(t *testing.T) {
+	// 外部注册的清理步骤（恢复系统 DNS）必须排在关闭模型之前：模型关闭
+	// 通常会顺带停掉 DNS 运行时，等它关完再恢复就找不到运行时了。
+	var order []string
+	model := &orderingModel{
+		AppModel: NewWorkbenchModel(demo.NewStorageService(), &stubDirectoryPicker{}),
+		order:    &order,
+	}
+	app := NewApp(model)
+	app.AddCleanupStep(lifecycle.Step{Name: "restore dns", Run: func(context.Context) error {
+		order = append(order, "restore dns")
+		return nil
+	}})
+
+	if err := app.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if len(order) != 2 || order[0] != "restore dns" || order[1] != "close model" {
+		t.Fatalf("cleanup order = %v", order)
 	}
 }

@@ -2,7 +2,9 @@ package desktop
 
 import (
 	"context"
+	"errors"
 	"log"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -60,6 +62,10 @@ type App struct {
 	deferredQuit   bool
 	cleanup        lifecycle.Coordinator
 	cleanupStarted atomic.Bool
+	closeOnce      sync.Once
+	closeErr       error
+	// dispatch 把一段代码放到界面线程上执行。
+	dispatch func(func())
 }
 
 // cleanupTimeout 是退出清理的时间上限。
@@ -74,18 +80,14 @@ const cleanupTimeout = 30 * time.Second
 // 下次启动再恢复。
 const sessionEndingTimeout = 3 * time.Second
 
+// startupRecoveryTimeout 是启动恢复的时间上限。
+//
+// 恢复要走提权通道，可能要等用户输密码，所以给得比较宽；但必须有上限：
+// 授权框一直没人管时，启动不能一直挂着。
+const startupRecoveryTimeout = 2 * time.Minute
+
 func NewApp(model AppModel) *App {
-	application := &App{Model: model}
-	application.cleanup.Add(lifecycle.Step{
-		Name: "close model",
-		Run: func(context.Context) error {
-			if application.Model != nil {
-				return application.Model.Close()
-			}
-			return nil
-		},
-	})
-	return application
+	return &App{Model: model}
 }
 
 // AddCleanupStep 追加一步退出清理。
@@ -158,10 +160,24 @@ func (a *App) Cleanup() error {
 }
 
 // cleanupWithTimeout 用给定时限执行清理。
+//
+// 顺序：先跑注册的清理步骤（恢复系统 DNS 之类），再关闭模型。模型关闭
+// 通常会顺带停掉 DNS 运行时，恢复步骤必须排在它前面。
 func (a *App) cleanupWithTimeout(timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return a.cleanup.Cleanup(ctx)
+	stepErr := a.cleanup.Cleanup(ctx)
+	return errors.Join(stepErr, a.closeModel())
+}
+
+// closeModel 关闭模型，只关一次。
+func (a *App) closeModel() error {
+	a.closeOnce.Do(func() {
+		if a.Model != nil {
+			a.closeErr = a.Model.Close()
+		}
+	})
+	return a.closeErr
 }
 
 func (a *App) finishQuit() {
@@ -189,6 +205,10 @@ func (a *App) shouldHideOnClose() bool {
 }
 
 // recoverLeftovers 在应用启动后收拾上一轮留下的残留状态。
+//
+// 恢复要写系统 DNS，走的是提权通道：可能要等用户输密码，不能挡住界面
+// 线程，所以放到后台 goroutine 里做，并且带上有界的 ctx（超时按“恢复
+// 失败、保留记录”处理）。
 func (a *App) recoverLeftovers(ctx context.Context) {
 	if a.Model == nil {
 		return
@@ -197,10 +217,27 @@ func (a *App) recoverLeftovers(ctx context.Context) {
 	if !ok {
 		return
 	}
-	if err := recoverer.RecoverOnStartup(ctx); err != nil {
-		log.Printf("%s: 启动恢复失败: %v", appname.Name, err)
-		a.Model.SetProblem(classifyUIError("recover_leftovers", err))
+	go func() {
+		recoveryCtx, cancel := context.WithTimeout(ctx, startupRecoveryTimeout)
+		defer cancel()
+		if err := recoverer.RecoverOnStartup(recoveryCtx); err != nil {
+			log.Printf("%s: 启动恢复失败: %v", appname.Name, err)
+			a.onUI(func() {
+				if a.Model != nil {
+					a.Model.SetProblem(classifyUIError("recover_leftovers", err))
+				}
+			})
+		}
+	}()
+}
+
+// onUI 把一段代码放到界面线程上执行。
+func (a *App) onUI(fn func()) {
+	if a.dispatch != nil {
+		a.dispatch(fn)
+		return
 	}
+	fn()
 }
 
 func (a *App) ready() {
@@ -225,6 +262,7 @@ func (a *App) ready() {
 		}
 	})
 	a.Model.SetDispatch(a.window.Update)
+	a.dispatch = a.window.Update
 	a.Model.SetOnSafeToQuit(a.finishQuit)
 	// Starter 可选接口：窗口就绪后自动加载（Alpha 产品形态无手动 Load）。
 	if starter, ok := a.Model.(interface{ Start() }); ok {

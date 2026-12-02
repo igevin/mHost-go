@@ -52,18 +52,6 @@ func main() {
 			fmt.Fprintf(os.Stderr, "close proxy: %v\n", err)
 		}
 	}()
-	if *readyFile != "" {
-		if err := writeReadyFile(*readyFile, os.Getpid()); err != nil {
-			fmt.Fprintf(os.Stderr, "write readiness: %v\n", err)
-			os.Exit(1)
-		}
-		defer func() {
-			if err := os.Remove(*readyFile); err != nil {
-				fmt.Fprintf(os.Stderr, "remove readiness file: %v\n", err)
-			}
-		}()
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -72,6 +60,10 @@ func main() {
 	// 应用被 kill -9、崩溃或登出时，proxy 不会跟着死：这时系统 DNS 还
 	// 指着 127.0.0.1，而 127.0.0.1 上已经没人应答，用户会彻底没有解析
 	// 能力。proxy 是 root，恢复不需要再弹授权框。
+	//
+	// 准备 guardian 要在写就绪文件之前：准备失败就直接退出，不能先对外
+	// 宣告“活着”再死掉 —— 应用读到就绪文件就会把系统 DNS 切到
+	// 127.0.0.1，那时 53 端口上已经没人应答。
 	if *ownerPID > 0 && *recoveryFile != "" {
 		guardian, err := dnsguardian.NewFromFile(ctx, *ownerPID, *ownerInstance, *ownerPath, *recoveryFile)
 		if err != nil {
@@ -95,6 +87,18 @@ func main() {
 					return
 				case <-time.After(guardianRetryInterval):
 				}
+			}
+		}()
+	}
+
+	if *readyFile != "" {
+		if err := writeReadyFile(*readyFile, os.Getpid()); err != nil {
+			fmt.Fprintf(os.Stderr, "write readiness: %v\n", err)
+			os.Exit(1)
+		}
+		defer func() {
+			if err := os.Remove(*readyFile); err != nil {
+				fmt.Fprintf(os.Stderr, "remove readiness file: %v\n", err)
 			}
 		}()
 	}
