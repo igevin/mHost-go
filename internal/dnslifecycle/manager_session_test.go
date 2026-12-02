@@ -1,0 +1,166 @@
+package dnslifecycle
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+)
+
+// managerWithOwner 给管理器装上实例标识与进程存活探测。
+func managerWithOwner(manager *Manager, owner Owner, alive bool) *Manager {
+	manager.owner = owner
+	manager.processAlive = func(int) bool { return alive }
+	return manager
+}
+
+// fakeDNS 的补充：可以模拟“系统设置没有真正生效”。
+func (f *fakeDNS) ignoreSet(ignored bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ignoreSets = ignored
+}
+
+func TestManager_StartVerifiesLoopbackIsInEffect(t *testing.T) {
+	dns := &fakeDNS{capture: originalDNS, current: originalDNS}
+	launcher := &fakeLauncher{}
+	manager, store := newTestManager(t, dns, launcher)
+	dns.ignoreSet(true)
+
+	err := manager.Start(context.Background())
+	if err == nil {
+		t.Fatal("expected the read-back verification to fail")
+	}
+	if !errors.Is(err, ErrVerifyFailed) {
+		t.Fatalf("error = %v, want ErrVerifyFailed", err)
+	}
+	if manager.Running() {
+		t.Fatal("manager should not be running after a failed verification")
+	}
+	pending, err := store.Pending()
+	if err != nil || pending {
+		t.Fatalf("pending = %v, err = %v", pending, err)
+	}
+}
+
+func TestManager_StartRejectsAnotherLiveInstance(t *testing.T) {
+	dns := &fakeDNS{capture: originalDNS, current: originalDNS}
+	launcher := &fakeLauncher{}
+	manager, store := newTestManager(t, dns, launcher)
+	manager = managerWithOwner(manager, Owner{PID: 999, Instance: "mine"}, true)
+
+	// 另一个实例留下的恢复记录，且它还活着。
+	foreign := RecoveryRecord{Original: originalDNS, Owner: Owner{PID: 4242, Instance: "other"}}
+	if err := store.Save(foreign); err != nil {
+		t.Fatal(err)
+	}
+
+	err := manager.Start(context.Background())
+	if !errors.Is(err, ErrAnotherInstanceRunning) {
+		t.Fatalf("error = %v, want ErrAnotherInstanceRunning", err)
+	}
+	if len(dns.setCalls) != 0 {
+		t.Fatalf("system DNS was changed: %+v", dns.setCalls)
+	}
+	pending, err := store.Pending()
+	if err != nil || !pending {
+		t.Fatalf("pending = %v, err = %v", pending, err)
+	}
+}
+
+func TestManager_StartRecoversWhenOwnerProcessIsGone(t *testing.T) {
+	dns := &fakeDNS{capture: originalDNS, current: loopbackDNS}
+	launcher := &fakeLauncher{}
+	manager, store := newTestManager(t, dns, launcher)
+	manager = managerWithOwner(manager, Owner{PID: 999, Instance: "mine"}, false)
+
+	stale := RecoveryRecord{Original: originalDNS, Owner: Owner{PID: 4242, Instance: "other"}}
+	if err := store.Save(stale); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, loopbackDNS) {
+		t.Fatalf("current DNS = %+v", got)
+	}
+}
+
+func TestManager_StartReportsManualDNSChange(t *testing.T) {
+	dns := &fakeDNS{capture: originalDNS, current: originalDNS}
+	launcher := &fakeLauncher{}
+	manager, store := newTestManager(t, dns, launcher)
+
+	manual := DNSState{Service: "Wi-Fi", Kind: KindManual, Servers: []string{"9.9.9.9"}}
+	if err := store.SaveBaseline(manual); err != nil {
+		t.Fatal(err)
+	}
+
+	err := manager.Start(context.Background())
+	if !errors.Is(err, ErrDNSChangedManually) {
+		t.Fatalf("error = %v, want ErrDNSChangedManually", err)
+	}
+	if len(dns.setCalls) != 0 {
+		t.Fatalf("system DNS was overwritten: %+v", dns.setCalls)
+	}
+}
+
+func TestManager_StartForceOverridesManualChange(t *testing.T) {
+	dns := &fakeDNS{capture: originalDNS, current: originalDNS}
+	launcher := &fakeLauncher{}
+	manager, store := newTestManager(t, dns, launcher)
+
+	manual := DNSState{Service: "Wi-Fi", Kind: KindManual, Servers: []string{"9.9.9.9"}}
+	if err := store.SaveBaseline(manual); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := manager.StartForce(context.Background()); err != nil {
+		t.Fatalf("StartForce(): %v", err)
+	}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, loopbackDNS) {
+		t.Fatalf("current DNS = %+v", got)
+	}
+}
+
+func TestManager_StopRecordsBaseline(t *testing.T) {
+	dns := &fakeDNS{capture: originalDNS, current: originalDNS}
+	launcher := &fakeLauncher{}
+	manager, store := newTestManager(t, dns, launcher)
+
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	baseline, ok, err := store.LoadBaseline()
+	if err != nil || !ok {
+		t.Fatalf("baseline = %+v, ok = %v, err = %v", baseline, ok, err)
+	}
+	if !reflect.DeepEqual(baseline, originalDNS) {
+		t.Fatalf("baseline = %+v, want %+v", baseline, originalDNS)
+	}
+}
+
+func TestFileStore_BaselineIsPrivate(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "runtime")
+	store := NewFileStore(dir)
+	if _, ok, err := store.LoadBaseline(); err != nil || ok {
+		t.Fatalf("baseline should not exist yet: ok = %v, err = %v", ok, err)
+	}
+	if err := store.SaveBaseline(originalDNS); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(dir, "last-known-dns.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("baseline mode = %o, want 600", got)
+	}
+}

@@ -3,8 +3,9 @@ package dnslifecycle
 import (
 	"fmt"
 	"path/filepath"
-	"strconv"
 	"strings"
+
+	"github.com/igevin/mHost-go/internal/elevate"
 )
 
 const (
@@ -41,8 +42,12 @@ func proxyCommand(proxyPath, runtimeDir string) string {
 	return "nohup " + strings.Join(arguments, " ") + " >" + shellQuote(filepath.Join(runtimeDir, proxyLogFile)) + " 2>&1 & echo $!"
 }
 
+// administratorScript 构造提权执行的 AppleScript。
+//
+// 用共享的模板：关闭 AppleScript 默认的 120 秒超时，别让用户在密码框里
+// 输入时被超时打断。
 func administratorScript(command string) string {
-	return "do shell script " + strconv.Quote(command) + " with administrator privileges"
+	return elevate.Script(command)
 }
 
 func shellCommand(name string, arguments ...string) string {
@@ -65,4 +70,25 @@ func validateProxyExecutable(path string) error {
 		return fmt.Errorf("DNS proxy path is empty")
 	}
 	return nil
+}
+
+// sameExecutable 判断 ps 报告的可执行路径是不是我们期望的那个。
+//
+// 比对完整路径而不是文件名：只比名字的话，别人放一个同名文件就能骗过
+// 身份检查，我们会去停一个不属于本应用的进程。
+func sameExecutable(command string, expected string) bool {
+	command = strings.TrimSpace(command)
+	if command == "" || expected == "" {
+		return false
+	}
+	if filepath.Clean(command) == filepath.Clean(expected) {
+		return true
+	}
+	// 路径可能经过软链接（尤其是 /tmp 里的临时目录），解引用后再比一次。
+	resolvedCommand, commandErr := filepath.EvalSymlinks(command)
+	resolvedExpected, expectedErr := filepath.EvalSymlinks(expected)
+	if commandErr != nil || expectedErr != nil {
+		return false
+	}
+	return filepath.Clean(resolvedCommand) == filepath.Clean(resolvedExpected)
 }

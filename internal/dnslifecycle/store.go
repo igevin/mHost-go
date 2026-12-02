@@ -22,11 +22,31 @@ type DNSState struct {
 	Servers []string     `json:"servers,omitempty"`
 }
 
+// Owner 标识“谁留下的这份恢复记录”。
+//
+// 用来做互斥检测：记录还在、owner 进程还活着，说明另一个实例正在接管
+// 系统 DNS，这时不能抢，也不能把它的状态恢复掉。
+type Owner struct {
+	PID      int    `json:"pid,omitempty"`
+	Instance string `json:"instance,omitempty"`
+}
+
+// RecoveryRecord 是一次 DNS 接管会话的恢复记录：原始 DNS 加上留下这份
+// 记录的实例。Owner 是记账信息，不属于 DNS 配置本身。
+type RecoveryRecord struct {
+	Original DNSState `json:"original"`
+	Owner    Owner    `json:"owner,omitempty"`
+}
+
 type Store interface {
-	Save(DNSState) error
-	Load() (DNSState, error)
+	Save(RecoveryRecord) error
+	Load() (RecoveryRecord, error)
 	Pending() (bool, error)
 	Clear() error
+	// SaveBaseline 记下“上次看到的系统 DNS”，用来发现用户手动改过 DNS。
+	SaveBaseline(DNSState) error
+	// LoadBaseline 读回上次看到的系统 DNS。没有记录时 ok 为 false。
+	LoadBaseline() (DNSState, bool, error)
 }
 
 type FileStore struct {
@@ -37,14 +57,14 @@ func NewFileStore(directory string) *FileStore {
 	return &FileStore{directory: directory}
 }
 
-func (s *FileStore) Save(state DNSState) error {
+func (s *FileStore) Save(record RecoveryRecord) error {
 	if err := os.MkdirAll(s.directory, 0o700); err != nil {
 		return fmt.Errorf("create recovery directory: %w", err)
 	}
 	if err := os.Chmod(s.directory, 0o700); err != nil {
 		return fmt.Errorf("secure recovery directory: %w", err)
 	}
-	data, err := json.MarshalIndent(state, "", "  ")
+	data, err := json.MarshalIndent(record, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode original DNS: %w", err)
 	}
@@ -58,26 +78,27 @@ func (s *FileStore) Save(state DNSState) error {
 	return nil
 }
 
-func (s *FileStore) Load() (DNSState, error) {
+func (s *FileStore) Load() (RecoveryRecord, error) {
 	pending, err := s.Pending()
 	if err != nil {
-		return DNSState{}, err
+		return RecoveryRecord{}, err
 	}
 	if !pending {
-		return DNSState{}, fmt.Errorf("no DNS recovery is pending")
+		return RecoveryRecord{}, fmt.Errorf("no DNS recovery is pending")
 	}
 	data, err := os.ReadFile(s.originalPath())
 	if err != nil {
-		return DNSState{}, fmt.Errorf("read original DNS: %w", err)
+		return RecoveryRecord{}, fmt.Errorf("read original DNS: %w", err)
 	}
-	var state DNSState
-	if err := json.Unmarshal(data, &state); err != nil {
-		return DNSState{}, fmt.Errorf("decode original DNS: %w", err)
+	var record RecoveryRecord
+	if err := json.Unmarshal(data, &record); err != nil {
+		return RecoveryRecord{}, fmt.Errorf("decode original DNS: %w", err)
 	}
-	if state.Service == "" || (state.Kind != KindManual && state.Kind != KindDHCPEmpty) {
-		return DNSState{}, fmt.Errorf("invalid original DNS state")
+	if record.Original.Service == "" ||
+		(record.Original.Kind != KindManual && record.Original.Kind != KindDHCPEmpty) {
+		return RecoveryRecord{}, fmt.Errorf("invalid original DNS state")
 	}
-	return state, nil
+	return record, nil
 }
 
 func (s *FileStore) Pending() (bool, error) {
@@ -99,6 +120,49 @@ func (s *FileStore) Clear() error {
 		return fmt.Errorf("remove original DNS: %w", err)
 	}
 	return nil
+}
+
+// SaveBaseline 记下上次看到的系统 DNS。它不是恢复状态：恢复完成后也要
+// 留着，下次启动才知道用户有没有手动改过 DNS。
+func (s *FileStore) SaveBaseline(state DNSState) error {
+	if err := os.MkdirAll(s.directory, 0o700); err != nil {
+		return fmt.Errorf("create recovery directory: %w", err)
+	}
+	if err := os.Chmod(s.directory, 0o700); err != nil {
+		return fmt.Errorf("secure recovery directory: %w", err)
+	}
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode last known DNS: %w", err)
+	}
+	data = append(data, '\n')
+	if err := writePrivateFile(s.baselinePath(), data); err != nil {
+		return fmt.Errorf("save last known DNS: %w", err)
+	}
+	return nil
+}
+
+// LoadBaseline 读回上次看到的系统 DNS。
+func (s *FileStore) LoadBaseline() (DNSState, bool, error) {
+	data, err := os.ReadFile(s.baselinePath())
+	if errors.Is(err, fs.ErrNotExist) {
+		return DNSState{}, false, nil
+	}
+	if err != nil {
+		return DNSState{}, false, fmt.Errorf("read last known DNS: %w", err)
+	}
+	var state DNSState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return DNSState{}, false, fmt.Errorf("decode last known DNS: %w", err)
+	}
+	if state.Service == "" || (state.Kind != KindManual && state.Kind != KindDHCPEmpty) {
+		return DNSState{}, false, fmt.Errorf("invalid last known DNS state")
+	}
+	return state, true, nil
+}
+
+func (s *FileStore) baselinePath() string {
+	return filepath.Join(s.directory, "last-known-dns.json")
 }
 
 func (s *FileStore) originalPath() string {

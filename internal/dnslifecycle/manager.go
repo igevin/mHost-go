@@ -2,11 +2,28 @@ package dnslifecycle
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
+	"time"
+)
+
+var (
+	// ErrAnotherInstanceRunning 表示另一个 mHost-go 实例正在接管系统 DNS。
+	// 这时不抢、不恢复它的状态，直接报出来。
+	ErrAnotherInstanceRunning = errors.New("another mHost-go instance is already controlling the system DNS")
+	// ErrDNSChangedManually 表示系统 DNS 与上次记录的不一致。可能是用户
+	// 手动改的，也可能是 DHCP 换了服务器。默认不接管，让用户确认。
+	ErrDNSChangedManually = errors.New("the system DNS changed outside mHost-go")
+	// ErrVerifyFailed 表示写入系统 DNS 后读回验证没过。
+	ErrVerifyFailed = errors.New("system DNS verification failed")
 )
 
 type SystemDNS interface {
@@ -30,14 +47,41 @@ type Manager struct {
 	dns      SystemDNS
 	launcher ProxyLauncher
 
+	owner        Owner
+	processAlive func(int) bool
+
 	operation sync.Mutex
 	mu        sync.Mutex
 	process   ProxyProcess
 	errors    chan error
 }
 
-func NewManager(store Store, dns SystemDNS, launcher ProxyLauncher) *Manager {
-	return &Manager{store: store, dns: dns, launcher: launcher, errors: make(chan error, 1)}
+// Option 是 Manager 的可选配置。
+type Option func(*Manager)
+
+// WithOwner 设置本实例的标识。默认用当前进程 PID 加一个随机实例 ID。
+func WithOwner(owner Owner) Option {
+	return func(m *Manager) { m.owner = owner }
+}
+
+// WithProcessAlive 覆盖进程存活探测，主要给测试用。
+func WithProcessAlive(check func(int) bool) Option {
+	return func(m *Manager) { m.processAlive = check }
+}
+
+func NewManager(store Store, dns SystemDNS, launcher ProxyLauncher, options ...Option) *Manager {
+	manager := &Manager{
+		store:        store,
+		dns:          dns,
+		launcher:     launcher,
+		owner:        defaultOwner(),
+		processAlive: defaultProcessAlive,
+		errors:       make(chan error, 1),
+	}
+	for _, option := range options {
+		option(manager)
+	}
+	return manager
 }
 
 func (m *Manager) Errors() <-chan error {
@@ -50,11 +94,27 @@ func (m *Manager) Running() bool {
 	return m.process != nil
 }
 
+// Start 接管系统 DNS：启动提权 proxy，把系统 DNS 切到 loopback。
 func (m *Manager) Start(ctx context.Context) error {
+	return m.start(ctx, false)
+}
+
+// StartForce 与 Start 相同，但跳过“系统 DNS 被手动改过”的检查。
+//
+// 用户在 UI 上确认“仍然接管”时用它：宁可覆盖用户的设置，也不要让
+// 接管流程卡住。
+func (m *Manager) StartForce(ctx context.Context) error {
+	return m.start(ctx, true)
+}
+
+func (m *Manager) start(ctx context.Context, force bool) error {
 	m.operation.Lock()
 	defer m.operation.Unlock()
 	if m.Running() {
 		return fmt.Errorf("DNS proxy is already running")
+	}
+	if err := m.ensureExclusive(ctx); err != nil {
+		return err
 	}
 	if err := m.recoverLocked(ctx); err != nil {
 		return fmt.Errorf("recover previous DNS session: %w", err)
@@ -65,10 +125,18 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 	for _, server := range original.Servers {
 		if address, parseErr := netip.ParseAddr(server); parseErr == nil && (address.IsLoopback() || address.IsUnspecified()) {
-			return fmt.Errorf("system DNS already points to %s without a recovery record", address)
+			return fmt.Errorf(
+				"system DNS already points to %s without a recovery record: another program may already be controlling the system DNS",
+				address,
+			)
 		}
 	}
-	if err := m.store.Save(original); err != nil {
+	if !force {
+		if err := m.checkManualChange(original); err != nil {
+			return err
+		}
+	}
+	if err := m.store.Save(RecoveryRecord{Original: original, Owner: m.owner}); err != nil {
 		return fmt.Errorf("persist DNS recovery state: %w", err)
 	}
 	process, err := m.launcher.Start(ctx)
@@ -89,7 +157,67 @@ func (m *Manager) Start(ctx context.Context) error {
 		recoveryErr := m.restorePendingWithPolicyLocked(context.Background(), stopErr == nil)
 		return errors.Join(fmt.Errorf("point system DNS at proxy: %w", err), stopErr, recoveryErr)
 	}
+	// 写完必须读回验证：networksetup 报成功不等于系统真的换了 DNS，
+	// 验证不过就当没接管成功，回滚掉。
+	if err := m.verifyLoopback(ctx, original.Service); err != nil {
+		stopErr := process.Stop(context.Background())
+		m.mu.Lock()
+		m.process = nil
+		m.mu.Unlock()
+		recoveryErr := m.restorePendingWithPolicyLocked(context.Background(), stopErr == nil)
+		return errors.Join(err, stopErr, recoveryErr)
+	}
 	go m.monitor(process)
+	return nil
+}
+
+// ensureExclusive 检查有没有别的实例正在接管系统 DNS。
+//
+// 恢复记录还在、且留下记录的那个进程还活着，说明它正在服务：这时既不能
+// 抢，也不能把它的状态恢复掉。
+func (m *Manager) ensureExclusive(context.Context) error {
+	pending, err := m.store.Pending()
+	if err != nil {
+		return err
+	}
+	if !pending {
+		return nil
+	}
+	record, err := m.store.Load()
+	if err != nil {
+		return err
+	}
+	owner := record.Owner
+	if owner.Instance == "" || owner.Instance == m.owner.Instance {
+		return nil
+	}
+	if owner.PID <= 0 || !m.processAlive(owner.PID) {
+		return nil
+	}
+	return fmt.Errorf("%w: pid %d", ErrAnotherInstanceRunning, owner.PID)
+}
+
+// checkManualChange 比较当前系统 DNS 与上次记录的，不一致就报出来。
+func (m *Manager) checkManualChange(current DNSState) error {
+	baseline, ok, err := m.store.LoadBaseline()
+	if err != nil {
+		return err
+	}
+	if !ok || statesEqual(baseline, current) {
+		return nil
+	}
+	return fmt.Errorf("%w: last seen %s, now %s", ErrDNSChangedManually, describeState(baseline), describeState(current))
+}
+
+// verifyLoopback 读回系统 DNS，确认真的切到了 127.0.0.1。
+func (m *Manager) verifyLoopback(ctx context.Context, service string) error {
+	current, err := m.dns.Current(ctx, service)
+	if err != nil {
+		return fmt.Errorf("%w: read back system DNS: %v", ErrVerifyFailed, err)
+	}
+	if current.Kind != KindManual || len(current.Servers) != 1 || current.Servers[0] != "127.0.0.1" {
+		return fmt.Errorf("%w: system DNS is %s, want 127.0.0.1", ErrVerifyFailed, describeState(current))
+	}
 	return nil
 }
 
@@ -162,10 +290,11 @@ func (m *Manager) restorePendingWithPolicyLocked(ctx context.Context, clear bool
 	if !pending {
 		return nil
 	}
-	original, err := m.store.Load()
+	record, err := m.store.Load()
 	if err != nil {
 		return fmt.Errorf("load recovery state: %w", err)
 	}
+	original := record.Original
 	if err := m.dns.Set(ctx, original); err != nil {
 		return fmt.Errorf("restore original DNS: %w", err)
 	}
@@ -175,6 +304,14 @@ func (m *Manager) restorePendingWithPolicyLocked(ctx context.Context, clear bool
 	}
 	if !statesEqual(current, original) {
 		return fmt.Errorf("verify restored DNS: got %+v, want %+v", current, original)
+	}
+	// 恢复后的状态就是“上次看到的系统 DNS”，记下来，下次启动才知道
+	// 用户有没有手动改过。
+	//
+	// 先写 baseline 再清 marker：marker 消失就意味着 baseline 已经落盘，
+	// 不会有“标记没了但基线还没写”的中间态。
+	if err := m.store.SaveBaseline(original); err != nil {
+		return fmt.Errorf("save last known DNS: %w", err)
 	}
 	if clear {
 		if err := m.store.Clear(); err != nil {
@@ -196,4 +333,28 @@ func (m *Manager) report(err error) {
 
 func statesEqual(left, right DNSState) bool {
 	return left.Service == right.Service && left.Kind == right.Kind && slices.Equal(left.Servers, right.Servers)
+}
+
+// describeState 把状态描述成人能看懂的样子，给错误信息用。
+func describeState(state DNSState) string {
+	if state.Kind == KindDHCPEmpty || len(state.Servers) == 0 {
+		return fmt.Sprintf("%s (DHCP, no manual server)", state.Service)
+	}
+	return fmt.Sprintf("%s (%s)", state.Service, strings.Join(state.Servers, ", "))
+}
+
+// defaultOwner 生成本实例的标识：进程 PID 加一个随机实例 ID。
+func defaultOwner() Owner {
+	return Owner{PID: os.Getpid(), Instance: newInstanceID()}
+}
+
+// newInstanceID 生成一个随机实例 ID。
+func newInstanceID() string {
+	buffer := make([]byte, 16)
+	if _, err := rand.Read(buffer); err != nil {
+		// 随机数不可用时退化成时间戳：同一毫秒内启动两个实例的概率很低，
+		// 而误判互斥的后果只是多一次确认。
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(buffer)
 }

@@ -110,6 +110,18 @@ func (e *Engine) SetRules(rules *dnsrule.RuleSet) {
 	e.cache.Clear()
 }
 
+// SetUpstream 热替换上游。系统 DNS 变了（切 Wi-Fi、DHCP 续租、用户手动
+// 改 DNS）就要换上游。
+//
+// 换上游后缓存里的旧应答必须作废：那些应答是按旧上游得出的，旧上游可能
+// 已经失效或指向别的地址。
+func (e *Engine) SetUpstream(upstream Upstream) {
+	e.mu.Lock()
+	e.upstream = upstream
+	e.mu.Unlock()
+	e.cache.Clear()
+}
+
 // Rules 返回当前规则集。
 func (e *Engine) Rules() *dnsrule.RuleSet {
 	e.mu.RLock()

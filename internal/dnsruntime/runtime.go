@@ -1,0 +1,222 @@
+// Package dnsruntime 把 DNS 模式的几块接成一条能跑的链路：本地 DNS
+// server、系统 DNS 上游、提权 proxy 与系统 DNS 生命周期。
+//
+// 分工：
+//
+//   - internal/dnsserver：按规则作答，其余转发上游；
+//   - internal/dnsupstream：跟踪系统 DNS，把它当上游；
+//   - internal/dnslifecycle：提权 proxy 与系统 DNS 的接管/恢复；
+//   - internal/dnsproxy：53 端口的提权转发进程。
+//
+// 这一层只做组装与生命周期，不含界面（界面在 #71）。
+package dnsruntime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"sync"
+	"time"
+
+	"github.com/igevin/mHost-go/internal/dnslifecycle"
+	"github.com/igevin/mHost-go/internal/dnsrule"
+	"github.com/igevin/mHost-go/internal/dnsserver"
+	"github.com/igevin/mHost-go/internal/dnsupstream"
+)
+
+// defaultServerListen 是应用内 DNS server 的默认监听地址。
+//
+// 不是 53：53 端口归提权的 proxy 进程，应用自己只用高位端口，两者都在
+// loopback 上。
+const defaultServerListen = "127.0.0.1:1053"
+
+// defaultUpstreamInterval 是上游刷新间隔。
+const defaultUpstreamInterval = 5 * time.Second
+
+// EncryptedDNSDetector 探测系统自带加密 DNS。
+type EncryptedDNSDetector interface {
+	Detect(ctx context.Context) (dnslifecycle.EncryptedDNSState, error)
+}
+
+// Options 是运行时的配置。
+type Options struct {
+	// Store 保存 DNS 恢复状态。
+	Store dnslifecycle.Store
+	// SystemDNS 读写系统 DNS。
+	SystemDNS dnslifecycle.SystemDNS
+	// Launcher 启动提权 proxy。
+	Launcher dnslifecycle.ProxyLauncher
+	// UpstreamSource 提供系统 DNS 上游。
+	UpstreamSource dnsupstream.Source
+	// LocalAddresses 返回本机地址，用来把本机地址从上游里剔掉。
+	LocalAddresses func() ([]netip.Addr, error)
+	// Rules 是初始规则集。
+	Rules *dnsrule.RuleSet
+	// ServerListen 是应用内 DNS server 的监听地址，默认 127.0.0.1:1053。
+	ServerListen string
+	// UpstreamInterval 是上游刷新间隔，0 表示默认 5 秒。
+	UpstreamInterval time.Duration
+	// EncryptedDNS 探测系统自带加密 DNS，可为空。
+	EncryptedDNS EncryptedDNSDetector
+}
+
+// Runtime 是 DNS 模式的运行时。
+type Runtime struct {
+	options  Options
+	manager  *dnslifecycle.Manager
+	resolver *dnsupstream.Resolver
+
+	mu     sync.Mutex
+	server *dnsserver.Server
+	closed bool
+}
+
+// New 创建运行时。
+func New(options Options) (*Runtime, error) {
+	if options.Store == nil {
+		return nil, fmt.Errorf("DNS recovery store is required")
+	}
+	if options.SystemDNS == nil {
+		return nil, fmt.Errorf("system DNS access is required")
+	}
+	if options.Launcher == nil {
+		return nil, fmt.Errorf("DNS proxy launcher is required")
+	}
+	if options.UpstreamSource == nil {
+		return nil, fmt.Errorf("upstream source is required")
+	}
+	listen := options.ServerListen
+	if listen == "" {
+		listen = defaultServerListen
+	}
+	interval := options.UpstreamInterval
+	if interval <= 0 {
+		interval = defaultUpstreamInterval
+	}
+
+	runtime := &Runtime{options: options}
+	runtime.manager = dnslifecycle.NewManager(options.Store, options.SystemDNS, options.Launcher)
+	runtime.resolver = dnsupstream.NewResolver(dnsupstream.Options{
+		Source:         options.UpstreamSource,
+		LocalAddresses: options.LocalAddresses,
+		OnChange: func(servers []string) {
+			runtime.setUpstream(servers)
+		},
+	})
+	runtime.options.UpstreamInterval = interval
+	runtime.options.ServerListen = listen
+	return runtime, nil
+}
+
+// Start 启动本地 DNS server、刷新上游，然后接管系统 DNS。
+//
+// 任何一步失败都要把已经起来的部分收回去：接管失败时本地 server 会关掉，
+// 系统 DNS 由 dnslifecycle 负责恢复。
+func (r *Runtime) Start(ctx context.Context) error {
+	server, err := dnsserver.Start(dnsserver.Options{
+		Listen: r.options.ServerListen,
+		Rules:  r.options.Rules,
+	})
+	if err != nil {
+		return fmt.Errorf("start local DNS server: %w", err)
+	}
+	r.mu.Lock()
+	r.server = server
+	r.mu.Unlock()
+
+	// 接管之后系统 DNS 指向 127.0.0.1，那时读到的上游就是自己。先把
+	// 接管前的原始 DNS 交给上游来源，让它兜底。
+	r.captureUpstreamFallback(ctx)
+
+	if err := r.RefreshUpstream(ctx); err != nil {
+		_ = r.Stop(ctx)
+		return fmt.Errorf("refresh DNS upstream: %w", err)
+	}
+
+	if err := r.manager.Start(ctx); err != nil {
+		_ = r.Stop(ctx)
+		return err
+	}
+	return nil
+}
+
+// Stop 恢复系统 DNS 并关掉本地 DNS server。
+func (r *Runtime) Stop(ctx context.Context) error {
+	managerErr := r.manager.Stop(ctx)
+	r.mu.Lock()
+	server := r.server
+	r.server = nil
+	r.closed = true
+	r.mu.Unlock()
+	var serverErr error
+	if server != nil {
+		serverErr = server.Close()
+	}
+	return errors.Join(managerErr, serverErr)
+}
+
+// ServerAddr 返回应用内 DNS server 的实际地址，没启动时返回空串。
+func (r *Runtime) ServerAddr() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.server == nil {
+		return ""
+	}
+	return r.server.Addr()
+}
+
+// RefreshUpstream 重新读取系统 DNS 并刷新上游。
+func (r *Runtime) RefreshUpstream(ctx context.Context) error {
+	return r.resolver.Refresh(ctx)
+}
+
+// UpstreamServers 返回当前上游列表。
+func (r *Runtime) UpstreamServers() []string {
+	return r.resolver.Servers()
+}
+
+// WatchUpstream 定期刷新上游，直到 ctx 取消。网络切换、DHCP 续租都会
+// 换上游，这时要把新的上游接给引擎。
+func (r *Runtime) WatchUpstream(ctx context.Context) error {
+	return r.resolver.Watch(ctx, r.options.UpstreamInterval)
+}
+
+// EncryptedDNS 探测系统自带加密 DNS。开着时系统的解析请求可能绕过本机
+// proxy，DNS 规则就管不到那些域名，界面上要明确提示。
+func (r *Runtime) EncryptedDNS(ctx context.Context) (dnslifecycle.EncryptedDNSState, error) {
+	detector := r.options.EncryptedDNS
+	if detector == nil {
+		return dnslifecycle.EncryptedDNSState{}, nil
+	}
+	return detector.Detect(ctx)
+}
+
+// fallbackSetter 是能接收“接管前原始 DNS”的上游来源。
+type fallbackSetter interface {
+	SetFallback(servers []string)
+}
+
+// captureUpstreamFallback 把接管前的系统 DNS 记给上游来源。
+func (r *Runtime) captureUpstreamFallback(ctx context.Context) {
+	setter, ok := r.options.UpstreamSource.(fallbackSetter)
+	if !ok {
+		return
+	}
+	original, err := r.options.SystemDNS.Capture(ctx)
+	if err != nil {
+		return
+	}
+	setter.SetFallback(original.Servers)
+}
+
+// setUpstream 把新的上游接给本地 DNS server。
+func (r *Runtime) setUpstream(servers []string) {
+	r.mu.Lock()
+	server := r.server
+	r.mu.Unlock()
+	if server == nil {
+		return
+	}
+	server.SetUpstreamServers(servers)
+}

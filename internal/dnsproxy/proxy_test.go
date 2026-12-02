@@ -90,3 +90,20 @@ func TestStart_RejectsNonLoopbackAddresses(t *testing.T) {
 		}
 	}
 }
+
+func TestProxy_RefusesToForwardToPort53(t *testing.T) {
+	// 转发到 53 就是自己问自己：系统 DNS 已经指向本机 proxy，再把查询
+	// 转回 53 会绕成死循环。
+	if _, err := Start("127.0.0.1:0", "127.0.0.1:53"); err == nil {
+		t.Fatal("expected forwarding to port 53 to be refused")
+	}
+}
+
+func TestProxy_RefusesNonLoopbackAddresses(t *testing.T) {
+	if _, err := Start("0.0.0.0:0", "127.0.0.1:1053"); err == nil {
+		t.Fatal("expected a non-loopback listen address to be refused")
+	}
+	if _, err := Start("127.0.0.1:0", "8.8.8.8:53"); err == nil {
+		t.Fatal("expected a non-loopback target address to be refused")
+	}
+}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -62,7 +61,7 @@ func TestNetworkSetup_CaptureDHCP(t *testing.T) {
 
 func TestNetworkSetup_SetUsesAdministratorPrivileges(t *testing.T) {
 	command := "'networksetup' '-setdnsservers' 'Wi-Fi' '1.1.1.1' '8.8.8.8'"
-	script := "do shell script " + strconv.Quote(command) + " with administrator privileges"
+	script := administratorScript(command)
 	runner := &fakeRunner{responses: map[string]string{
 		"/usr/bin/osascript -e " + script: "",
 	}}

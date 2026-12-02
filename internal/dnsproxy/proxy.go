@@ -25,8 +25,18 @@ func Start(listen, target string) (*Proxy, error) {
 	if err != nil {
 		return nil, fmt.Errorf("target address: %w", err)
 	}
+	if targetAddress.Port == 53 {
+		// 转发到 53 就是自己问自己：系统 DNS 已经指向本机 proxy，再把
+		// 查询转回 53 会绕成死循环。
+		return nil, fmt.Errorf("target address %q would forward the query back to the proxy itself", target)
+	}
 	listener, err := net.ListenUDP("udp", listenAddress)
 	if err != nil {
+		if listenAddress.Port == 53 {
+			// 53 端口要么没权限（没提权），要么已经被别的程序占了
+			//（比如另一个 DNS 接管程序）。两种都要说清楚。
+			return nil, fmt.Errorf("listen for DNS proxy on %s: %w (port 53 needs administrator rights and must not be taken)", listenAddress, err)
+		}
 		return nil, fmt.Errorf("listen for DNS proxy: %w", err)
 	}
 	proxy := &Proxy{listener: listener, target: targetAddress}

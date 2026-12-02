@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"strings"
 	"time"
+
+	"github.com/igevin/mHost-go/internal/elevate"
 )
 
 type CommandRunner interface {
@@ -80,8 +82,14 @@ func (n *NetworkSetup) Set(ctx context.Context, state DNSState) error {
 		return fmt.Errorf("networksetup is only supported on macOS")
 	}
 	script := administratorScript(shellCommand("networksetup", arguments...))
-	if _, err := n.runner.Run(ctx, "/usr/bin/osascript", "-e", script); err != nil {
-		return fmt.Errorf("privileged networksetup %s: %w", arguments[0], err)
+	output, err := n.runner.Run(ctx, "/usr/bin/osascript", "-e", script)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// 超时/取消要保留上下文错误，调用方靠它判断是不是自己放弃的。
+			return fmt.Errorf("privileged networksetup %s: %w", arguments[0], ctxErr)
+		}
+		// 用户取消与授权失败要分开报：取消时系统 DNS 没被改动。
+		return fmt.Errorf("privileged networksetup %s: %w", arguments[0], elevate.Classify(err, output))
 	}
 	return nil
 }

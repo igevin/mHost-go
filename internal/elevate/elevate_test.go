@@ -157,3 +157,55 @@ func TestInstallWithWrapsRunnerError(t *testing.T) {
 		t.Fatalf("InstallWith() = %v, want detail preserved", err)
 	}
 }
+
+// TestScriptWrapsCommand 验证统一的提权脚本模板：关闭 AppleScript 默认
+// 120 秒超时（密码输入不该被超时打断），命令按 AppleScript 规则转义。
+func TestScriptWrapsCommand(t *testing.T) {
+	script := Script(`echo "hi"`)
+	for _, want := range []string{
+		"with timeout of 0 seconds",
+		`do shell script "echo \"hi\"" with administrator privileges`,
+		"end timeout",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("script missing %q:\n%s", want, script)
+		}
+	}
+}
+
+// TestClassify 验证错误分类可以单独使用：DNS 接管路径也要区分“用户取消”
+// 与“授权失败”，提示语完全不同。
+func TestClassify(t *testing.T) {
+	tests := []struct {
+		name    string
+		output  string
+		runErr  error
+		wantErr error
+	}{
+		{name: "success", output: "", runErr: nil},
+		{name: "user canceled", output: "errAEUserCanceledNumber -128 User canceled.", runErr: errors.New("exit status 1"), wantErr: ErrCanceled},
+		{name: "auth failed", output: "execution error: Administrator authorization failed. (-60005)", runErr: errors.New("exit status 1"), wantErr: ErrAuthFailed},
+		{name: "generic", output: "boom", runErr: errors.New("exit status 1")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := Classify(tt.runErr, []byte(tt.output))
+			if tt.wantErr == nil {
+				if tt.runErr == nil {
+					if err != nil {
+						t.Fatalf("Classify() = %v, want nil", err)
+					}
+					return
+				}
+				if err == nil {
+					t.Fatal("Classify() = nil, want a generic error")
+				}
+				return
+			}
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Classify() = %v, want errors.Is %v", err, tt.wantErr)
+			}
+		})
+	}
+}
