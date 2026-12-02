@@ -29,6 +29,8 @@ func main() {
 	readyFile := flag.String("ready-file", "", "write the proxy pid after listening")
 	shutdownFile := flag.String("shutdown-file", "", "stop when this file exists")
 	ownerPID := flag.Int("owner-pid", 0, "application pid to watch; when it dies the system DNS is restored")
+	ownerInstance := flag.String("owner-instance", "", "application instance id, used to detect a reused pid")
+	ownerPath := flag.String("owner-path", "", "application executable path, used to detect a reused pid")
 	recoveryFile := flag.String("recovery-file", "", "recovery record describing the DNS state to restore")
 	check := flag.Bool("check", false, "check the packaged executable without binding a port")
 	flag.Parse()
@@ -68,7 +70,7 @@ func main() {
 	// 指着 127.0.0.1，而 127.0.0.1 上已经没人应答，用户会彻底没有解析
 	// 能力。proxy 是 root，恢复不需要再弹授权框。
 	if *ownerPID > 0 && *recoveryFile != "" {
-		guardian, err := dnsguardian.NewFromFile(ctx, *ownerPID, *recoveryFile)
+		guardian, err := dnsguardian.NewFromFile(ctx, *ownerPID, *ownerInstance, *ownerPath, *recoveryFile)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "prepare DNS guardian: %v\n", err)
 			os.Exit(1)

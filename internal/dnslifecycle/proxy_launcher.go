@@ -24,6 +24,13 @@ type ProxyContext struct {
 	// proxy 以 root 运行，主人消失时它能自己把系统 DNS 恢复回去，不用再
 	// 等应用下一次启动。
 	OwnerPID int
+	// OwnerInstance 是应用的实例标识。
+	//
+	// PID 会被复用：只比 PID 的话，旧 proxy 会把新会话当成“主人还活着”
+	// 而一直不恢复系统 DNS。
+	OwnerInstance string
+	// OwnerPath 是应用的可执行路径，用来确认这个 PID 确实还是那个应用。
+	OwnerPath string
 	// RecoveryFile 是恢复记录的文件路径，proxy 从里面读出接管前的 DNS。
 	RecoveryFile string
 }
@@ -69,6 +76,12 @@ func proxyCommand(proxyPath, runtimeDir string, proxyContext ProxyContext) strin
 			"-owner-pid", strconv.Itoa(proxyContext.OwnerPID),
 			"-recovery-file", proxyContext.RecoveryFile,
 		)
+		if proxyContext.OwnerInstance != "" {
+			arguments = append(arguments, "-owner-instance", proxyContext.OwnerInstance)
+		}
+		if proxyContext.OwnerPath != "" {
+			arguments = append(arguments, "-owner-path", proxyContext.OwnerPath)
+		}
 	}
 	for index := range arguments {
 		arguments[index] = shellQuote(arguments[index])
@@ -107,10 +120,15 @@ func validateProxyExecutable(path string) error {
 }
 
 // sameExecutable 判断 ps 报告的可执行路径是不是我们期望的那个。
+func sameExecutable(command string, expected string) bool {
+	return SameExecutable(command, expected)
+}
+
+// SameExecutable 判断 ps 报告的可执行路径是不是我们期望的那个。
 //
 // 比对完整路径而不是文件名：只比名字的话，别人放一个同名文件就能骗过
 // 身份检查，我们会去停一个不属于本应用的进程。
-func sameExecutable(command string, expected string) bool {
+func SameExecutable(command string, expected string) bool {
 	command = strings.TrimSpace(command)
 	if command == "" || expected == "" {
 		return false

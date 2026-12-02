@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/igevin/mHost-go/internal/dnslifecycle"
@@ -24,6 +25,13 @@ import (
 type Guardian struct {
 	// OwnerPID 是应用进程的 PID。
 	OwnerPID int
+	// OwnerInstance 是应用的实例标识。
+	//
+	// PID 会被复用：只比 PID 的话，旧 proxy 会把新会话当成“主人还活着”
+	// 而一直不恢复系统 DNS。
+	OwnerInstance string
+	// OwnerPath 是应用的可执行路径，用来确认这个 PID 确实还是那个应用。
+	OwnerPath string
 	// Original 是接管前的系统 DNS 状态。
 	Original dnslifecycle.DNSState
 	// Alive 判断某个进程是否还活着。
@@ -32,6 +40,11 @@ type Guardian struct {
 	Current func(ctx context.Context, service string) (dnslifecycle.DNSState, error)
 	// Restore 把系统 DNS 写回指定状态。
 	Restore func(ctx context.Context, state dnslifecycle.DNSState) error
+	// Clear 清掉恢复记录与恢复标记。
+	//
+	// 恢复成功后调用：记录还在的话，下次启动会再弹一次管理员密码框去重复
+	// 恢复同一份 DNS。
+	Clear func()
 	// Interval 是轮询间隔，0 表示默认 1 秒。
 	Interval time.Duration
 	// RecoveryFile 是恢复记录的文件路径。
@@ -51,19 +64,33 @@ const defaultInterval = time.Second
 //
 // 记录文件由应用写好（里面是接管前的系统 DNS），proxy 以 root 运行，
 // 读它不需要额外提权。
-func NewFromFile(ctx context.Context, ownerPID int, recoveryFile string) (*Guardian, error) {
+func NewFromFile(
+	ctx context.Context,
+	ownerPID int,
+	ownerInstance string,
+	ownerPath string,
+	recoveryFile string,
+) (*Guardian, error) {
 	original, err := LoadOriginal(recoveryFile)
 	if err != nil {
 		return nil, err
 	}
+	if err := dnslifecycle.ValidateService(original.Service); err != nil {
+		return nil, fmt.Errorf("recovery record points at an unknown network service: %w", err)
+	}
 	system := systemDNS()
 	return &Guardian{
-		OwnerPID:     ownerPID,
-		Original:     original,
-		RecoveryFile: recoveryFile,
-		Alive:        processAlive,
-		Current:      system.Current,
-		Restore:      system.Restore,
+		OwnerPID:      ownerPID,
+		OwnerInstance: ownerInstance,
+		OwnerPath:     ownerPath,
+		Original:      original,
+		RecoveryFile:  recoveryFile,
+		Alive:         processAlive(ownerPath),
+		Current:       system.Current,
+		Restore:       system.Restore,
+		Clear: func() {
+			clearRecovery(recoveryFile)
+		},
 		OnError: func(err error) {
 			fmt.Fprintf(os.Stderr, "dns guardian: %v\n", err)
 		},
@@ -80,6 +107,18 @@ func LoadOriginal(path string) (dnslifecycle.DNSState, error) {
 		return dnslifecycle.DNSState{}, errors.New("recovery record has no original DNS state")
 	}
 	return record.Original, nil
+}
+
+// clearRecovery 清掉恢复记录与恢复标记。
+//
+// 恢复已经成功，记录留着只会让下次启动再弹一次管理员密码框，去重复恢复
+// 同一份 DNS。
+func clearRecovery(recoveryFile string) {
+	if recoveryFile == "" {
+		return
+	}
+	_ = os.Remove(recoveryFile)
+	_ = os.Remove(filepath.Join(filepath.Dir(recoveryFile), dnslifecycle.RecoveryMarkerFileName))
 }
 
 // LoadRecord 读出恢复记录。
@@ -148,7 +187,36 @@ func (g *Guardian) restore(ctx context.Context) error {
 		g.report(fmt.Errorf("restore original DNS: %w", err))
 		return err
 	}
+	// 写完必须读回验证：命令报成功不等于系统真换了 DNS。验证不过就当没
+	// 恢复成功 —— proxy 随即退出，系统 DNS 还指着 127.0.0.1，用户彻底没有
+	// 解析能力。
+	restored, err := g.Current(ctx, g.Original.Service)
+	if err != nil {
+		g.report(fmt.Errorf("verify restored DNS: %w", err))
+		return err
+	}
+	if !sameServers(restored, g.Original) {
+		err := fmt.Errorf("verify restored DNS: got %+v, want %+v", restored, g.Original)
+		g.report(err)
+		return err
+	}
+	if g.Clear != nil {
+		g.Clear()
+	}
 	return nil
+}
+
+// sameServers 判断两份系统 DNS 状态是否一致。
+func sameServers(left, right dnslifecycle.DNSState) bool {
+	if left.Kind != right.Kind || len(left.Servers) != len(right.Servers) {
+		return false
+	}
+	for index := range left.Servers {
+		if left.Servers[index] != right.Servers[index] {
+			return false
+		}
+	}
+	return true
 }
 
 // sessionStillOurs 判断这一轮会话是不是还归我们管。
@@ -164,10 +232,14 @@ func (g *Guardian) sessionStillOurs() bool {
 		// 记录读不出来（比如已经被清掉）：当作会话已结束，不动系统 DNS。
 		return false
 	}
-	if record.Owner.PID == 0 {
-		return true
+	if record.Owner.PID != 0 && record.Owner.PID != g.OwnerPID {
+		return false
 	}
-	return record.Owner.PID == g.OwnerPID
+	if g.OwnerInstance != "" && record.Owner.Instance != "" && record.Owner.Instance != g.OwnerInstance {
+		// 同一个 PID 上的另一个实例：新会话已经接管了。
+		return false
+	}
+	return true
 }
 
 // pointsToLoopback 判断系统 DNS 是否指向 127.0.0.1。

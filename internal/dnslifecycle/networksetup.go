@@ -206,6 +206,14 @@ func hardwarePortForDevice(output, device string) string {
 	return ""
 }
 
+// ValidateService 检查网络服务名是否在允许列表里。
+//
+// 记录文件可能被篡改或损坏：把 DNS 写到任意网络服务、写入非法地址都可能
+// 把用户的网络配置搞坏，所以写之前必须过白名单。
+func ValidateService(service string) error {
+	return validateService(service)
+}
+
 func validateService(service string) error {
 	allowed := map[string]bool{
 		"Wi-Fi":                    true,

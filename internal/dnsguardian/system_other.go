@@ -28,6 +28,6 @@ func systemDNS() systemDNSImpl {
 }
 
 // processAlive 在非 macOS 上不做进程探测：提权 proxy 只在 macOS 上跑。
-func processAlive(int) bool {
-	return true
+func processAlive(string) func(int) bool {
+	return func(int) bool { return true }
 }

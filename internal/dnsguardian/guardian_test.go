@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -228,5 +229,105 @@ func writeRecord(t *testing.T, path string, record dnslifecycle.RecoveryRecord) 
 	}
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestGuardian_ClearsRecordAfterSuccessfulRestore(t *testing.T) {
+	// 恢复成功后要清掉记录：留着的话，下次启动会再弹一次管理员密码框去
+	// 重复恢复同一份 DNS。
+	recordPath := filepath.Join(t.TempDir(), "original-dns.json")
+	writeRecord(t, recordPath, dnslifecycle.RecoveryRecord{
+		Original: originalState(),
+		Owner:    dnslifecycle.Owner{PID: 4242, Instance: "mine"},
+	})
+	system := &fakeSystem{current: loopbackState()}
+	var cleared atomic.Bool
+	guardian := &Guardian{
+		OwnerPID:      4242,
+		OwnerInstance: "mine",
+		Original:      originalState(),
+		RecoveryFile:  recordPath,
+		Alive:         func(int) bool { return false },
+		Current:       system.currentState,
+		Restore:       system.restore,
+		Clear:         func() { cleared.Store(true) },
+		Interval:      time.Millisecond,
+	}
+	if err := guardian.Run(context.Background()); err != nil {
+		t.Fatalf("Run(): %v", err)
+	}
+	if !cleared.Load() {
+		t.Fatal("the recovery record was not cleared")
+	}
+}
+
+func TestGuardian_ReportsFailedVerification(t *testing.T) {
+	// 写回之后必须读回验证：命令报成功不等于系统真换了 DNS。验证不过
+	// 就不能当成功 —— proxy 随即退出，系统 DNS 还指着 127.0.0.1。
+	recordPath := filepath.Join(t.TempDir(), "original-dns.json")
+	writeRecord(t, recordPath, dnslifecycle.RecoveryRecord{
+		Original: originalState(),
+		Owner:    dnslifecycle.Owner{PID: 4242, Instance: "mine"},
+	})
+	system := &fakeSystem{current: loopbackState()}
+	guardian := &Guardian{
+		OwnerPID:      4242,
+		OwnerInstance: "mine",
+		Original:      originalState(),
+		RecoveryFile:  recordPath,
+		Alive:         func(int) bool { return false },
+		Current:       system.currentState,
+		// 写回“成功”但系统没变：读回验证要能发现。
+		Restore:  func(context.Context, dnslifecycle.DNSState) error { return nil },
+		Interval: time.Millisecond,
+	}
+	err := guardian.Run(context.Background())
+	if err == nil {
+		t.Fatal("expected the verification failure to be reported")
+	}
+}
+
+func TestGuardian_SkipsRestoreWhenAnotherInstanceOnSamePID(t *testing.T) {
+	// 同一个 PID 上换成了另一个实例（新会话接管了）：旧 proxy 不能覆盖
+	// 新会话的 127.0.0.1。
+	recordPath := filepath.Join(t.TempDir(), "original-dns.json")
+	writeRecord(t, recordPath, dnslifecycle.RecoveryRecord{
+		Original: originalState(),
+		Owner:    dnslifecycle.Owner{PID: 4242, Instance: "new-instance"},
+	})
+	system := &fakeSystem{current: loopbackState()}
+	guardian := &Guardian{
+		OwnerPID:      4242,
+		OwnerInstance: "old-instance",
+		Original:      originalState(),
+		RecoveryFile:  recordPath,
+		Alive:         func(int) bool { return false },
+		Current:       system.currentState,
+		Restore:       system.restore,
+		Interval:      time.Millisecond,
+	}
+	if err := guardian.Run(context.Background()); err != nil {
+		t.Fatalf("Run(): %v", err)
+	}
+	if system.restored != nil {
+		t.Fatalf("system DNS was overwritten: %+v", system.restored)
+	}
+}
+
+func TestNewFromFileRejectsUnknownNetworkService(t *testing.T) {
+	// 记录文件可能被篡改：不能把 DNS 写到白名单之外的网络服务。
+	recordPath := filepath.Join(t.TempDir(), "original-dns.json")
+	writeRecord(t, recordPath, dnslifecycle.RecoveryRecord{
+		Original: dnslifecycle.DNSState{Service: "Some VPN", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}},
+		Owner:    dnslifecycle.Owner{PID: 4242, Instance: "mine"},
+	})
+	if _, err := NewFromFile(context.Background(), 4242, "mine", "", recordPath); err == nil {
+		t.Fatal("expected an unknown network service to be rejected")
+	}
+}
+
+func TestNewFromFileRejectsMissingRecord(t *testing.T) {
+	if _, err := NewFromFile(context.Background(), 4242, "mine", "", ""); err == nil {
+		t.Fatal("expected a missing recovery record to be rejected")
 	}
 }

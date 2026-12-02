@@ -169,6 +169,12 @@ func (m *Manager) start(ctx context.Context, force bool) error {
 	if err := m.store.Save(RecoveryRecord{Original: original, Owner: m.owner}); err != nil {
 		return fmt.Errorf("persist DNS recovery state: %w", err)
 	}
+	// 启动前先清掉上一轮留下的孤儿 proxy：它还占着 53 端口的话，新 proxy
+	// 起不来，用户看到的只是“端口被占用”。这一步不依赖恢复标记 —— 标记
+	// 可能在上一轮就清掉了，孤儿进程却还在。
+	if err := m.launcher.StopStale(ctx); err != nil {
+		return fmt.Errorf("clean up stale DNS proxy: %w", err)
+	}
 	m.prepareProxyContext()
 	process, err := m.launcher.Start(ctx)
 	if err != nil {
@@ -247,7 +253,11 @@ func (m *Manager) prepareProxyContext() {
 	if !ok {
 		return
 	}
-	proxyContext := ProxyContext{OwnerPID: m.owner.PID}
+	proxyContext := ProxyContext{
+		OwnerPID:      m.owner.PID,
+		OwnerInstance: m.owner.Instance,
+		OwnerPath:     m.owner.Path,
+	}
 	if provider, ok := m.store.(RecoveryPathProvider); ok {
 		proxyContext.RecoveryFile = provider.RecoveryPath()
 	}
@@ -320,6 +330,15 @@ func (m *Manager) Stop(ctx context.Context) error {
 	process := m.process
 	m.process = nil
 	m.mu.Unlock()
+
+	// 先恢复系统 DNS，再停 proxy。
+	//
+	// 反过来的话，这两步之间应用被 kill -9，就会留下“系统 DNS 还指着
+	// 127.0.0.1、proxy 已经死了”的状态：兜底的 guardian 也跟着 proxy
+	// 一起死了，用户就没有解析能力了。先恢复的话，中间被打断也只是多留
+	// 一个孤儿 proxy（下次启动会清掉），系统 DNS 已经是好的。
+	restoreErr := m.restorePendingWithPolicyLocked(ctx, true, false)
+
 	var stopErr error
 	if process != nil {
 		stopErr = process.Stop(ctx)
@@ -327,7 +346,7 @@ func (m *Manager) Stop(ctx context.Context) error {
 			stopErr = fmt.Errorf("stop DNS proxy: %w", stopErr)
 		}
 	}
-	return errors.Join(stopErr, m.restorePendingWithPolicyLocked(ctx, stopErr == nil, false))
+	return errors.Join(stopErr, restoreErr)
 }
 
 func (m *Manager) Recover(ctx context.Context) error {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -90,11 +91,26 @@ func systemDNS() systemDNSImpl {
 	return systemDNSImpl{}
 }
 
-// processAlive 判断进程是否还活着。
-func processAlive(pid int) bool {
-	if pid <= 0 {
-		return false
+// processAlive 判断主人进程是否还活着。
+//
+// ownerPath 是主人的可执行路径：PID 会被复用，只看“PID 还活着”会把别的
+// 程序当成主人，proxy 就会一直等着不恢复系统 DNS。
+func processAlive(ownerPath string) func(int) bool {
+	return func(pid int) bool {
+		if pid <= 0 {
+			return false
+		}
+		err := syscall.Kill(pid, 0)
+		if err != nil && !errors.Is(err, syscall.EPERM) {
+			return false
+		}
+		if ownerPath == "" {
+			return true
+		}
+		output, err := exec.Command("/bin/ps", "-p", strconv.Itoa(pid), "-o", "comm=").CombinedOutput()
+		if err != nil {
+			return false
+		}
+		return dnslifecycle.SameExecutable(string(output), ownerPath)
 	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
 }
