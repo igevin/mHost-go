@@ -236,3 +236,58 @@ func TestRuntimeStopRestoresSystemDNS(t *testing.T) {
 		t.Fatal("expected the local DNS server to be closed")
 	}
 }
+
+// stubInspector 模拟“判断某个 PID 是不是本应用的进程”。
+type stubInspector struct {
+	owned map[int]bool
+}
+
+func (s *stubInspector) OwnedByApp(pid int) bool {
+	return s.owned[pid]
+}
+
+func TestRuntimeStartFailureDoesNotTouchAnotherInstanceDNS(t *testing.T) {
+	// 另一个实例正在服务系统 DNS，我们的启动失败（被互斥检查拦下）后
+	// 的失败清理不能把它的系统 DNS 抢回来。
+	system := &stubSystemDNS{
+		capture: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}},
+		current: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"127.0.0.1"}},
+	}
+	store := dnslifecycle.NewFileStore(t.TempDir())
+	foreign := dnslifecycle.RecoveryRecord{
+		Original: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}},
+		Owner:    dnslifecycle.Owner{PID: 4242, Instance: "other"},
+	}
+	if err := store.Save(foreign); err != nil {
+		t.Fatal(err)
+	}
+	upstream := &stubUpstreamSource{servers: []string{"1.1.1.1"}}
+	runtime, err := New(Options{
+		Store:          store,
+		SystemDNS:      system,
+		Launcher:       &stubLauncher{},
+		UpstreamSource: upstream,
+		LocalAddresses: func() ([]netip.Addr, error) { return nil, nil },
+		ServerListen:   "127.0.0.1:0",
+		ManagerOptions: []dnslifecycle.Option{
+			dnslifecycle.WithOwner(dnslifecycle.Owner{PID: 999, Instance: "mine"}),
+			dnslifecycle.WithProcessAlive(func(int) bool { return true }),
+			dnslifecycle.WithProcessInspector(&stubInspector{owned: map[int]bool{4242: true}}),
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+
+	err = runtime.Start(context.Background())
+	if !errors.Is(err, dnslifecycle.ErrAnotherInstanceRunning) {
+		t.Fatalf("error = %v, want ErrAnotherInstanceRunning", err)
+	}
+	if got := system.current.Servers; len(got) != 1 || got[0] != "127.0.0.1" {
+		t.Fatalf("system DNS was touched: %+v", system.current)
+	}
+	pending, err := store.Pending()
+	if err != nil || !pending {
+		t.Fatalf("pending = %v, err = %v", pending, err)
+	}
+}

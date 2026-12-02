@@ -132,7 +132,7 @@ func (m *Manager) start(ctx context.Context, force bool) error {
 	if err := m.ensureExclusive(ctx); err != nil {
 		return err
 	}
-	if err := m.recoverLocked(ctx); err != nil {
+	if err := m.recoverLocked(ctx, false); err != nil {
 		return fmt.Errorf("recover previous DNS session: %w", err)
 	}
 	original, err := m.dns.Capture(ctx)
@@ -158,7 +158,7 @@ func (m *Manager) start(ctx context.Context, force bool) error {
 	process, err := m.launcher.Start(ctx)
 	if err != nil {
 		staleErr := m.launcher.StopStale(ctx)
-		recoveryErr := m.restorePendingWithPolicyLocked(ctx, staleErr == nil)
+		recoveryErr := m.restorePendingWithPolicyLocked(ctx, staleErr == nil, false)
 		return errors.Join(fmt.Errorf("start DNS proxy: %w", err), staleErr, recoveryErr)
 	}
 	m.mu.Lock()
@@ -170,7 +170,7 @@ func (m *Manager) start(ctx context.Context, force bool) error {
 		m.mu.Lock()
 		m.process = nil
 		m.mu.Unlock()
-		recoveryErr := m.restorePendingWithPolicyLocked(context.Background(), stopErr == nil)
+		recoveryErr := m.restorePendingWithPolicyLocked(context.Background(), stopErr == nil, false)
 		return errors.Join(fmt.Errorf("point system DNS at proxy: %w", err), stopErr, recoveryErr)
 	}
 	// 写完必须读回验证：networksetup 报成功不等于系统真的换了 DNS，
@@ -180,11 +180,40 @@ func (m *Manager) start(ctx context.Context, force bool) error {
 		m.mu.Lock()
 		m.process = nil
 		m.mu.Unlock()
-		recoveryErr := m.restorePendingWithPolicyLocked(context.Background(), stopErr == nil)
+		recoveryErr := m.restorePendingWithPolicyLocked(context.Background(), stopErr == nil, false)
 		return errors.Join(err, stopErr, recoveryErr)
 	}
 	go m.monitor(process)
 	return nil
+}
+
+// ownerStatus 说明一条恢复记录归谁。
+type ownerStatus int
+
+const (
+	// ownerOurs 表示记录是我们自己写的。
+	ownerOurs ownerStatus = iota
+	// ownerStale 表示记录的主人已经不在了（上次崩溃留下的）。
+	ownerStale
+	// ownerLive 表示记录的主人还活着，正在服务系统 DNS。
+	ownerLive
+)
+
+// statusOf 判断恢复记录的归属。
+func (m *Manager) statusOf(record RecoveryRecord) ownerStatus {
+	owner := record.Owner
+	if owner.Instance == "" || owner.Instance == m.owner.Instance {
+		return ownerOurs
+	}
+	if owner.PID <= 0 || !m.processAlive(owner.PID) {
+		return ownerStale
+	}
+	// PID 会被复用：owner 进程早就退了，PID 归了别的程序。只看“PID 还
+	// 活着”会把不相干的进程当成另一个实例，既接管不了也恢复不了。
+	if m.inspector != nil && !m.inspector.OwnedByApp(owner.PID) {
+		return ownerStale
+	}
+	return ownerLive
 }
 
 // ensureExclusive 检查有没有别的实例正在接管系统 DNS。
@@ -203,19 +232,10 @@ func (m *Manager) ensureExclusive(context.Context) error {
 	if err != nil {
 		return err
 	}
-	owner := record.Owner
-	if owner.Instance == "" || owner.Instance == m.owner.Instance {
-		return nil
+	if m.statusOf(record) == ownerLive {
+		return fmt.Errorf("%w: pid %d", ErrAnotherInstanceRunning, record.Owner.PID)
 	}
-	if owner.PID <= 0 || !m.processAlive(owner.PID) {
-		return nil
-	}
-	// PID 会被复用：owner 进程早就退了，PID 归了别的程序。只看“PID 还
-	// 活着”会把不相干的进程当成另一个实例，既接管不了也恢复不了。
-	if m.inspector != nil && !m.inspector.OwnedByApp(owner.PID) {
-		return nil
-	}
-	return fmt.Errorf("%w: pid %d", ErrAnotherInstanceRunning, owner.PID)
+	return nil
 }
 
 // checkManualChange 比较当前系统 DNS 与上次记录的，不一致就报出来。
@@ -269,7 +289,7 @@ func (m *Manager) Stop(ctx context.Context) error {
 			stopErr = fmt.Errorf("stop DNS proxy: %w", stopErr)
 		}
 	}
-	return errors.Join(stopErr, m.restorePendingWithPolicyLocked(ctx, stopErr == nil))
+	return errors.Join(stopErr, m.restorePendingWithPolicyLocked(ctx, stopErr == nil, false))
 }
 
 func (m *Manager) Recover(ctx context.Context) error {
@@ -280,7 +300,7 @@ func (m *Manager) Recover(ctx context.Context) error {
 	if err := m.ensureExclusive(ctx); err != nil {
 		return err
 	}
-	return m.recoverLocked(ctx)
+	return m.recoverLocked(ctx, false)
 }
 
 // RecoverForce 恢复系统 DNS，跳过互斥检查。
@@ -290,10 +310,10 @@ func (m *Manager) Recover(ctx context.Context) error {
 func (m *Manager) RecoverForce(ctx context.Context) error {
 	m.operation.Lock()
 	defer m.operation.Unlock()
-	return m.recoverLocked(ctx)
+	return m.recoverLocked(ctx, true)
 }
 
-func (m *Manager) recoverLocked(ctx context.Context) error {
+func (m *Manager) recoverLocked(ctx context.Context, force bool) error {
 	pending, err := m.store.Pending()
 	if err != nil {
 		return err
@@ -305,7 +325,7 @@ func (m *Manager) recoverLocked(ctx context.Context) error {
 	// 还指着 127.0.0.1 的话，用户一点解析能力都没有。恢复照做，停进程的
 	// 问题单独报出来。
 	staleErr := m.launcher.StopStale(ctx)
-	restoreErr := m.restorePendingLocked(ctx)
+	restoreErr := m.restorePendingWithPolicyLocked(ctx, true, force)
 	if staleErr != nil {
 		staleErr = fmt.Errorf("stop stale DNS proxy: %w", staleErr)
 	}
@@ -333,10 +353,13 @@ func (m *Manager) monitor(process ProxyProcess) {
 }
 
 func (m *Manager) restorePendingLocked(ctx context.Context) error {
-	return m.restorePendingWithPolicyLocked(ctx, true)
+	return m.restorePendingWithPolicyLocked(ctx, true, false)
 }
 
-func (m *Manager) restorePendingWithPolicyLocked(ctx context.Context, clear bool) error {
+// restorePendingWithPolicyLocked 恢复系统 DNS 到记录里的原始状态。
+//
+// force 为真时跳过归属判断（用户明确要求“我的 DNS 还给我”时用）。
+func (m *Manager) restorePendingWithPolicyLocked(ctx context.Context, clear bool, force bool) error {
 	pending, err := m.store.Pending()
 	if err != nil {
 		return err
@@ -347,6 +370,13 @@ func (m *Manager) restorePendingWithPolicyLocked(ctx context.Context, clear bool
 	record, err := m.store.Load()
 	if err != nil {
 		return fmt.Errorf("load recovery state: %w", err)
+	}
+	// 记录属于另一个活着的实例时，不能动系统 DNS：那是人家正在服务的
+	// 状态。抢回来的话，它的 proxy 还在跑、界面还显示“运行中”，系统 DNS
+	// 却已经不是 127.0.0.1，规则会静默失效；而且记录被清掉之后，它之后
+	// 也没法正确恢复。
+	if !force && m.statusOf(record) == ownerLive {
+		return fmt.Errorf("%w: pid %d", ErrAnotherInstanceRunning, record.Owner.PID)
 	}
 	original := record.Original
 	if err := m.dns.Set(ctx, original); err != nil {

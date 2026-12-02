@@ -59,6 +59,11 @@ type Options struct {
 	UpstreamInterval time.Duration
 	// EncryptedDNS 探测系统自带加密 DNS，可为空。
 	EncryptedDNS EncryptedDNSDetector
+	// ManagerOptions 透传给 dnslifecycle.Manager 的选项。
+	//
+	// 主要是实例标识与进程探测这类平台差异，测试里用来构造“另一个实例
+	// 正在服务”的场景。
+	ManagerOptions []dnslifecycle.Option
 }
 
 // Runtime 是 DNS 模式的运行时。
@@ -101,7 +106,7 @@ func New(options Options) (*Runtime, error) {
 	}
 
 	runtime := &Runtime{options: options}
-	runtime.manager = dnslifecycle.NewManager(options.Store, options.SystemDNS, options.Launcher)
+	runtime.manager = dnslifecycle.NewManager(options.Store, options.SystemDNS, options.Launcher, options.ManagerOptions...)
 	runtime.resolver = dnsupstream.NewResolver(dnsupstream.Options{
 		Source:         options.UpstreamSource,
 		LocalAddresses: options.LocalAddresses,
