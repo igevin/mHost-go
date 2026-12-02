@@ -26,7 +26,7 @@ func (defaultProcessInspector) OwnedByApp(pid int) bool {
 	if err != nil {
 		return false
 	}
-	output, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=").CombinedOutput()
+	output, err := exec.Command("/bin/ps", "-p", strconv.Itoa(pid), "-o", "comm=").CombinedOutput()
 	if err != nil {
 		return false
 	}

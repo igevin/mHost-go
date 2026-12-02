@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/igevin/mHost-go/internal/elevate"
 )
@@ -14,6 +15,12 @@ const (
 	proxyShutdownFile = "proxy.shutdown"
 	proxyLogFile      = "proxy.log"
 )
+
+// privilegedTimeout 是提权调用的宽松上限。
+//
+// 授权框要留够时间让人输密码；但不能没有上限：调用方传了
+// context.Background() 时，授权框被忽略会让调用永远卡住。
+const privilegedTimeout = 5 * time.Minute
 
 type OSProxyLauncher struct {
 	proxyPath  string

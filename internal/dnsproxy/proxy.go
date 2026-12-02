@@ -30,6 +30,11 @@ func Start(listen, target string) (*Proxy, error) {
 		// 查询转回 53 会绕成死循环。
 		return nil, fmt.Errorf("target address %q would forward the query back to the proxy itself", target)
 	}
+	if targetAddress.Port == listenAddress.Port && targetAddress.IP.Equal(listenAddress.IP) {
+		// 监听与转发目标同一个地址：每收一个包就转回自己，收包的速度
+		// 永远追不上发包的速度。
+		return nil, fmt.Errorf("target address %q is the same as the listen address", target)
+	}
 	listener, err := net.ListenUDP("udp", listenAddress)
 	if err != nil {
 		if listenAddress.Port == 53 {

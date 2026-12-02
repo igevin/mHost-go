@@ -99,6 +99,13 @@ func TestProxy_RefusesToForwardToPort53(t *testing.T) {
 	}
 }
 
+func TestProxy_RefusesToForwardToItself(t *testing.T) {
+	// 监听与转发目标同一个地址：包会永远在 proxy 里打转。
+	if _, err := Start("127.0.0.1:0", "127.0.0.1:0"); err == nil {
+		t.Fatal("expected forwarding to the listen address to be refused")
+	}
+}
+
 func TestProxy_RefusesNonLoopbackAddresses(t *testing.T) {
 	if _, err := Start("0.0.0.0:0", "127.0.0.1:1053"); err == nil {
 		t.Fatal("expected a non-loopback listen address to be refused")

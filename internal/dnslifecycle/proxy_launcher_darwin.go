@@ -34,7 +34,11 @@ func (l *OSProxyLauncher) Start(ctx context.Context) (ProxyProcess, error) {
 		}
 	}
 	script := administratorScript(proxyCommand(l.proxyPath, l.runtimeDir))
-	output, err := exec.CommandContext(ctx, "/usr/bin/osascript", "-e", script).CombinedOutput()
+	// 授权框要留够时间让人输密码，所以给宽松的上限；调用方的 ctx 仍然
+	// 优先。跟 networksetup 的写操作保持同一套策略。
+	privilegedCtx, cancel := context.WithTimeout(ctx, privilegedTimeout)
+	defer cancel()
+	output, err := exec.CommandContext(privilegedCtx, "/usr/bin/osascript", "-e", script).CombinedOutput()
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, fmt.Errorf("authorize DNS proxy: %w", ctxErr)
@@ -64,7 +68,7 @@ func (l *OSProxyLauncher) OwnedByApp(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	output, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=").CombinedOutput()
+	output, err := exec.Command("/bin/ps", "-p", strconv.Itoa(pid), "-o", "comm=").CombinedOutput()
 	if err != nil {
 		return false
 	}
@@ -87,7 +91,7 @@ func (l *OSProxyLauncher) StopStale(ctx context.Context) error {
 		l.cleanup()
 		return nil
 	}
-	output, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "comm=").CombinedOutput()
+	output, err := exec.CommandContext(ctx, "/bin/ps", "-p", strconv.Itoa(pid), "-o", "comm=").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("inspect stale proxy: %w: %s", err, output)
 	}
@@ -157,7 +161,9 @@ func (p *OSProxyProcess) Stop(ctx context.Context) error {
 
 func (p *OSProxyProcess) signal(ctx context.Context, signal string) error {
 	command := fmt.Sprintf("/bin/kill -%s %d", signal, p.pid)
-	output, err := exec.CommandContext(ctx, "/usr/bin/osascript", "-e", administratorScript(command)).CombinedOutput()
+	privilegedCtx, cancel := context.WithTimeout(ctx, privilegedTimeout)
+	defer cancel()
+	output, err := exec.CommandContext(privilegedCtx, "/usr/bin/osascript", "-e", administratorScript(command)).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("authorize proxy signal: %w", elevate.Classify(err, output))
 	}
