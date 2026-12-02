@@ -8,6 +8,7 @@
 // 改版本时改两处：这里的常量，和仓库根目录的 mygo.json。
 package version
 
-// Version 是应用版本。发布线用 v 前缀的 tag（如 v0.1.0-alpha），
-// 与本常量保持一致。
-const Version = "0.1.2-alpha"
+// Version 是应用版本。发布线用 v 前缀的 tag（如 v0.1.2、v0.1.2-alpha），
+// 与本常量保持一致：发布脚本会拿 tag 去掉 v 前缀后与本常量比对，对不上
+// 就直接拒绝发布。
+const Version = "0.1.2"

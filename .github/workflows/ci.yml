@@ -62,6 +62,11 @@ jobs:
           bash scripts/create-signing-cert_test.sh
           bash scripts/import-signing-cert_test.sh
 
+      # 发布脚本的预发布/正式版判定：判错会让 Alpha 抢 Latest 标记（或把正式版
+      # 藏成预发布），而且只有真发版时才会暴露。
+      - name: Test the release publishing script
+        run: bash scripts/publish-release_test.sh
+
       # shell 脚本的可移植性：macOS 自带的 bash 3.2 与 Linux 的 bash 5 对
       # 「变量引用后紧跟多字节字符」的解析不同，这类问题在 Linux 上跑不出来，
       # 只有 macOS runner 上才炸（发 v0.1.1-alpha 时在发布说明那步炸过一次）。

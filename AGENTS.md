@@ -19,6 +19,13 @@
 - **MR 默认目标**：开 `Merge Request` / `Pull Request` 时，默认目标分支是 `master` / `main`。
 
 
+## 提交约定
+
+- commit message 末尾**不要**添加任何 `Co-Authored-By:` trailer。
+- 也不要把 git 历史里已有的 trailer 当作惯例照抄——提交信息只写改动本身。
+- PR 描述末尾同样不要加 `🤖 Generated with ...` 之类的生成标记。
+
+
 ## 本地配置文件保护（gitignored 文件）
 
 

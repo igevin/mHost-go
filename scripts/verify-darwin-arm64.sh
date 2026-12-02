@@ -201,10 +201,11 @@ signing_identity=""
   shasum -a 256 "$(basename "$dmg")" >SHA256SUMS
 )
 
-# tag 的发布线版本与应用包版本是两套编号，不一致是正常的，但记下来，
-# 发布说明里两个都写清楚，别让下载文件名和 Release 标题对不上。
+# tag 的发布线版本与应用包版本必须一致：发布脚本会拿 tag 去掉 v 前缀后与
+# mygo.json 的 version 比对，不一致直接拒绝发布。这里只提醒，不拦——
+# 真正的门禁在 publish 步骤（产物都打完了才拦就晚了，这里早一步提醒）。
 if [ -n "$tag" ] && [ "${tag#v}" != "$app_version" ]; then
-  printf '提示：tag %s 与应用包版本 %s 不同（发布线与应用版本是两套编号）\n' \
+  printf '警告：tag %s 与应用包版本 %s 不一致，发布步骤会拒绝发布\n' \
     "$tag" "$app_version"
 fi
 

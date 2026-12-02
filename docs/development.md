@@ -325,9 +325,13 @@ git tag -a v0.1 -m "Release v0.1"
 git push origin v0.1
 ```
 
-工作流跑完，tag 下会出现一个**已发布的 prerelease**，资产包括 `.dmg`、`mHost-go.app.zip`、`SHA256SUMS`、`build-metadata.txt`。
+工作流跑完，tag 下会出现一个**已发布**的 Release，资产包括 `.dmg`、`mHost-go.app.zip`、`SHA256SUMS`、`build-metadata.txt`。
 
-产物直接挂在 tag 页面上（`https://github.com/igevin/mHost-go/releases/tag/v0.1.0-alpha` 的 Assets 区），下载者不用去 Actions 里翻 artifact。Release 标成 prerelease 而不是正式版，是因为这还是 Alpha：版本号带 `-alpha`，页面明确写「预发布」，也不会被当成 Latest 版本。
+产物直接挂在 tag 页面上（`https://github.com/igevin/mHost-go/releases/tag/v0.1.2` 的 Assets 区），下载者不用去 Actions 里翻 artifact。Release 是不是 prerelease **由 tag 决定**：tag 带预发布后缀（`v0.1.2-alpha`）就是预发布，页面明确写「预发布」，也不抢 Latest；纯数字版本（`v0.1.2`）是正式版，会被标成 Latest。
+
+tag 必须等于应用版本：发布脚本（`scripts/publish-release.sh`）会比对 tag 去掉 `v` 前缀后的版本与 `mygo.json` 的 `version`，对不上直接拒绝发布（避免 Release 标题写 v0.1.3、下载的却是 0.1.2 的 DMG）。所以发版前要先改 `mygo.json` 和 `internal/app/version/version.go` 里的版本常量（两处必须一致，有测试盯着）。
+
+正式版（纯数字 tag）会抢 GitHub 的 Latest 标记，但补发旧 tag 不会：只有版本不低于当前 Latest 正式版时才拿 Latest。
 
 > 不用 draft 的原因：draft 的 Release 真实地址是 `.../releases/tag/untagged-<sha>`，而且**draft 的 asset 不出现在 tag 页面的 Assets 区**——那儿的计数只含 GitHub 自动生成的 Source code (zip/tar.gz)。用 draft 发布等于产物没挂到 tag 下，下载的人看到的只有源码。
 
@@ -341,7 +345,7 @@ git push origin v0.1
 | --- | --- | --- | --- |
 | `CI`（`ci.yml`） | push master / PR | ubuntu | 格式、vet、单测、竞态、交叉编译 |
 | `Alpha packaging`（`phase-2.yml`） | push master / PR | macOS | 打包 `.app` / DMG + 校验（含挂载 DMG 验镜像内容），上传 artifact |
-| `Release`（`release.yml`） | push `v*` tag | macOS | 打包 + 校验 + 发布该 tag 的 prerelease Release |
+| `Release`（`release.yml`） | push `v*` tag | macOS | 打包 + 校验 + 发布该 tag 的 Release（预发布标志按 tag 判定） |
 
 tag 的发布路径只在 `release.yml` 里，`phase-2.yml` 不监听 tag——否则同一个 tag 会打两次包，白白吃掉 macOS 分钟。
 
@@ -358,11 +362,11 @@ scripts/publish-release.sh publish v0.1 --dry-run
 
 `publish` 需要 `GH_TOKEN` 或 `GITHUB_TOKEN`，并且是幂等的：Release 已存在时覆盖同名 asset，不会因为重跑工作流而失败。
 
-### tag 版本与应用包版本不是一回事
+### tag 版本必须等于应用包版本
 
 应用版本只有一个来源：仓库根目录的 `mygo.json` 的 `version`。它同时决定打包出来的 `CFBundleShortVersionString`、DMG 文件名与应用运行时显示的版本；Go 侧的常量在 `internal/app/version`，并有测试盯着它跟 `mygo.json` 不漂移。
 
-发版时用同一个版本号打 tag（如 `v0.1.0-alpha` 对应应用版本 `0.1.0-alpha`），这样 Release 标题、下载到的文件名、应用显示的版本三者完全一致。改版本要同时改 `mygo.json` 和 `internal/app/version` 的常量，测试会拦住只改一处的情况。
+发版时用同一个版本号打 tag（如 `v0.1.2` 对应应用版本 `0.1.2`），这样 Release 标题、下载到的文件名、应用显示的版本三者完全一致。**两者不一致会被发布脚本直接拒绝**（`scripts/publish-release.sh`），校验脚本也会先给一次警告。改版本要同时改 `mygo.json` 和 `internal/app/version` 的常量，测试会拦住只改一处的情况。
 
 ## PR 会自动跑什么
 
