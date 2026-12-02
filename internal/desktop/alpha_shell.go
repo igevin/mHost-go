@@ -20,7 +20,7 @@ import (
 // Alpha 导航页：Hosts 为主链路；其余页面 #26 实现，本阶段标记未开放。
 // #35：Snapshots 页整合为 History（Apply 备份可恢复历史）。
 // #37：Settings 收敛为 Data（无可修改设置，只读数据信息）。
-var alphaNavTabs = []string{"Hosts", "History", "System Hosts", "Data"}
+var alphaNavTabs = []string{"Hosts", "DNS", "History", "System Hosts", "Data"}
 
 // AlphaModel 是 Hosts-only Alpha 的应用壳（#25/#26）：导航 +
 // Hosts 主链路 + 快照/系统 Hosts/设置页 + 启动信息展示。
@@ -28,12 +28,28 @@ var alphaNavTabs = []string{"Hosts", "History", "System Hosts", "Data"}
 // 写不可取消等沿用 #13 安全语义）。
 type AlphaModel struct {
 	Hosts *HostsWorkbenchModel
+	// DNS 是 DNS 模式的 Profile 工作台（#71）。DNS 规则与 hosts 规则
+	// 语义不同，分开成两个页面，用户不会以为同一条规则两边都生效。
+	DNS *DNSWorkbenchModel
 
 	Async    func(func()) // worker 侧执行（默认 goroutine）
 	Dispatch func(func()) // 主线程合并（App 注入 window.Update）
 
 	SelectedNav int
 	Boot        *alphaboot.Result
+	dnsLoaded   bool
+
+	// 退出门禁：hosts 与 DNS 两侧的未保存草稿合并成一个选择框。
+	// 两个选择框会让用户以为只处理了一边 —— 选了 hosts 的「保存并退出」
+	// 之后，DNS 的规则就被静默丢掉了。
+	quitPrompt      bool
+	quitPromptHosts int
+	quitPromptDNS   int
+	// onSafeToQuit 是 App 注入的“可以安全退出了”回调。
+	onSafeToQuit func()
+	// problem 是壳层自己的问题横幅：跨页可见。只写在某一页的横幅里，
+	// 用户停在别的页面时看到的就是“按了没反应”。
+	problem     *app.UIError
 	bannerShown bool
 	started     bool
 	closed      atomic.Bool
@@ -81,12 +97,19 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 	hosts.Admin = boot.Service
 	hosts.Picker = picker
 	hosts.Chromeless = true
-	return &AlphaModel{
+	model := &AlphaModel{
 		Hosts:    hosts,
 		Boot:     boot,
 		Async:    func(fn func()) { go fn() },
 		Dispatch: func(fn func()) { fn() },
 	}
+	if boot.DNS != nil {
+		dns := NewDNSWorkbenchModel(boot.DNS)
+		dns.Admin = boot.DNS
+		dns.Picker = picker
+		model.DNS = dns
+	}
+	return model
 }
 
 // DirectoryPicker 让 App 给原生选择器挂父窗口（与存储 Workbench 同机制）。
@@ -110,12 +133,13 @@ func (m *AlphaModel) View(c *ui.Context) {
 	ui.Column(c).Fill().Children(func() {
 		ui.Row(c).Gap(12).Padding(10, 20).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
 			ui.Text(c, appname.Name).FontSize(20).Bold()
-			ui.Badge(c, "Alpha · Hosts only")
+			ui.Badge(c, "Alpha · Hosts + DNS")
 			ui.Spacer(c)
 			if m.Hosts.busy() {
 				ui.Text(c, "working…").FontSize(12).TextColor(theme.TextMuted)
 			}
 		})
+		m.shellProblemBanner(c)
 		m.bootBanner(c)
 		ui.Row(c).Padding(8, 20, 0, 20).Children(func() {
 			ui.Tabs(c, &m.SelectedNav, alphaNavTabs...)
@@ -124,8 +148,10 @@ func (m *AlphaModel) View(c *ui.Context) {
 		case 0:
 			m.Hosts.View(c)
 		case 1:
-			m.historyView(c)
+			m.dnsView(c)
 		case 2:
+			m.historyView(c)
+		case 3:
 			m.systemHostsView(c)
 		default:
 			m.dataView(c)
@@ -134,6 +160,107 @@ func (m *AlphaModel) View(c *ui.Context) {
 		// 按 Cmd-Q 被拦截时由壳层补渲染，避免"无反应、无提示"。
 		if m.SelectedNav != 0 {
 			m.Hosts.pendingQuitDialog(c)
+		}
+		// 退出门禁的选择框由壳层渲染：任何页面按 Cmd-Q 都要能看到它，
+		// 提示只写在某一页的横幅里等于没有提示。
+		m.quitDialog(c)
+	})
+}
+
+// dnsView 渲染 DNS 模式的 Profile 页。首次进入时才加载列表：DNS 页
+// 不是默认页，没必要在启动时多读一遍磁盘。
+func (m *AlphaModel) dnsView(c *ui.Context) {
+	if m.DNS == nil {
+		m.comingSoonView(c, "DNS")
+		return
+	}
+	if !m.dnsLoaded {
+		m.dnsLoaded = true
+		m.DNS.Load()
+	}
+	m.DNS.View(c)
+}
+
+// quitDialog 是退出前的未保存草稿选择框。
+//
+// hosts 与 DNS 的草稿合成一个框：两边都有草稿时提示要说得清，否则
+// 用户会以为只处理了一边。
+func (m *AlphaModel) quitDialog(c *ui.Context) {
+	if !m.quitPrompt {
+		return
+	}
+	open := true
+	message := m.quitPromptMessage()
+	switch ui.AlertDialog(c, &open, "Unsaved changes", message, "Cancel", "Save All", "Quit Without Saving") {
+	case 1:
+		m.quitPrompt = false
+		m.saveAllAndQuit()
+	case 2:
+		m.quitPrompt = false
+		m.quitNow()
+	default:
+		if !open {
+			m.quitPrompt = false
+		}
+	}
+}
+
+// quitPromptMessage 组装退出提示的文案。
+func (m *AlphaModel) quitPromptMessage() string {
+	switch {
+	case m.quitPromptHosts > 0 && m.quitPromptDNS > 0:
+		return fmt.Sprintf("You have %d unsaved hosts profile(s) and %d unsaved DNS profile(s). Save them before quitting?",
+			m.quitPromptHosts, m.quitPromptDNS)
+	case m.quitPromptDNS > 0:
+		return fmt.Sprintf("You have %d unsaved DNS profile(s). Save them before quitting?", m.quitPromptDNS)
+	default:
+		return fmt.Sprintf("You have %d unsaved profile(s). Save them before quitting?", m.quitPromptHosts)
+	}
+}
+
+// saveAllAndQuit 保存两侧的草稿后退出。任一侧失败都保持应用打开并把
+// 原因呈现在壳层横幅上。
+func (m *AlphaModel) saveAllAndQuit() {
+	if m.DNS != nil && m.quitPromptDNS > 0 {
+		m.DNS.SaveAllAsync(func(err error) {
+			if err != nil {
+				m.setShellProblem("Could not save the DNS profiles; the app will stay open.", err)
+				return
+			}
+			m.Hosts.SaveAllAndQuit()
+		})
+		return
+	}
+	m.Hosts.SaveAllAndQuit()
+}
+
+// setShellProblem 在壳层横幅上显示一个问题。
+func (m *AlphaModel) setShellProblem(message string, err error) {
+	detail := ""
+	if err != nil {
+		detail = err.Error()
+	}
+	m.problem = &app.UIError{Kind: app.ErrorWrite, Message: message, Detail: detail}
+}
+
+// quitNow 结束退出流程。
+func (m *AlphaModel) quitNow() {
+	if m.onSafeToQuit != nil {
+		m.onSafeToQuit()
+	}
+}
+
+// shellProblemBanner 是壳层的问题横幅：跨页可见。
+func (m *AlphaModel) shellProblemBanner(c *ui.Context) {
+	if m.problem == nil {
+		return
+	}
+	theme := c.Theme()
+	problem := *m.problem
+	ui.Row(c).Gap(10).Padding(10, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, problem.Message).Bold().Grow(1).MinWidth(0)
+		if ui.Button(c, "Dismiss").Clicked() {
+			m.problem = nil
 		}
 	})
 }
@@ -639,15 +766,75 @@ func (m *AlphaModel) dataPathRow(c *ui.Context, label, path string) {
 }
 
 // 生命周期与 App 接线：全部委托给 Hosts 主链路。
-func (m *AlphaModel) RequestQuit() bool { return m.Hosts.RequestQuit() }
-func (m *AlphaModel) CancelQuit()       { m.Hosts.CancelQuit() }
+// RequestQuit 把退出请求转给 Hosts 主链路，并在 DNS 侧有未保存草稿时
+// 弹选择框。
+//
+// 两侧的门禁要分开处理：hosts 侧有草稿时由 hosts 自己的对话框接手；
+// hosts 侧干净、但 DNS 侧有草稿时，这里弹自己的选择框。直接 return
+// false 而不给出路会把应用变成退不出去。
+func (m *AlphaModel) RequestQuit() bool {
+	// 编辑器里的改动是一帧一帧折回草稿的：用户敲完最后一个字符立刻按
+	// Cmd-Q，那一笔可能还没折进去。先同步一次，别把刚输入的内容丢掉。
+	m.Hosts.SyncFromEditor()
+	if m.DNS != nil {
+		m.DNS.SyncFromEditor()
+	}
+	// hosts 正在写系统 hosts：等它写完（hosts 自己的门禁会等）。
+	if m.Hosts.Phase == HostsPhaseApplying {
+		return m.Hosts.RequestQuit()
+	}
+	hostsCount := m.Hosts.unsavedDraftCount()
+	dnsCount := 0
+	if m.DNS != nil {
+		dnsCount = m.DNS.UnsavedDraftCount()
+	}
+	if hostsCount > 0 || dnsCount > 0 {
+		m.quitPrompt = true
+		m.quitPromptHosts = hostsCount
+		m.quitPromptDNS = dnsCount
+		return false
+	}
+	return m.Hosts.RequestQuit()
+}
+
+// CancelQuit 取消退出请求。
+func (m *AlphaModel) CancelQuit() {
+	m.Hosts.CancelQuit()
+	m.quitPrompt = false
+}
 func (m *AlphaModel) Close() error {
 	m.closed.Store(true)
+	if m.DNS != nil {
+		_ = m.DNS.Close()
+	}
 	return m.Hosts.Close()
 }
 func (m *AlphaModel) SetDispatch(fn func(func())) {
 	m.Dispatch = fn
 	m.Hosts.SetDispatch(fn)
+	if m.DNS != nil {
+		m.DNS.SetDispatch(fn)
+	}
 }
-func (m *AlphaModel) SetOnSafeToQuit(fn func()) { m.Hosts.SetOnSafeToQuit(fn) }
+
+// SetOnSafeToQuit 记录“可以安全退出”的回调。
+//
+// hosts 侧拿到的不是回调本身，而是壳层的合并门禁：hosts 的任何退出
+// 路径（含 apply 写入结束后）都要先过一遍，否则 DNS 侧的未保存草稿
+// 会被静默丢弃。
+func (m *AlphaModel) SetOnSafeToQuit(fn func()) {
+	m.onSafeToQuit = fn
+	m.Hosts.SetOnSafeToQuit(m.gateSafeQuit)
+}
+
+// gateSafeQuit 是退出前的最后一道门：DNS 侧还有未保存草稿时弹选择框。
+func (m *AlphaModel) gateSafeQuit() {
+	if m.DNS != nil && m.DNS.HasUnsavedDrafts() {
+		m.quitPrompt = true
+		m.quitPromptHosts = m.Hosts.unsavedDraftCount()
+		m.quitPromptDNS = m.DNS.UnsavedDraftCount()
+		return
+	}
+	m.quitNow()
+}
 func (m *AlphaModel) SetProblem(p *app.UIError) { m.Hosts.SetProblem(p) }

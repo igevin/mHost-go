@@ -1,0 +1,839 @@
+package desktop
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync/atomic"
+
+	"github.com/egoist/mygo/ui/editor"
+	app "github.com/igevin/mHost-go/internal/app"
+	"github.com/igevin/mHost-go/internal/app/appname"
+	"github.com/igevin/mHost-go/internal/dnsprofile"
+)
+
+// DNSPhase 是 DNS 工作台的阶段。
+type DNSPhase string
+
+const (
+	DNSPhaseIdle      DNSPhase = "idle"
+	DNSPhaseLoading   DNSPhase = "loading"
+	DNSPhaseSaving    DNSPhase = "saving"
+	DNSPhaseOperating DNSPhase = "operating"
+)
+
+// dnsDraft 是一个 DNS Profile 的编辑草稿。
+type dnsDraft struct {
+	content      string
+	savedContent string
+	revision     uint64
+}
+
+// DNSWorkbenchModel 是 DNS Profile 的管理工作台（#71）。
+//
+// 信息架构沿用源项目：Profile 分模式管理，DNS 模式与 hosts 模式互不
+// 干扰。编辑面用文本编辑器 + 行内诊断（#16 交互模型）：用户写下的
+// 域名写法就是运行时编译的写法。
+//
+// 状态归主线程所有；worker 的结果通过 Dispatch 合并回来。
+type DNSWorkbenchModel struct {
+	Service  app.DNSService
+	Admin    app.DNSAdmin
+	Async    func(func())
+	Dispatch func(func())
+
+	Profiles   []app.DNSProfile
+	SelectedID string
+	Editor     *editor.State
+
+	Phase     DNSPhase
+	Problem   *app.UIError
+	Info      string
+	BusyLabel string
+
+	PendingCreate bool
+	PendingRename string
+	PendingDelete string
+	createName    string
+	renameName    string
+
+	problemDetailsOpen bool
+
+	Picker        app.DirectoryPicker
+	ImportResults []app.ProfileImportResult
+
+	drafts            map[string]*dnsDraft
+	operation         uint64
+	cancel            context.CancelFunc
+	closed            atomic.Bool
+	diagnosticVersion uint64
+}
+
+// NewDNSWorkbenchModel 构造 DNS 工作台。
+func NewDNSWorkbenchModel(service app.DNSService) *DNSWorkbenchModel {
+	return &DNSWorkbenchModel{
+		Service:  service,
+		Async:    func(fn func()) { go fn() },
+		Dispatch: func(fn func()) { fn() },
+		Phase:    DNSPhaseIdle,
+		Editor: &editor.State{
+			Buffer:         newDNSBuffer(""),
+			Label:          "DNS rules",
+			KeepScrollbars: true,
+			LineNumbers:    editor.LineNumbersOn,
+		},
+		drafts: map[string]*dnsDraft{},
+	}
+}
+
+// newDNSBuffer 建一个装 DNS 规则文本的编辑器缓冲。
+func newDNSBuffer(content string) *editor.Buffer {
+	buffer := editor.NewBuffer(content)
+	buffer.SetLanguage(DNSLanguage())
+	return buffer
+}
+
+// Title 是窗口与托盘标题。
+func (m *DNSWorkbenchModel) Title() string {
+	return appname.Name + " · DNS Profiles"
+}
+
+// SetDispatch, SetOnSafeToQuit and SetProblem wire the model into App.
+func (m *DNSWorkbenchModel) SetDispatch(fn func(func()))     { m.Dispatch = fn }
+func (m *DNSWorkbenchModel) SetOnSafeToQuit(fn func())       {}
+func (m *DNSWorkbenchModel) SetProblem(problem *app.UIError) { m.Problem = problem }
+
+// Load 读取 DNS Profile 列表。
+func (m *DNSWorkbenchModel) Load() {
+	if m.busy() || m.Service == nil {
+		return
+	}
+	id, ctx := m.beginOperation()
+	m.Phase = DNSPhaseLoading
+	m.BusyLabel = "Loading DNS profiles…"
+	m.Problem = nil
+	m.runAsync(func() {
+		profiles, err := m.Service.ListDNSProfiles(ctx)
+		m.dispatch(func() {
+			if !m.current(id) {
+				return
+			}
+			if err != nil {
+				m.setError("load", err)
+				return
+			}
+			m.Profiles = profiles
+			m.Phase = DNSPhaseIdle
+			m.finishOperation()
+			if m.SelectedID == "" && len(profiles) > 0 {
+				m.switchToProfile(profiles[0].ID)
+			}
+		})
+	})
+}
+
+// SelectProfile 切换当前编辑的 Profile。草稿按 Profile 存在内存里，
+// 切换本身不丢数据。
+func (m *DNSWorkbenchModel) SelectProfile(profileID string) {
+	if m.busy() || profileID == "" || profileID == m.SelectedID {
+		return
+	}
+	m.switchToProfile(profileID)
+}
+
+func (m *DNSWorkbenchModel) switchToProfile(profileID string) {
+	if draft, ok := m.drafts[profileID]; ok {
+		m.presentDraft(profileID, draft)
+		return
+	}
+	id, ctx := m.beginOperation()
+	m.Phase = DNSPhaseLoading
+	m.BusyLabel = "Loading profile…"
+	m.Problem = nil
+	m.runAsync(func() {
+		detail, err := m.Service.LoadDNSProfile(ctx, profileID)
+		m.dispatch(func() {
+			if !m.current(id) {
+				return
+			}
+			if err != nil {
+				m.setError("load_profile", err)
+				return
+			}
+			draft := &dnsDraft{content: detail.Content, savedContent: detail.Content, revision: detail.Revision}
+			m.drafts[profileID] = draft
+			m.presentDraft(profileID, draft)
+			m.Phase = DNSPhaseIdle
+			m.finishOperation()
+		})
+	})
+}
+
+func (m *DNSWorkbenchModel) presentDraft(profileID string, draft *dnsDraft) {
+	m.SelectedID = profileID
+	m.BusyLabel = ""
+	m.Editor.ReadOnly = m.profileProtected(profileID)
+	m.Editor.Buffer.Reset(draft.content)
+	m.diagnosticVersion = 0
+}
+
+func (m *DNSWorkbenchModel) profileProtected(profileID string) bool {
+	for _, profile := range m.Profiles {
+		if profile.ID == profileID {
+			return profile.Protected
+		}
+	}
+	return false
+}
+
+func (m *DNSWorkbenchModel) currentDraft() *dnsDraft {
+	return m.drafts[m.SelectedID]
+}
+
+// editorContent 返回编辑器当前内容。
+func (m *DNSWorkbenchModel) editorContent() string {
+	return m.Editor.Buffer.String()
+}
+
+// SyncFromEditor 把编辑器的改动折进草稿。视图每帧调一次；测试直接调。
+func (m *DNSWorkbenchModel) SyncFromEditor() {
+	draft := m.currentDraft()
+	if draft == nil {
+		return
+	}
+	content := m.editorContent()
+	if content == draft.content {
+		return
+	}
+	draft.content = content
+}
+
+// Modified 报告当前草稿是否有未保存改动。
+func (m *DNSWorkbenchModel) Modified() bool {
+	draft := m.currentDraft()
+	return draft != nil && draft.content != draft.savedContent
+}
+
+// HasUnsavedDrafts 报告是否有任何 Profile 的草稿没保存。
+//
+// 不能只看当前选中的那个：用户可以在 A、B 两个 Profile 上都有未保存的
+// 编辑，切到 B 之后退出，A 的编辑就被静默丢掉了。
+func (m *DNSWorkbenchModel) HasUnsavedDrafts() bool {
+	return m.UnsavedDraftCount() > 0
+}
+
+// UnsavedDraftCount 返回未保存的草稿数量。
+func (m *DNSWorkbenchModel) UnsavedDraftCount() int {
+	count := 0
+	for _, draft := range m.drafts {
+		if draft != nil && draft.content != draft.savedContent {
+			count++
+		}
+	}
+	return count
+}
+
+// SaveAllAsync 保存所有未保存的草稿，完成后回调 onDone（界面线程）。
+//
+// 任一保存失败就停下并把错误交给调用方：不能让用户以为「都保存了」。
+func (m *DNSWorkbenchModel) SaveAllAsync(onDone func(error)) {
+	if m.Service == nil {
+		if onDone != nil {
+			onDone(nil)
+		}
+		return
+	}
+	// 快照必须在界面线程上取：worker 里遍历 m.drafts 会和界面线程的
+	// 写入（切换 Profile、新建、删除、每帧的 SyncFromEditor）撞在一起 ——
+	// Go 会直接 fatal（concurrent map iteration and map write），半截文本
+	// 也可能被存进 Profile。
+	type pendingSave struct {
+		profileID string
+		content   string
+		revision  uint64
+	}
+	pending := make([]pendingSave, 0, len(m.drafts))
+	for profileID, draft := range m.drafts {
+		if draft == nil || draft.content == draft.savedContent {
+			continue
+		}
+		pending = append(pending, pendingSave{profileID: profileID, content: draft.content, revision: draft.revision})
+	}
+	if len(pending) == 0 {
+		if onDone != nil {
+			onDone(nil)
+		}
+		return
+	}
+	id, ctx := m.beginOperation()
+	m.Phase = DNSPhaseSaving
+	m.BusyLabel = "Saving profiles…"
+	m.Problem = nil
+	m.runAsync(func() {
+		var saveErr error
+		for _, item := range pending {
+			detail, err := m.Service.SaveDNSProfile(ctx, item.profileID, item.content, item.revision)
+			if err != nil {
+				saveErr = err
+				break
+			}
+			m.dispatch(func() {
+				if draft := m.drafts[item.profileID]; draft != nil {
+					draft.content = detail.Content
+					draft.savedContent = detail.Content
+					draft.revision = detail.Revision
+				}
+				// 服务端会规范化文本（丢空行、合并空格、补尾换行）：编辑器
+				// 里必须换成规范化后的版本。否则下一帧 SyncFromEditor 会把
+				// 原文写回草稿，基线立刻对不上 —— 界面显示“未保存”，退出
+				// 时还会反复弹同一个对话框。
+				if item.profileID == m.SelectedID {
+					m.Editor.Buffer.Reset(detail.Content)
+					m.diagnosticVersion = 0
+				}
+				m.replaceProfile(detail.DNSProfile)
+			})
+		}
+		m.dispatch(func() {
+			if !m.current(id) {
+				return
+			}
+			m.Phase = DNSPhaseIdle
+			m.finishOperation()
+			if onDone != nil {
+				onDone(saveErr)
+			}
+		})
+	})
+}
+
+// Save 保存当前草稿。
+func (m *DNSWorkbenchModel) Save() {
+	draft := m.currentDraft()
+	if draft == nil || m.busy() || m.Service == nil {
+		return
+	}
+	if draft.content == draft.savedContent {
+		return
+	}
+	content := draft.content
+	revision := draft.revision
+	// 目标 Profile 必须先快照：SelectedID 归界面线程所有，在 worker
+	// 里读它既可能读到切换后的另一个 Profile，也是跨线程读。
+	profileID := m.SelectedID
+	id, ctx := m.beginOperation()
+	m.Phase = DNSPhaseSaving
+	m.BusyLabel = "Saving…"
+	m.Problem = nil
+	m.runAsync(func() {
+		detail, err := m.Service.SaveDNSProfile(ctx, profileID, content, revision)
+		m.dispatch(func() {
+			if !m.current(id) {
+				return
+			}
+			if err != nil {
+				m.setError("save", err)
+				return
+			}
+			m.applySavedDetail(detail)
+			m.Phase = DNSPhaseIdle
+			m.finishOperation()
+		})
+	})
+}
+
+// applySavedDetail 用服务端返回的规范化内容更新草稿基线：真实服务
+// 保存后会重新渲染文本（多域名行拆行、空行丢弃等），草稿基线必须一并
+// 同步，否则保存后仍显示未保存。
+func (m *DNSWorkbenchModel) applySavedDetail(detail app.DNSProfileDetail) {
+	draft := m.drafts[detail.ID]
+	if draft == nil {
+		return
+	}
+	draft.content = detail.Content
+	draft.savedContent = detail.Content
+	draft.revision = detail.Revision
+	m.replaceProfile(detail.DNSProfile)
+	m.Editor.Buffer.Reset(detail.Content)
+	m.diagnosticVersion = 0
+}
+
+// replaceProfile 用新的元信息替换列表里的条目。
+func (m *DNSWorkbenchModel) replaceProfile(profile app.DNSProfile) {
+	for i := range m.Profiles {
+		if m.Profiles[i].ID == profile.ID {
+			m.Profiles[i] = profile
+			return
+		}
+	}
+	m.Profiles = append(m.Profiles, profile)
+}
+
+// --- 管理面 ---
+
+// RequestCreateProfile 打开新建对话框。
+func (m *DNSWorkbenchModel) RequestCreateProfile() {
+	if m.busy() || m.Admin == nil {
+		return
+	}
+	m.PendingCreate = true
+	m.createName = ""
+	m.Problem = nil
+}
+
+// CancelCreateProfile 关闭新建对话框。
+func (m *DNSWorkbenchModel) CancelCreateProfile() {
+	m.PendingCreate = false
+	m.createName = ""
+}
+
+// ConfirmCreateProfile 按名称新建 Profile，内容用模板起步。
+func (m *DNSWorkbenchModel) ConfirmCreateProfile() {
+	if !m.PendingCreate || m.busy() || m.Admin == nil {
+		return
+	}
+	name := strings.TrimSpace(m.createName)
+	if name == "" {
+		m.setError("create_profile", &app.UIError{Kind: app.ErrorValidation, Message: "Profile name is required"})
+		return
+	}
+	id, ctx := m.beginOperation()
+	m.Phase = DNSPhaseOperating
+	m.BusyLabel = "Creating…"
+	m.Problem = nil
+	m.runAsync(func() {
+		detail, err := m.Admin.CreateDNSProfile(ctx, name, dnsprofile.Template())
+		m.dispatch(func() {
+			if !m.current(id) {
+				return
+			}
+			if err != nil {
+				m.setError("create_profile", err)
+				return
+			}
+			m.PendingCreate = false
+			m.createName = ""
+			m.drafts[detail.ID] = &dnsDraft{content: detail.Content, savedContent: detail.Content, revision: detail.Revision}
+			m.replaceProfile(detail.DNSProfile)
+			m.presentDraft(detail.ID, m.drafts[detail.ID])
+			m.Info = fmt.Sprintf("Created %q.", detail.Name)
+			m.Phase = DNSPhaseIdle
+			m.finishOperation()
+		})
+	})
+}
+
+// RequestRenameProfile 打开重命名对话框。
+func (m *DNSWorkbenchModel) RequestRenameProfile() {
+	if m.busy() || m.Admin == nil || m.SelectedID == "" {
+		return
+	}
+	m.PendingRename = m.SelectedID
+	m.renameName = m.selectedProfileName()
+	m.Problem = nil
+}
+
+// CancelRenameProfile 关闭重命名对话框。
+func (m *DNSWorkbenchModel) CancelRenameProfile() {
+	m.PendingRename = ""
+	m.renameName = ""
+}
+
+// ConfirmRenameProfile 提交重命名。
+func (m *DNSWorkbenchModel) ConfirmRenameProfile() {
+	if m.PendingRename == "" || m.busy() || m.Admin == nil {
+		return
+	}
+	name := strings.TrimSpace(m.renameName)
+	if name == "" {
+		m.setError("rename_profile", &app.UIError{Kind: app.ErrorValidation, Message: "Profile name is required"})
+		return
+	}
+	profileID := m.PendingRename
+	id, ctx := m.beginOperation()
+	m.Phase = DNSPhaseOperating
+	m.BusyLabel = "Renaming…"
+	m.Problem = nil
+	m.runAsync(func() {
+		detail, err := m.Admin.RenameDNSProfile(ctx, profileID, name)
+		m.dispatch(func() {
+			if !m.current(id) {
+				return
+			}
+			if err != nil {
+				m.setError("rename_profile", err)
+				return
+			}
+			m.PendingRename = ""
+			m.renameName = ""
+			// 重命名会更新 UpdatedAt，也就是修订号：草稿里的修订号不
+			// 同步的话，下一次 Save 的 baseRevision 校验必然失败，用户
+			// 只会看到“保存一直报 stale”。
+			if draft := m.drafts[profileID]; draft != nil {
+				draft.revision = detail.Revision
+			}
+			m.replaceProfile(detail.DNSProfile)
+			m.Info = fmt.Sprintf("Renamed to %q.", detail.Name)
+			m.Phase = DNSPhaseIdle
+			m.finishOperation()
+		})
+	})
+}
+
+// DuplicateProfile 复制当前 Profile。
+func (m *DNSWorkbenchModel) DuplicateProfile() {
+	if m.busy() || m.Admin == nil || m.SelectedID == "" {
+		return
+	}
+	profileID := m.SelectedID
+	id, ctx := m.beginOperation()
+	m.Phase = DNSPhaseOperating
+	m.BusyLabel = "Duplicating…"
+	m.Problem = nil
+	m.runAsync(func() {
+		detail, err := m.Admin.DuplicateDNSProfile(ctx, profileID)
+		m.dispatch(func() {
+			if !m.current(id) {
+				return
+			}
+			if err != nil {
+				m.setError("duplicate_profile", err)
+				return
+			}
+			m.drafts[detail.ID] = &dnsDraft{content: detail.Content, savedContent: detail.Content, revision: detail.Revision}
+			m.replaceProfile(detail.DNSProfile)
+			m.presentDraft(detail.ID, m.drafts[detail.ID])
+			m.Info = fmt.Sprintf("Created %q.", detail.Name)
+			m.Phase = DNSPhaseIdle
+			m.finishOperation()
+		})
+	})
+}
+
+// ToggleProfileEnabled 切换当前 Profile 的启用标记。
+func (m *DNSWorkbenchModel) ToggleProfileEnabled() {
+	if m.busy() || m.Admin == nil || m.SelectedID == "" {
+		return
+	}
+	profile := m.selectedProfile()
+	if profile == nil {
+		return
+	}
+	profileID := profile.ID
+	enabled := !profile.Enabled
+	id, ctx := m.beginOperation()
+	m.Phase = DNSPhaseOperating
+	m.BusyLabel = "Updating…"
+	m.Problem = nil
+	m.runAsync(func() {
+		detail, err := m.Admin.SetDNSProfileEnabled(ctx, profileID, enabled)
+		m.dispatch(func() {
+			if !m.current(id) {
+				return
+			}
+			if err != nil {
+				m.setError("set_enabled", err)
+				return
+			}
+			// 启停同样会更新修订号：不同步的话之后保存必然 stale。
+			if draft := m.drafts[profileID]; draft != nil {
+				draft.revision = detail.Revision
+			}
+			m.replaceProfile(detail.DNSProfile)
+			m.Info = fmt.Sprintf("%q is now %s.", detail.Name, enabledLabel(detail.Enabled))
+			m.Phase = DNSPhaseIdle
+			m.finishOperation()
+		})
+	})
+}
+
+// RequestDeleteProfile 打开删除确认。
+func (m *DNSWorkbenchModel) RequestDeleteProfile() {
+	if m.busy() || m.Admin == nil || m.SelectedID == "" {
+		return
+	}
+	m.PendingDelete = m.SelectedID
+	m.Problem = nil
+}
+
+// CancelDeleteProfile 关闭删除确认。
+func (m *DNSWorkbenchModel) CancelDeleteProfile() {
+	m.PendingDelete = ""
+}
+
+// ConfirmDeleteProfile 删除 Profile 并清掉它的草稿。
+func (m *DNSWorkbenchModel) ConfirmDeleteProfile() {
+	if m.PendingDelete == "" || m.busy() || m.Admin == nil {
+		return
+	}
+	profileID := m.PendingDelete
+	name := m.profileName(profileID)
+	id, ctx := m.beginOperation()
+	m.Phase = DNSPhaseOperating
+	m.BusyLabel = "Deleting…"
+	m.Problem = nil
+	m.runAsync(func() {
+		err := m.Admin.DeleteDNSProfile(ctx, profileID)
+		m.dispatch(func() {
+			if !m.current(id) {
+				return
+			}
+			if err != nil {
+				m.setError("delete_profile", err)
+				return
+			}
+			m.PendingDelete = ""
+			delete(m.drafts, profileID)
+			m.removeProfile(profileID)
+			m.Info = fmt.Sprintf("Deleted %q.", name)
+			if m.SelectedID == profileID {
+				m.SelectedID = ""
+				if len(m.Profiles) > 0 {
+					m.switchToProfile(m.Profiles[0].ID)
+				} else {
+					m.Editor.Buffer.Reset("")
+				}
+			}
+			m.Phase = DNSPhaseIdle
+			m.finishOperation()
+		})
+	})
+}
+
+func (m *DNSWorkbenchModel) removeProfile(profileID string) {
+	kept := make([]app.DNSProfile, 0, len(m.Profiles))
+	for _, profile := range m.Profiles {
+		if profile.ID != profileID {
+			kept = append(kept, profile)
+		}
+	}
+	m.Profiles = kept
+}
+
+// ExportProfile 让用户选目录，把当前 Profile 导出成 .dns 文件。
+func (m *DNSWorkbenchModel) ExportProfile() {
+	if m.busy() || m.Admin == nil || m.Picker == nil || m.SelectedID == "" {
+		return
+	}
+	profileID := m.SelectedID
+	id, ctx := m.beginOperation()
+	m.Phase = DNSPhaseOperating
+	m.BusyLabel = "Exporting…"
+	m.Problem = nil
+	m.runAsync(func() {
+		dir, err := m.Picker.PickDirectory(ctx, app.DirectoryOptions{
+			Title:       "Export DNS Profile",
+			ButtonLabel: "Export Here",
+			Message:     "Choose the folder to write the .dns file into",
+		})
+		if err != nil {
+			if errors.Is(err, app.ErrPickerCancelled) {
+				m.dispatch(func() {
+					if m.current(id) {
+						m.Phase = DNSPhaseIdle
+						m.finishOperation()
+					}
+				})
+				return
+			}
+			m.dispatchError(id, "export_profile", err)
+			return
+		}
+		path, err := m.Admin.ExportDNSProfile(ctx, profileID, dir)
+		if err != nil {
+			m.dispatchError(id, "export_profile", err)
+			return
+		}
+		m.dispatch(func() {
+			if !m.current(id) {
+				return
+			}
+			m.Info = "Exported to " + path
+			m.Phase = DNSPhaseIdle
+			m.finishOperation()
+		})
+	})
+}
+
+// ImportFromDirectory 让用户选目录，导入其中的 .dns 文件并逐项回报
+// 结果（成功、跳过与失败原因）。
+func (m *DNSWorkbenchModel) ImportFromDirectory() {
+	if m.busy() || m.Admin == nil || m.Picker == nil {
+		return
+	}
+	id, ctx := m.beginOperation()
+	m.Phase = DNSPhaseOperating
+	m.BusyLabel = "Importing…"
+	m.Problem = nil
+	m.runAsync(func() {
+		dir, err := m.Picker.PickDirectory(ctx, app.DirectoryOptions{
+			Title:       "Import DNS Profiles",
+			ButtonLabel: "Choose Folder",
+			Message:     "Choose the folder that contains .dns files",
+		})
+		if err != nil {
+			if errors.Is(err, app.ErrPickerCancelled) {
+				m.dispatch(func() {
+					if m.current(id) {
+						m.Phase = DNSPhaseIdle
+						m.finishOperation()
+					}
+				})
+				return
+			}
+			m.dispatchError(id, "import_profiles", err)
+			return
+		}
+		paths, err := dnsFilesInDir(dir)
+		if err != nil {
+			m.dispatchError(id, "import_profiles", err)
+			return
+		}
+		results := make([]app.ProfileImportResult, 0, len(paths))
+		for _, path := range paths {
+			result, importErr := m.Admin.ImportDNSProfileFile(ctx, path)
+			if importErr != nil && result.Status != app.ProfileImportSkipped {
+				result.Reason = importErr.Error()
+			}
+			results = append(results, result)
+		}
+		m.dispatch(func() {
+			if !m.current(id) {
+				return
+			}
+			m.ImportResults = results
+			m.Phase = DNSPhaseIdle
+			m.finishOperation()
+			if len(results) == 0 {
+				m.Info = "No .dns files found in " + dir
+				return
+			}
+			m.Load()
+		})
+	})
+}
+
+// dnsFilesInDir 列出一个目录里的 .dns 文件（按名称排序）。
+func dnsFilesInDir(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".dns") {
+			continue
+		}
+		out = append(out, filepath.Join(dir, entry.Name()))
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// --- 辅助 ---
+
+func (m *DNSWorkbenchModel) selectedProfile() *app.DNSProfile {
+	for i := range m.Profiles {
+		if m.Profiles[i].ID == m.SelectedID {
+			return &m.Profiles[i]
+		}
+	}
+	return nil
+}
+
+func (m *DNSWorkbenchModel) selectedProfileName() string {
+	if profile := m.selectedProfile(); profile != nil {
+		return profile.Name
+	}
+	return ""
+}
+
+func (m *DNSWorkbenchModel) profileName(profileID string) string {
+	for _, profile := range m.Profiles {
+		if profile.ID == profileID {
+			return profile.Name
+		}
+	}
+	return ""
+}
+
+// enabledLabel 把启用状态翻译成可读文案。
+func enabledLabel(enabled bool) string {
+	if enabled {
+		return "enabled"
+	}
+	return "disabled"
+}
+
+func (m *DNSWorkbenchModel) busy() bool {
+	switch m.Phase {
+	case DNSPhaseLoading, DNSPhaseSaving, DNSPhaseOperating:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *DNSWorkbenchModel) beginOperation() (uint64, context.Context) {
+	if m.cancel != nil {
+		m.cancel()
+	}
+	m.operation++
+	ctx, cancel := context.WithCancel(context.Background())
+	m.cancel = cancel
+	return m.operation, ctx
+}
+
+func (m *DNSWorkbenchModel) current(id uint64) bool {
+	return !m.closed.Load() && id == m.operation
+}
+
+func (m *DNSWorkbenchModel) runAsync(fn func()) {
+	if m.closed.Load() {
+		return
+	}
+	m.Async(fn)
+}
+
+func (m *DNSWorkbenchModel) dispatch(fn func()) {
+	if m.closed.Load() {
+		return
+	}
+	m.Dispatch(fn)
+}
+
+func (m *DNSWorkbenchModel) dispatchError(id uint64, operation string, err error) {
+	m.dispatch(func() {
+		if m.current(id) {
+			m.setError(operation, err)
+		}
+	})
+}
+
+func (m *DNSWorkbenchModel) setError(operation string, err error) {
+	m.Problem = classifyUIError(operation, err)
+	m.Phase = DNSPhaseIdle
+	m.finishOperation()
+}
+
+func (m *DNSWorkbenchModel) finishOperation() {
+	if m.cancel != nil {
+		m.cancel()
+		m.cancel = nil
+	}
+}
+
+// Close 关闭模型：不再接受 worker 结果。
+func (m *DNSWorkbenchModel) Close() error {
+	m.closed.Store(true)
+	m.operation++
+	if m.cancel != nil {
+		m.cancel()
+		m.cancel = nil
+	}
+	return nil
+}

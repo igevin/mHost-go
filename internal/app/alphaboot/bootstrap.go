@@ -14,6 +14,7 @@ import (
 
 	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/app/datadir"
+	"github.com/igevin/mHost-go/internal/app/dnssvc"
 	"github.com/igevin/mHost-go/internal/app/hostssvc"
 	"github.com/igevin/mHost-go/internal/app/version"
 	"github.com/igevin/mHost-go/internal/storage"
@@ -24,9 +25,12 @@ const DefaultHostsPath = "/etc/hosts"
 
 // Result 是启动准备的结果。
 type Result struct {
-	DataDir   string             // 工作区根（v2 存储所在处）
-	HostsPath string             // 系统 hosts 路径
-	Service   *hostssvc.Service  // 真实 HostsService
+	DataDir   string            // 工作区根（v2 存储所在处）
+	HostsPath string            // 系统 hosts 路径
+	Service   *hostssvc.Service // 真实 HostsService
+	// DNS 是真实 DNSService（#71）。DNS Profile 与 hosts Profile 共用
+	// 同一份存储，只是模式与目录不同。
+	DNS       *dnssvc.Service
 	Migration *app.WriteReceipt  // 非 nil 表示本次启动完成了 v1→v2 迁移
 	Issues    []app.StorageIssue // 扫描/迁移产生的 informational issue
 	// ImportedFrom 非空表示本次启动把该目录里的历史数据复制到了
@@ -151,6 +155,7 @@ func Prepare(ctx context.Context, opts Options) (*Result, error) {
 	//（数组 vs 对象），共用会让迁移后的首次 Apply 因索引解析失败而整体
 	// 不可用（review 必须修复项）。
 	hostsService := hostssvc.New(dataDir, hostsPath, filepath.Join(dataDir, "apply-backups"), volume)
+	dnsService := dnssvc.New(dataDir, volume)
 
 	profiles, err := hostsService.ListProfiles(ctx)
 	if err != nil {
@@ -166,6 +171,7 @@ func Prepare(ctx context.Context, opts Options) (*Result, error) {
 		DataDir:      dataDir,
 		HostsPath:    hostsPath,
 		Service:      hostsService,
+		DNS:          dnsService,
 		Migration:    migration,
 		Issues:       issues,
 		ImportedFrom: importedFrom,
