@@ -50,6 +50,7 @@ func TestManager_StartRejectsAnotherLiveInstance(t *testing.T) {
 	launcher := &fakeLauncher{}
 	manager, store := newTestManager(t, dns, launcher)
 	manager = managerWithOwner(manager, Owner{PID: 999, Instance: "mine"}, true)
+	manager.inspector = &stubInspector{owned: map[int]bool{4242: true}}
 
 	// 另一个实例留下的恢复记录，且它还活着。
 	foreign := RecoveryRecord{Original: originalDNS, Owner: Owner{PID: 4242, Instance: "other"}}
@@ -170,6 +171,7 @@ func TestManager_RecoverRefusesToStealAnotherLiveInstance(t *testing.T) {
 	launcher := &fakeLauncher{}
 	manager, store := newTestManager(t, dns, launcher)
 	manager = managerWithOwner(manager, Owner{PID: 999, Instance: "mine"}, true)
+	manager.inspector = &stubInspector{owned: map[int]bool{4242: true}}
 
 	foreign := RecoveryRecord{Original: originalDNS, Owner: Owner{PID: 4242, Instance: "other"}}
 	if err := store.Save(foreign); err != nil {
@@ -243,6 +245,7 @@ func TestManager_RecoverForceRestoresDespiteAnotherInstance(t *testing.T) {
 	launcher := &fakeLauncher{}
 	manager, store := newTestManager(t, dns, launcher)
 	manager = managerWithOwner(manager, Owner{PID: 999, Instance: "mine"}, true)
+	manager.inspector = &stubInspector{owned: map[int]bool{4242: true}}
 
 	foreign := RecoveryRecord{Original: originalDNS, Owner: Owner{PID: 4242, Instance: "other"}}
 	if err := store.Save(foreign); err != nil {
@@ -254,5 +257,32 @@ func TestManager_RecoverForceRestoresDespiteAnotherInstance(t *testing.T) {
 	}
 	if got := dns.snapshot(); !reflect.DeepEqual(got, originalDNS) {
 		t.Fatalf("system DNS was not restored: %+v", got)
+	}
+}
+
+func TestFileStore_LoadsLegacyRecoveryRecord(t *testing.T) {
+	// 旧版本写的是裸的 DNSState：读不出来就会把恢复记录卡住，系统 DNS
+	// 一直指着 127.0.0.1。
+	dir := t.TempDir()
+	legacy := `{
+  "service": "Wi-Fi",
+  "kind": "manual",
+  "servers": ["1.1.1.1", "8.8.8.8"]
+}`
+	if err := os.WriteFile(filepath.Join(dir, "original-dns.json"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "recovery_pending"), []byte("DNS recovery required\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewFileStore(dir)
+	record, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load(): %v", err)
+	}
+	expected := DNSState{Service: "Wi-Fi", Kind: KindManual, Servers: []string{"1.1.1.1", "8.8.8.8"}}
+	if !reflect.DeepEqual(record.Original, expected) {
+		t.Fatalf("original = %+v, want %+v", record.Original, expected)
 	}
 }

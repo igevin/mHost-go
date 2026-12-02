@@ -27,6 +27,20 @@ type Source interface {
 	Servers(ctx context.Context) ([]string, error)
 }
 
+// FallbackSource 是能接收“接管前快照”的来源。
+//
+// 接管之后系统 DNS 指向 127.0.0.1，这时读到的上游就是自己。来源必须
+// 记住接管前的原始 DNS，读不到可用上游时用它兜底。这是显式契约，不靠
+// 类型断言碰运气：断言失败就意味着接管后没有上游。
+type FallbackSource interface {
+	Source
+	// SetFallback 记下接管前的原始 DNS。
+	//
+	// dhcp 表示接管前没有手动 DNS（DNS 由 DHCP 下发）：那种情况下上游
+	// 要跟着当前网络走，不能用接管前那一版。
+	SetFallback(servers []string, dhcp bool)
+}
+
 // Options 是 Resolver 的配置。
 type Options struct {
 	// Source 是系统 DNS 的来源，不能为空。

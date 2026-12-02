@@ -80,11 +80,13 @@ func (n *NetworkSetup) Set(ctx context.Context, state DNSState) error {
 		return fmt.Errorf("networksetup is only supported on macOS")
 	}
 	script := administratorScript(shellCommand("networksetup", arguments...))
-	// 提权调用不套内部超时：osascript 会阻塞等用户在密码框里输密码，
-	// 内部 deadline 会把“人类输密码”的时间算进去，用户超过 15 秒就被
-	// 杀掉，看到的只是超时。AppleScript 侧的超时已经被 elevate.Script
-	// 关掉，这里用调用方的 ctx 兜底。
-	output, err := n.runner.Run(ctx, "/usr/bin/osascript", "-e", script)
+	// 提权调用不套短超时：osascript 会阻塞等用户在密码框里输密码，短
+	// deadline 会把“人类输密码”的时间算进去，用户超过 15 秒就被杀掉，
+	// 看到的只是超时。给一个宽松的上限兜底（授权框一直没人管时不要
+	// 永远卡住），边界仍然以调用方的 ctx 为准。
+	privilegedCtx, cancel := context.WithTimeout(ctx, n.privilegedTimeout())
+	defer cancel()
+	output, err := n.runner.Run(privilegedCtx, "/usr/bin/osascript", "-e", script)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// 超时/取消要保留上下文错误，调用方靠它判断是不是自己放弃的。
@@ -171,6 +173,14 @@ func (n *NetworkSetup) readServers(ctx context.Context, service string) ([]strin
 		servers = append(servers, server)
 	}
 	return servers, nil
+}
+
+// privilegedTimeout 是提权调用的宽松上限。
+//
+// 授权框要留够时间让人输密码，所以给 5 分钟；但不能没有上限：调用方传了
+// context.Background() 时，授权框被忽略会让调用永远卡住。
+func (n *NetworkSetup) privilegedTimeout() time.Duration {
+	return 5 * time.Minute
 }
 
 func (n *NetworkSetup) withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {

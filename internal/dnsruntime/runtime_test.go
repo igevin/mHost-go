@@ -82,6 +82,13 @@ func (s *stubUpstreamSource) SetFallback(servers []string, dhcp bool) {
 	s.dhcp = dhcp
 }
 
+// plainUpstreamSource 是不支持兜底的上游来源。
+type plainUpstreamSource struct{}
+
+func (p *plainUpstreamSource) Servers(context.Context) ([]string, error) {
+	return nil, nil
+}
+
 func newTestRuntime(t *testing.T, upstream *stubUpstreamSource) (*Runtime, *stubSystemDNS, *stubLauncher) {
 	t.Helper()
 	system := &stubSystemDNS{
@@ -105,6 +112,21 @@ func newTestRuntime(t *testing.T, upstream *stubUpstreamSource) (*Runtime, *stub
 		t.Fatalf("New(): %v", err)
 	}
 	return runtime, system, launcher
+}
+
+func TestNewRejectsUpstreamSourceWithoutFallback(t *testing.T) {
+	// 上游来源不能接收接管前的快照：接管后系统 DNS 指向 127.0.0.1，
+	// 没有兜底就等于没有上游。这种事要早点报错，不能靠运行时的类型断言
+	// 悄悄跳过。
+	_, err := New(Options{
+		Store:          dnslifecycle.NewFileStore(t.TempDir()),
+		SystemDNS:      &stubSystemDNS{},
+		Launcher:       &stubLauncher{},
+		UpstreamSource: &plainUpstreamSource{},
+	})
+	if err == nil {
+		t.Fatal("expected the upstream source without fallback support to be rejected")
+	}
 }
 
 func TestRuntimeStartServesDNSAndTakesOverSystemDNS(t *testing.T) {

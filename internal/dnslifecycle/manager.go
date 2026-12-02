@@ -90,11 +90,10 @@ func NewManager(store Store, dns SystemDNS, launcher ProxyLauncher, options ...O
 		processAlive: defaultProcessAlive,
 		errors:       make(chan error, 1),
 	}
-	// launcher 能提权 proxy 的路径，用它判断“某个 PID 是不是本应用的
-	// 进程”：PID 会被复用，只看存活会把别的程序当成另一个实例。
-	if inspector, ok := launcher.(ProcessInspector); ok {
-		manager.inspector = inspector
-	}
+	// 身份校验用“应用自身”的可执行路径：owner 记的是应用进程的 PID，
+	// 不是 proxy 的 PID，拿 PID 去比 proxy 路径永远不相等，互斥检测会
+	// 形同虚设。
+	manager.inspector = defaultProcessInspector{}
 	for _, option := range options {
 		option(manager)
 	}

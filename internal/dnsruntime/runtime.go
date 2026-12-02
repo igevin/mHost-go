@@ -86,6 +86,11 @@ func New(options Options) (*Runtime, error) {
 	if options.UpstreamSource == nil {
 		return nil, fmt.Errorf("upstream source is required")
 	}
+	// 上游来源必须能接收接管前的快照：接管之后系统 DNS 指向 127.0.0.1，
+	// 读到的上游是自己，没有兜底就等于没有上游。
+	if _, ok := options.UpstreamSource.(dnsupstream.FallbackSource); !ok {
+		return nil, fmt.Errorf("upstream source must implement dnsupstream.FallbackSource")
+	}
 	listen := options.ServerListen
 	if listen == "" {
 		listen = defaultServerListen
@@ -192,17 +197,12 @@ func (r *Runtime) EncryptedDNS(ctx context.Context) (dnslifecycle.EncryptedDNSSt
 	return detector.Detect(ctx)
 }
 
-// fallbackSetter 是能接收“接管前原始 DNS”的上游来源。
-type fallbackSetter interface {
-	SetFallback(servers []string, dhcp bool)
-}
-
 // captureUpstreamFallback 把接管前的系统 DNS 记给上游来源。
 //
 // dhcp 表示接管前没有手动 DNS：那种情况下上游要跟着当前网络走，用
 // ipconfig 读 DHCP 下发的地址，而不是用接管前那一版（切网络后就过期了）。
 func (r *Runtime) captureUpstreamFallback(ctx context.Context) {
-	setter, ok := r.options.UpstreamSource.(fallbackSetter)
+	setter, ok := r.options.UpstreamSource.(dnsupstream.FallbackSource)
 	if !ok {
 		return
 	}

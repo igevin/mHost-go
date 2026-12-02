@@ -94,8 +94,20 @@ func (s *FileStore) Load() (RecoveryRecord, error) {
 	if err := json.Unmarshal(data, &record); err != nil {
 		return RecoveryRecord{}, fmt.Errorf("decode original DNS: %w", err)
 	}
-	if record.Original.Service == "" ||
-		(record.Original.Kind != KindManual && record.Original.Kind != KindDHCPEmpty) {
+	if record.Original.Service == "" {
+		// 旧版本写的是裸的 DNSState。读不出来就按旧结构再解析一次：
+		// 解析不了的话，恢复记录卡在那儿，系统 DNS 会一直指着 127.0.0.1，
+		// 用户只能手动删文件。
+		var legacy DNSState
+		if err := json.Unmarshal(data, &legacy); err != nil {
+			return RecoveryRecord{}, fmt.Errorf("decode original DNS: %w", err)
+		}
+		if legacy.Service == "" {
+			return RecoveryRecord{}, fmt.Errorf("invalid original DNS state")
+		}
+		record.Original = legacy
+	}
+	if record.Original.Kind != KindManual && record.Original.Kind != KindDHCPEmpty {
 		return RecoveryRecord{}, fmt.Errorf("invalid original DNS state")
 	}
 	return record, nil

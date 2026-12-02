@@ -6,3 +6,11 @@ package dnslifecycle
 func defaultProcessAlive(int) bool {
 	return false
 }
+
+// defaultProcessInspector 在非 macOS 上不做进程身份判断。
+type defaultProcessInspector struct{}
+
+// OwnedByApp 在非 macOS 上不做进程身份判断。
+func (defaultProcessInspector) OwnedByApp(int) bool {
+	return false
+}
