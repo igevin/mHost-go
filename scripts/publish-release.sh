@@ -8,11 +8,14 @@
 # 拆成两步，是为了让 workflow 在发布失败时仍然能上传 workflow artifact，
 # 至少留下可手工取回的构建产物。
 #
-# Release 建成已发布的 prerelease（不是 draft）：draft 的 Release 页面地址是
+# Release 建成已发布的（不是 draft）：draft 的 Release 页面地址是
 # .../releases/tag/untagged-<sha>，而且 draft 的 asset 不出现在 tag 页面的
 # Assets 区里——那儿的计数只含 GitHub 自动生成的 Source code (zip/tar.gz)。
 # 也就是说，用 draft 发布等于产物没挂在 tag 下，下载的人看到的只有源码。
-# prerelease 既有正常 tag 地址，页面明确标注是预发布，又不会被当成 Latest。
+#
+# prerelease 标志由 tag 决定：tag 带预发布后缀（v0.1.2-alpha）是预发布，
+# 纯数字版本（v0.1.2）是正式版——正式版拿 GitHub 的 Latest 标记，预发布不拿，
+# 免得 Alpha 抢正式版的位子。
 #
 # 真机验证（docs/phase-3/alpha-verification.md）因此落在发布之后：先发布
 # prerelease 让人能下载到产物，再在 M 系列 Mac 上验证；验证不通过就补发新
@@ -45,7 +48,7 @@ usage() {
   scripts/publish-release.sh publish <tag> [--dry-run]
 
   prepare  整理产物：压缩 .app、重算 SHA256SUMS、生成 RELEASE_NOTES.md
-  publish  创建或更新该 tag 的 Release（已发布的 prerelease），并上传 asset
+  publish  创建或更新该 tag 的 Release（已发布），并上传 asset
 EOF
   exit 2
 }
@@ -105,7 +108,31 @@ find_release_id() {
   printf '%s' "$first"
 }
 
-# 计算 SHA-256：macOS 自带 shasum，Linux 只有 sha256sum，两者输出格式一致
+# tag 是否是预发布：带预发布后缀（v0.1.2-alpha）算预发布，纯数字（v0.1.2）
+# 算正式版。发布脚本据此决定 Release 的 prerelease 标志与 Latest 标记。
+is_prerelease_tag() {
+  case "$1" in
+    *-*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Release 说明末尾那段按 tag 性质给：预发布与正式版的措辞不能一样。正式版
+# 照样是 ad-hoc 未公证包，不能因为“不是预发布”就把这点藏起来。
+release_kind_note() {
+  if is_prerelease_tag "$1"; then
+    printf '%s\n' \
+      "> 本 Release 为预发布（prerelease）：产物是 ad-hoc 自签名、未公证的 Alpha，" \
+      "> 下载后请按 docs/phase-3/alpha-verification.md 在 M 系列 Mac 真机验证。"
+  else
+    printf '%s\n' \
+      "> 本 Release 为正式版：产物仍是 ad-hoc 自签名、未公证（没有 Developer ID 证书），" \
+      "> 首次启动 Gatekeeper 会拦一下，放行方式见上文「安装」一节。" \
+      "> 建议按 docs/phase-3/alpha-verification.md 在 M 系列 Mac 上过一遍回归。"
+  fi
+}
+
+# 读取 SHA-256：macOS 自带 shasum，Linux 只有 sha256sum，两者输出格式一致
 sha256_of() {
   if command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "$@"
@@ -194,6 +221,10 @@ cmd_prepare() {
 EOF
 )
 
+  # 说明末尾那段按 tag 性质写：预发布与正式版的措辞不能一样。
+  local release_kind_note
+  release_kind_note=$(release_kind_note "$tag")
+
   cat >"$notes_file" <<EOF
 ## mHost-go ${tag}（darwin/arm64）
 
@@ -228,8 +259,7 @@ shasum -a 256 -c SHA256SUMS
 - Go：\`${go_version:-未知}\`
 - MyGo：\`${mygo_version:-未知}\`
 
-> 本 Release 为预发布（prerelease）：产物是 ad-hoc 自签名、未公证的 Alpha，
-> 下载后请按 docs/phase-3/alpha-verification.md 在 M 系列 Mac 真机验证。
+> ${release_kind_note}
 EOF
 
   if [ "$dry_run" = true ]; then
@@ -355,8 +385,20 @@ cmd_publish() {
 
   local title="mHost-go $tag"
 
+  # prerelease 与 make_latest 都由 tag 决定：带后缀的是预发布（不拿 Latest），
+  # 纯数字版本是正式版（拿 Latest）。
+  local prerelease_flag=true make_latest_flag=false
+  if is_prerelease_tag "$tag"; then
+    prerelease_flag=true
+    make_latest_flag=false
+  else
+    prerelease_flag=false
+    make_latest_flag=true
+  fi
+
   if [ "$dry_run" = true ]; then
-    printf 'DRY RUN: 将创建 prerelease Release %s\n' "$tag"
+    printf 'DRY RUN: 将创建 Release %s（prerelease=%s, make_latest=%s）\n' \
+      "$tag" "$prerelease_flag" "$make_latest_flag"
     printf '  title: %s\n' "$title"
     printf '  assets:\n'
     printf '    %s\n' "${assets[@]}"
@@ -376,7 +418,7 @@ cmd_publish() {
   if [ -z "$release_id" ]; then
     printf '创建 Release %s\n' "$tag"
     # 先建 draft：asset 只能传到 uploads.github.com，那是未发布 Release
-    # 唯一可用的上传入口。资产传完再统一 PATCH 转成已发布的 prerelease。
+    # 唯一可用的上传入口。资产传完再统一 PATCH 转成已发布（正式版或预发布）。
     #
     # tag 必须已经在远端存在。gh release create 在 tag 不存在时会拿默认
     # 分支的提交悄悄建一个新 tag——那种 tag 指向的根本不是这次构建的提交，
@@ -411,8 +453,8 @@ cmd_publish() {
   # 最后统一转正，两条分支共用同一段 PATCH：
   #   draft=false      让它出现在 tag 页面上（draft 的 asset 不显示在
   #                    tag 页面，只显示 GitHub 自动生成的源码包）
-  #   prerelease=true  标明是预发布
-  #   make_latest=false Alpha 不该抢正式版的 Latest 标记
+  #   prerelease       标明是预发布还是正式版（由 tag 决定）
+  #   make_latest      正式版拿 Latest 标记，预发布不拿
   # tag_name 必须显式带上：漏掉它，GitHub 会把 draft 的 tag_name 重置成
   # untagged-<sha>，下次再跑就按 tag 找不到这个 Release 了。
   # 标题字段叫 name，不是 title。
@@ -421,7 +463,7 @@ cmd_publish() {
   # 参数不符。
   gh api --method PATCH "repos/{owner}/{repo}/releases/$release_id" \
     -f tag_name="$tag" -f name="$title" -f body="$(cat "$notes_file")" \
-    -F draft=false -F prerelease=true -f make_latest=false >/dev/null
+    -F draft=false -F prerelease="$prerelease_flag" -f make_latest="$make_latest_flag" >/dev/null
 }
 
 main() {
@@ -462,4 +504,7 @@ main() {
   esac
 }
 
-main "$@"
+# 直接执行时才跑 main：被测试脚本 source 进来时只取函数。
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi
