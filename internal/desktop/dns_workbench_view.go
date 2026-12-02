@@ -50,6 +50,12 @@ func (m *DNSWorkbenchModel) View(c *ui.Context) {
 		}
 		m.importResultsPanel(c)
 
+		if m.Phase == DNSPhaseLoading && len(m.Profiles) == 0 {
+			// 加载中不能显示“没有 profile”：DNS 不是默认页，用户每次
+			// 首次点进来都会先看到那个错误结论（还会以为按钮坏了）。
+			ui.Text(c, "Loading DNS profiles…").TextColor(theme.TextMuted)
+			return
+		}
 		if len(m.Profiles) == 0 {
 			m.dnsEmptyView(c)
 			return
