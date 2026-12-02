@@ -83,14 +83,50 @@ DNS Profile 落在 `profiles/dns/` 不是实现细节，而是前提：`dnsreloa
 
 这样验收的是「界面与运行时之间那条缝」，而不只是引擎内部行为。
 
-## 还没做（#71 第二部分）
+## 状态呈现（第二部分）
 
-- DNS 状态呈现：把「应用认为的状态」与「系统实际 DNS 探测结果」合并成
-  可理解的状态与恢复引导。
-- 开启/停止 DNS 模式的开关（接 `dnslifecycle.Manager` 与
-  `dnsruntime.Runtime`）。
-- 加密 DNS 提示：系统加密 DNS 开启时提示可能绕过本地 proxy。
-- 启动恢复接线（`desktop.StartupRecoverer`）与 `ErrManualRecoveryRequired`
-  的可见提示。
-- proxy 异常退出时的可见提示（`dnsruntime.Runtime.Errors()`）。
-- #69 / #70 的真机矩阵在 UI 上的复现与记录。
+状态不是一个开关。系统 DNS 可能被用户改掉了、proxy 可能已经退出、上一轮
+可能留下没收干净的接管 —— 这些情况下界面如果说“运行中”，用户会以为规则
+生效着。
+
+判定逻辑放在 `internal/dnsstatus`（纯逻辑，可完整测试）：
+
+| 状态 | 什么时候 | 用户看到什么 |
+| --- | --- | --- |
+| `needs_manual_recovery` | 上次恢复失败 | 系统 DNS 可能还指着 127.0.0.1，请手工改回或重启应用 |
+| `leftover` | 应用崩了，留下没收干净的接管 | 系统 DNS 还指着本地解析器，提供恢复入口 |
+| `proxy_gone` | proxy 进程不在了 | 规则已经不生效，提供恢复入口 |
+| `mismatch` | 系统 DNS 被用户改掉了 | 与系统不一致，提供恢复入口 |
+| `running` | 一切正常 | 正在本地作答，其余走系统 DNS |
+| `off` | 没开 DNS 模式 | 系统用你自己的 DNS 设置 |
+
+判定输入来自 `dnsruntime.Runtime.Status()`：应用以为的状态（`Running`）、
+proxy 是不是还活着、系统当前实际用的 DNS、有没有没收干净的恢复记录、
+系统加密 DNS 的状态。
+
+**加密 DNS**：系统自带 DoH 开着时，系统的解析请求可能直接走 DoH，不经过
+本机的 127.0.0.1 proxy —— 那些域名就不受 DNS 规则管。状态卡会明确提示。
+
+**恢复引导**：状态卡上的 “Restore System DNS” 就是出路 —— 点一下把系统
+DNS 还回去，不用用户自己去翻网络设置。
+
+## 开关与接线
+
+- **开启/停止**：状态卡上的按钮接 `dnsruntime.Runtime` 的 `Start`/`Stop`。
+  接管系统 DNS 要提权（弹管理员授权框），所以在 worker 侧做，界面不卡。
+- **规则热加载**：UI 保存 Profile 后立刻 `dnsreload.Controller.Reload()`；
+  规则文件被外部改过时靠轮询指纹发现。两条路最后汇到同一件事：换规则集，
+  版本变了缓存整块作废。
+- **启动恢复**：`AlphaModel` 实现 `desktop.StartupRecoverer`，启动时收拾
+  上一轮的残留接管。恢复没跑完之前不提供「开启 DNS 模式」的入口 ——
+  否则恢复流程会把刚接管的系统 DNS 撤掉，界面却显示运行中。
+- **退出清理**：`AlphaModel` 实现 `desktop.DNSCleaner`，App 把它注册成
+  退出清理的一步（排在关闭模型之前：模型关闭会顺带停掉 DNS 运行时）。
+  所有退出入口（托盘 Quit、Cmd-Q、SIGINT、SIGTERM、登出）都会走它。
+- **运行期错误**：proxy 猝死通过 `Runtime.Errors()` 变成界面上的可见提示。
+
+## 还没做
+
+- #69 / #70 的真机矩阵在 UI 上的复现与记录（需要一台 macOS 测试机）。
+- 差分语料与源项目逐条比对的结果记录（语料已就位，比对脚本待补）。
+- DNS 页的规则预览（像 hosts 页那样“应用前先看会改什么”）。

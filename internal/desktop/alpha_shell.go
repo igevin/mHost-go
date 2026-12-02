@@ -107,6 +107,17 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 		dns := NewDNSWorkbenchModel(boot.DNS)
 		dns.Admin = boot.DNS
 		dns.Picker = picker
+		if boot.DNSRuntime != nil {
+			dns.Runtime = boot.DNSRuntime
+		}
+		if boot.DNSRules != nil {
+			// 保存 Profile 后立刻重载规则：不用等文件监视器发现变化。
+			dns.OnProfileSaved = func() {
+				if err := boot.DNSRules.Reload(); err != nil {
+					dns.Problem = classifyUIError("reload_dns_rules", err)
+				}
+			}
+		}
 		model.DNS = dns
 	}
 	return model
@@ -124,6 +135,77 @@ func (m *AlphaModel) Start() {
 	}
 	m.started = true
 	m.Hosts.Load()
+	m.startDNS()
+}
+
+// startDNS 启动 DNS 模式的后台部分：规则热加载、状态轮询与运行期
+// 错误监听。
+func (m *AlphaModel) startDNS() {
+	if m.DNS == nil {
+		return
+	}
+	if m.Boot != nil && m.Boot.DNSRules != nil {
+		// 规则文件被外部改过时也要跟着变：轮询文件指纹。
+		go func() {
+			_ = m.Boot.DNSRules.Watch(context.Background(), dnsRulesWatchInterval, func(err error) {
+				m.DNS.Problem = classifyUIError("reload_dns_rules", err)
+			})
+		}()
+	}
+	if m.DNS.Runtime == nil {
+		return
+	}
+	m.DNS.watchRuntimeErrors()
+	stop := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(dnsStatusInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				if m.closed.Load() {
+					return
+				}
+				m.DNS.RefreshStatus()
+			case <-stop:
+				return
+			}
+		}
+	}()
+	m.DNS.RefreshStatus()
+}
+
+// dnsRulesWatchInterval 是规则文件的轮询间隔。
+const dnsRulesWatchInterval = 2 * time.Second
+
+// dnsStatusInterval 是状态刷新间隔。
+//
+// 状态采集要跑系统命令，不能太密；也不能太疏，否则用户改了系统 DNS
+// 之后界面迟迟不更新。
+const dnsStatusInterval = 3 * time.Second
+
+// RecoverOnStartup 收拾上一轮留下的残留接管（#70）。
+//
+// 实现 desktop.StartupRecoverer：应用启动时把上次没收干净的接管恢复
+// 掉，再允许用户开启新的 DNS 会话。
+func (m *AlphaModel) RecoverOnStartup(ctx context.Context) error {
+	if m.DNS == nil || m.DNS.Runtime == nil {
+		return nil
+	}
+	m.DNS.BeginStartupRecovery()
+	defer m.DNS.EndStartupRecovery()
+	return m.DNS.Runtime.RecoverLeftovers(ctx)
+}
+
+// ShutdownDNS 是退出清理的一步：恢复系统 DNS。
+//
+// 实现 desktop.DNSCleaner：退出时把系统 DNS 还回去，否则用户离开
+// 应用后系统还在指着 127.0.0.1。
+func (m *AlphaModel) ShutdownDNS(ctx context.Context) error {
+	if m.DNS == nil || m.DNS.Runtime == nil {
+		return nil
+	}
+	return m.DNS.Runtime.Shutdown(ctx)
 }
 
 func (m *AlphaModel) View(c *ui.Context) {

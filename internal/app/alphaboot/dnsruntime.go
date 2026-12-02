@@ -1,0 +1,115 @@
+package alphaboot
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+
+	"github.com/igevin/mHost-go/internal/dnslifecycle"
+	"github.com/igevin/mHost-go/internal/dnsreload"
+	"github.com/igevin/mHost-go/internal/dnsruntime"
+	"github.com/igevin/mHost-go/internal/storage"
+)
+
+// helperExecutableName 是提权 proxy 的可执行文件名。
+//
+// 它被打包进 .app 的 Contents/Resources/bin/：提权时要用另一个进程
+// 监听 53 端口，应用自己不能有那个权限。
+const helperExecutableName = "mhost-dns-proxy"
+
+// dnsRuntime 组装 DNS 模式的运行时。
+//
+// 组装失败不算致命：DNS 模式是可选功能，起不来时应用照常可用，只是
+// DNS 页没有状态与开关。错误作为 issue 返回给界面。
+func dnsRuntime(dataDir string) (*dnsruntime.Runtime, *dnsreload.Controller, error) {
+	proxyPath := helperExecutablePath()
+	if proxyPath == "" {
+		return nil, nil, fmt.Errorf("the DNS helper (%s) is missing from the application bundle", helperExecutableName)
+	}
+	runtimeDir := filepath.Join(dataDir, "dns")
+	store := dnslifecycle.NewFileStore(runtimeDir)
+	systemDNS := dnslifecycle.NewNetworkSetup()
+	launcher := dnslifecycle.NewOSProxyLauncher(proxyPath, runtimeDir)
+	upstream := dnslifecycle.NewUpstreamSource()
+
+	source := dnsreload.NewSource(filepath.Join(dataDir, storage.DirProfiles, string(storage.ModeDNS)))
+	rules, err := source.Load()
+	if err != nil {
+		// 规则坏了不该让整个应用起不来：DNS 模式先不接管系统 DNS，规则
+		// 的问题由界面显示。
+		rules = nil
+	}
+	runtime, err := dnsruntime.New(dnsruntime.Options{
+		Store:          store,
+		SystemDNS:      systemDNS,
+		Launcher:       launcher,
+		UpstreamSource: upstream,
+		LocalAddresses: localAddresses,
+		Rules:          rules,
+		EncryptedDNS:   dnslifecycle.NewEncryptedDNSDetector(),
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	controller := dnsreload.NewController(source, runtime)
+	return runtime, controller, nil
+}
+
+// helperExecutablePath 找出打包里的提权 helper。
+//
+// 可执行文件在 .app 的 Contents/MacOS/ 下，helper 在 Contents/Resources/bin/：
+// 开发时（go run）两者都不存在，那就没有 DNS 模式。
+func helperExecutablePath() string {
+	executable, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	candidate := filepath.Join(filepath.Dir(executable), "..", "Resources", "bin", helperExecutableName)
+	info, err := os.Stat(candidate)
+	if err != nil || info.IsDir() {
+		return ""
+	}
+	return filepath.Clean(candidate)
+}
+
+// localAddresses 列出本机地址：上游里要把这些地址剔掉，否则系统 DNS
+// 指向 127.0.0.1 时会把自己当上游。
+func localAddresses() ([]netip.Addr, error) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	var addresses []netip.Addr
+	for _, item := range interfaces {
+		list, err := item.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, address := range list {
+			parsed, ok := netip.AddrFromSlice(addressToSlice(address))
+			if !ok {
+				continue
+			}
+			parsed = parsed.Unmap()
+			if parsed.IsLoopback() {
+				continue
+			}
+			addresses = append(addresses, parsed)
+		}
+	}
+	return addresses, nil
+}
+
+// addressToSlice 把 net.Addr 转成字节切片。
+func addressToSlice(address net.Addr) []byte {
+	switch typed := address.(type) {
+	case *net.IPNet:
+		return typed.IP
+	case *net.IPAddr:
+		return typed.IP
+	default:
+		return nil
+	}
+}

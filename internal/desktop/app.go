@@ -27,6 +27,14 @@ type AppModel interface {
 	SetProblem(*app.UIError)
 }
 
+// DNSCleaner 可选接口：模型在退出清理时恢复系统 DNS。
+//
+// 系统 DNS 是全局副作用：应用退出后必须还回去，否则用户离开应用就
+// 上不了网。这条清理挂在统一的退出流程里（所有退出入口都会走）。
+type DNSCleaner interface {
+	ShutdownDNS(context.Context) error
+}
+
 // StartupRecoverer 可选接口：模型在应用启动后收拾上一轮留下的残留状态。
 //
 // 例如 DNS 模式：上一轮崩溃或被 kill -9 时，系统 DNS 可能还指着
@@ -266,6 +274,13 @@ func (a *App) ready() {
 	// 而 a.dispatch 是界面线程的入口，不能在它还没写好时就被后台读到。
 	a.recoverLeftovers(context.Background())
 	a.Model.SetOnSafeToQuit(a.finishQuit)
+	// 模型可选实现“退出时恢复系统 DNS”：注册成清理步骤。
+	//
+	// 顺序很重要：恢复系统 DNS 要排在关闭模型之前（模型关闭会顺带停掉
+	// DNS 运行时，那时已经没有运行时可用了）。
+	if cleaner, ok := a.Model.(DNSCleaner); ok {
+		a.AddCleanupStep(lifecycle.Step{Name: "restore system dns", Run: cleaner.ShutdownDNS})
+	}
 	// Starter 可选接口：窗口就绪后自动加载（Alpha 产品形态无手动 Load）。
 	if starter, ok := a.Model.(interface{ Start() }); ok {
 		starter.Start()

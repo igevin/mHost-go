@@ -17,6 +17,8 @@ import (
 	"github.com/igevin/mHost-go/internal/app/dnssvc"
 	"github.com/igevin/mHost-go/internal/app/hostssvc"
 	"github.com/igevin/mHost-go/internal/app/version"
+	"github.com/igevin/mHost-go/internal/dnsreload"
+	"github.com/igevin/mHost-go/internal/dnsruntime"
 	"github.com/igevin/mHost-go/internal/storage"
 )
 
@@ -30,7 +32,14 @@ type Result struct {
 	Service   *hostssvc.Service // 真实 HostsService
 	// DNS 是真实 DNSService（#71）。DNS Profile 与 hosts Profile 共用
 	// 同一份存储，只是模式与目录不同。
-	DNS       *dnssvc.Service
+	DNS *dnssvc.Service
+	// DNSRuntime 是 DNS 模式的运行时（本地 server、提权 proxy、系统
+	// DNS 生命周期）。为 nil 表示这台机器上组装不起来（例如没有打包
+	// 提权 helper），DNS 页就只有 Profile 管理。
+	DNSRuntime *dnsruntime.Runtime
+	// DNSRules 是规则热加载的控制器：UI 保存 Profile 与规则文件变化
+	// 都走它。
+	DNSRules  *dnsreload.Controller
 	Migration *app.WriteReceipt  // 非 nil 表示本次启动完成了 v1→v2 迁移
 	Issues    []app.StorageIssue // 扫描/迁移产生的 informational issue
 	// ImportedFrom 非空表示本次启动把该目录里的历史数据复制到了
@@ -167,11 +176,24 @@ func Prepare(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
+	runtime, rules, runtimeErr := dnsRuntime(dataDir)
+	if runtimeErr != nil {
+		// DNS 模式起不来不该挡住应用启动：记一条 issue，DNS 页只保留
+		// Profile 管理。
+		issues = append(issues, app.StorageIssue{
+			Code: "dns_runtime_unavailable", Severity: app.SeverityWarning,
+			Message: "DNS mode is unavailable in this build",
+			Detail:  runtimeErr.Error(), Recoverable: true,
+		})
+	}
+
 	return &Result{
 		DataDir:      dataDir,
 		HostsPath:    hostsPath,
 		Service:      hostsService,
 		DNS:          dnsService,
+		DNSRuntime:   runtime,
+		DNSRules:     rules,
 		Migration:    migration,
 		Issues:       issues,
 		ImportedFrom: importedFrom,

@@ -226,6 +226,71 @@ func (r *Runtime) WatchUpstream(ctx context.Context) error {
 	return r.resolver.Watch(ctx, r.options.UpstreamInterval)
 }
 
+// Status 是运行时的对外状态快照。
+//
+// 界面要展示的是「系统实际的样子」，不是「应用以为的样子」：系统 DNS
+// 可能被用户改掉了、proxy 可能已经退出、上一轮可能留下没收干净的接管。
+type Status struct {
+	// Running 表示本地 DNS server 已经在跑。
+	Running bool
+	// ProxyAlive 表示提权 proxy 进程还活着。
+	ProxyAlive bool
+	// Service 是当前接管的网络服务名（没有接管记录时为空）。
+	Service string
+	// SystemServers 是系统当前实际使用的 DNS 服务器。
+	SystemServers []string
+	// LocalServers 是应用接管时写入的地址。
+	LocalServers []string
+	// Encrypted 是系统自带加密 DNS 的状态。
+	Encrypted dnslifecycle.EncryptedDNSState
+	// PendingRecovery 表示还有恢复记录没收干净。
+	PendingRecovery bool
+}
+
+// SetRules 换掉规则集（热加载用）。
+//
+// 规则版本变了，引擎会把缓存整块作废 —— 规则优先于缓存。
+func (r *Runtime) SetRules(rules *dnsrule.RuleSet) {
+	r.mu.Lock()
+	server := r.server
+	r.mu.Unlock()
+	if server == nil {
+		return
+	}
+	server.Engine().SetRules(rules)
+}
+
+// Status 采集运行时的状态。
+//
+// 单项探测失败不整体失败：状态是给人看的，缺一块比什么都不显示好。
+// 探测不出来的地方就留空。
+func (r *Runtime) Status(ctx context.Context) (Status, error) {
+	status := Status{LocalServers: []string{"127.0.0.1"}}
+
+	r.mu.Lock()
+	status.Running = r.server != nil
+	r.mu.Unlock()
+
+	status.ProxyAlive = r.manager.Running()
+
+	pending, err := r.options.Store.Pending()
+	if err != nil {
+		return status, err
+	}
+	status.PendingRecovery = pending
+
+	if record, err := r.options.Store.Load(); err == nil && record.Original.Service != "" {
+		status.Service = record.Original.Service
+		if current, err := r.options.SystemDNS.Current(ctx, status.Service); err == nil {
+			status.SystemServers = current.Servers
+		}
+	}
+	if encrypted, err := r.EncryptedDNS(ctx); err == nil {
+		status.Encrypted = encrypted
+	}
+	return status, nil
+}
+
 // EncryptedDNS 探测系统自带加密 DNS。开着时系统的解析请求可能绕过本机
 // proxy，DNS 规则就管不到那些域名，界面上要明确提示。
 func (r *Runtime) EncryptedDNS(ctx context.Context) (dnslifecycle.EncryptedDNSState, error) {
