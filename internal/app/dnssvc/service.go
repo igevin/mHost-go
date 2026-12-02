@@ -141,7 +141,7 @@ func (s *Service) SaveDNSProfile(ctx context.Context, profileID string, content 
 		return app.DNSProfileDetail{}, parseErrorsError(parsed.Errors)
 	}
 	profile.Rules = rulesToStorageWithExisting(parsed.Rules, profile.Rules)
-	profile.UpdatedAt = s.now()
+	profile.UpdatedAt = s.now().UTC()
 	if err := s.writeProfile(profile); err != nil {
 		return app.DNSProfileDetail{}, err
 	}
