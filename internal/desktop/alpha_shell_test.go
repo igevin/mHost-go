@@ -207,7 +207,7 @@ func TestHostsWorkbenchViewUsesProductStatusLabels(t *testing.T) {
 	model.Load()
 	tester := ui.NewTester(model.View, 1120, 760)
 	tester.Frame()
-	for _, text := range []string{"Saved", "Profile actions", "New", "Import Folder…", "No active profile"} {
+	for _, text := range []string{"Saved", "Profile actions", "New", "Import Folder…", "No profile is in use"} {
 		if !tester.HasText(text) {
 			t.Fatalf("%q missing: %q", text, tester.Texts())
 		}
@@ -894,7 +894,7 @@ func TestAlphaSystemHostsViewerMarksManagedBlock(t *testing.T) {
 		t.Fatalf("viewer content = %q", viewer.Buffer.String())
 	}
 	marks := viewer.Diagnostics()
-	if len(marks) != 1 || marks[0].Message != "mHost managed block" {
+	if len(marks) != 1 || marks[0].Message != "Written by mHost" {
 		t.Fatalf("managed block marks = %+v", marks)
 	}
 	if model.systemHostsReadAt.IsZero() {
@@ -947,7 +947,7 @@ func TestAlphaSystemHostsPageRendersReadOnlyViewer(t *testing.T) {
 	tester := ui.NewTester(model.View, 1120, 760)
 	model.SelectedNav = 3
 	tester.Frame()
-	for _, want := range []string{"System Hosts", "mHost managed block at line 2", "Jump to Managed Block", "Copy All", "Refresh"} {
+	for _, want := range []string{"System Hosts", "The part mHost wrote starts at line 2", "Jump to the mHost section", "Copy All", "Refresh"} {
 		if !tester.HasText(want) {
 			t.Fatalf("text %q missing: %q", want, tester.Texts())
 		}
