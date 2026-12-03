@@ -53,6 +53,11 @@ type HostsWorkbenchModel struct {
 	BusyLabel          string
 	LastRollbackID     string
 
+	// pendingQuickApply 是“纯新增”快速通道待确认的计划：只在确认框
+	// 打开期间存在，确认或取消后清空。
+	pendingQuickApply        *app.ApplyPlan
+	pendingQuickApplySummary string
+
 	PendingDelete string
 	PendingQuit   bool
 	PendingCreate bool
@@ -461,9 +466,6 @@ func (m *HostsWorkbenchModel) previewApply(savedForPreview bool) {
 				m.setError("preview_apply", err)
 				return
 			}
-			m.Staged = &plan
-			m.PlanStale = false
-			m.PreviewNeedsUpdate = false
 			m.savedForPreview = savedForPreview
 			// Keep choices made while this preview was in flight: only fill
 			// domains the user has not chosen since.
@@ -474,8 +476,52 @@ func (m *HostsWorkbenchModel) previewApply(savedForPreview bool) {
 			}
 			m.Phase = HostsPhaseIdle
 			m.finishOperation()
+			// 风险分流（#94）：底下的每一步照旧（计划已经生成、校验已经
+			// 做过），区别只在于要不要让用户再看一遍预览。
+			switch classifyApply(plan, m.Applied.ProfileID) {
+			case applyRiskUnchanged:
+				// 没有实际变化：不写文件、不请求授权、不生成备份。
+				m.Staged = nil
+				m.PlanStale = false
+				m.PreviewNeedsUpdate = false
+				m.Resolutions = map[string]string{}
+				if savedForPreview {
+					m.Info = "Profile saved · the system hosts file is already up to date"
+				} else {
+					m.Info = "Nothing changed · the system hosts file is already up to date"
+				}
+			case applyRiskAdditive:
+				// 纯新增：一次确认就够了，不必再走一遍预览界面。
+				m.Staged = nil
+				m.PlanStale = false
+				m.PreviewNeedsUpdate = false
+				m.Resolutions = map[string]string{}
+				m.pendingQuickApply = &plan
+				m.pendingQuickApplySummary = applyRiskSummary(applyRiskAdditive, plan)
+			default:
+				m.Staged = &plan
+				m.PlanStale = false
+				m.PreviewNeedsUpdate = false
+			}
 		})
 	})
+}
+
+// ConfirmQuickApply 确认纯新增的快速应用。
+func (m *HostsWorkbenchModel) ConfirmQuickApply() {
+	plan := m.pendingQuickApply
+	if plan == nil || m.busy() {
+		return
+	}
+	m.pendingQuickApply = nil
+	m.pendingQuickApplySummary = ""
+	m.applyPlan(*plan, nil)
+}
+
+// CancelQuickApply 取消纯新增的快速应用：系统 hosts 一个字节都不动。
+func (m *HostsWorkbenchModel) CancelQuickApply() {
+	m.pendingQuickApply = nil
+	m.pendingQuickApplySummary = ""
 }
 
 func (m *HostsWorkbenchModel) CancelStaged() {
@@ -499,6 +545,25 @@ func (m *HostsWorkbenchModel) ChooseResolution(domain, ip string) {
 	m.Resolutions[domain] = ip
 	// 批量处理多个冲突：先记录选择，预览面板提供明确的 Update Preview，
 	// 避免每次点击都触发服务往返并打断用户。
+	m.PreviewNeedsUpdate = true
+}
+
+// ChooseResolutionForAll 把同一个 IP 批量应用到所有相关冲突。
+//
+// 用的还是同一份 resolutions 契约：批量只是替用户把同一个决定填到所有
+// 相关冲突上，用户随后还能逐个改。
+func (m *HostsWorkbenchModel) ChooseResolutionForAll(ip string) {
+	if m.Staged == nil {
+		return
+	}
+	for _, conflict := range m.Staged.Conflicts {
+		for _, candidate := range conflict.IPs {
+			if candidate == ip {
+				m.Resolutions[conflict.Domain] = ip
+				break
+			}
+		}
+	}
 	m.PreviewNeedsUpdate = true
 }
 
@@ -546,9 +611,18 @@ func (m *HostsWorkbenchModel) Apply() {
 	if m.Staged == nil || m.ApplyBlockedReason() != "" {
 		return
 	}
-	planID := m.Staged.ID
+	m.applyPlan(*m.Staged, m.Resolutions)
+}
+
+// applyPlan 执行一个计划。
+//
+// 预览确认过的计划与“纯新增”的快速通道走的是同一条路：调用服务的
+// Apply，授权、备份、原子写、读回验证、回滚全在里面，界面不绕过任何
+// 一步。
+func (m *HostsWorkbenchModel) applyPlan(plan app.ApplyPlan, choices map[string]string) {
+	planID := plan.ID
 	resolutions := map[string]string{}
-	for domain, ip := range m.Resolutions {
+	for domain, ip := range choices {
 		resolutions[domain] = ip
 	}
 	m.Staged = nil

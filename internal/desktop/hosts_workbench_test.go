@@ -777,7 +777,14 @@ func TestHostsWorkbenchRealPreviewNamesSystemTarget(t *testing.T) {
 	svc, _ := newRealHostsService(t, "127.0.0.1 one.test\n")
 	model := newAdminWorkbench(t, svc)
 	model.Load()
-	model.PreviewApply()
+	// 先应用一次，让系统 hosts 里有 mHost 写的那一段；再改内容，得到
+	// “有修改”的计划 —— 这种要走预览界面（#94 的风险分流）。
+	model.StartApply()
+	model.ConfirmQuickApply()
+	// 改掉已有规则的 IP：这是“有修改”，要走预览界面。
+	model.Editor.Buffer.Set("127.0.0.9 one.test\n")
+	model.SyncFromEditor()
+	model.StartApply()
 	if model.Staged == nil || model.Problem != nil {
 		t.Fatalf("staged/problem = %+v/%+v", model.Staged, model.Problem)
 	}
@@ -1215,8 +1222,9 @@ func TestWorkbenchStartApplyPreviewsAfterSave(t *testing.T) {
 	if model.Problem != nil {
 		t.Fatalf("start apply problem = %+v", model.Problem)
 	}
-	if model.Staged == nil {
-		t.Fatalf("preview should be staged after save+preview (phase=%v)", model.Phase)
+	// 保存之后要么是预览界面，要么是纯新增的确认框（#94 的风险分流）。
+	if model.Staged == nil && model.pendingQuickApply == nil {
+		t.Fatalf("the apply flow did not reach the preview or the confirmation (phase=%v)", model.Phase)
 	}
 	if model.Modified() {
 		t.Fatal("draft should be clean after apply-save")
