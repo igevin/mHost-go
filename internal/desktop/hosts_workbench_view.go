@@ -115,8 +115,34 @@ func (m *HostsWorkbenchModel) View(c *ui.Context) {
 	m.createProfileDialog(c)
 	m.renameProfileDialog(c)
 	m.importPreviewDialog(c)
+	m.quickApplyDialog(c)
 	m.pendingQuitDialog(c)
 	m.pendingDeleteDialog(c)
+}
+
+// quickApplyDialog 是“纯新增”的确认框。
+//
+// 只在纯新增时出现：有删除、有修改、有冲突或者换 Profile 时仍然走
+// 预览界面，让用户看清改动。确认框里的这次确认就是唯一一次打断。
+func (m *HostsWorkbenchModel) quickApplyDialog(c *ui.Context) {
+	if m.pendingQuickApply == nil {
+		return
+	}
+	open := true
+	message := m.pendingQuickApplySummary
+	if message == "" {
+		message = "Apply these changes to the system hosts file?"
+	}
+	switch ui.AlertDialog(c, &open, "Apply changes", message, "Apply", "Cancel") {
+	case 0:
+		m.ConfirmQuickApply()
+	case 1:
+		m.CancelQuickApply()
+	default:
+		if !open {
+			m.CancelQuickApply()
+		}
+	}
 }
 
 // importPreviewDialog 是 #36 的导入确认框：先摆出实际会被导入的文件
@@ -584,6 +610,7 @@ func (m *HostsWorkbenchModel) stagedPreview(c *ui.Context) {
 		}
 		if len(plan.Conflicts) != 0 {
 			ui.Text(c, "Choose one IP to keep for each domain, then update the preview.").FontSize(12).TextColor(theme.TextMuted)
+			m.conflictBulkRow(c, plan.Conflicts)
 			for _, conflict := range plan.Conflicts {
 				m.conflictRow(c, conflict)
 			}
@@ -629,6 +656,42 @@ func (m *HostsWorkbenchModel) conflictRow(c *ui.Context, conflict app.Conflict) 
 			}
 		}
 	})
+}
+
+// conflictBulkRow 是冲突的批量选择：一次把所有冲突都按同一个 IP 定下来。
+//
+// 冲突往往来自同一个源（比如 Profile 里写的是 10.0.0.1、系统里是
+// 192.168.1.1），逐个挑很折磨人。批量选择用的还是同一份 resolutions
+// 契约：批量只是替用户把同一个决定填到所有相关冲突上。
+func (m *HostsWorkbenchModel) conflictBulkRow(c *ui.Context, conflicts []app.Conflict) {
+	ips := conflictIPs(conflicts)
+	if len(ips) < 2 {
+		return
+	}
+	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, "Keep the same IP everywhere:").FontSize(11).TextColor(c.Theme().TextMuted)
+		for _, ip := range ips {
+			if ui.Button(c, ip).Disabled(m.busy()).Clicked() {
+				m.ChooseResolutionForAll(ip)
+			}
+		}
+	})
+}
+
+// conflictIPs 收集所有冲突里出现过的 IP（去重，保持出现顺序）。
+func conflictIPs(conflicts []app.Conflict) []string {
+	var ips []string
+	seen := map[string]bool{}
+	for _, conflict := range conflicts {
+		for _, ip := range conflict.IPs {
+			if seen[ip] {
+				continue
+			}
+			seen[ip] = true
+			ips = append(ips, ip)
+		}
+	}
+	return ips
 }
 
 func (m *HostsWorkbenchModel) problemsPanel(c *ui.Context) {

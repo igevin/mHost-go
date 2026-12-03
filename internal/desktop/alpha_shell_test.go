@@ -176,8 +176,10 @@ func TestWorkbenchDisabledProfileApplyEnablesBeforePreview(t *testing.T) {
 	if profile == nil || !profile.Enabled {
 		t.Fatalf("profile was not enabled before preview: %+v", model.Profiles)
 	}
-	if model.Staged == nil {
-		t.Fatal("preview missing after enabling disabled profile")
+	// 停用的 Profile 也会被先启用再继续；之后要么是预览界面，要么是
+	// 纯新增的确认框（#94 的风险分流），总之流程已经走到可以应用。
+	if model.Staged == nil && model.pendingQuickApply == nil {
+		t.Fatal("the apply flow did not reach the preview or the confirmation")
 	}
 }
 
@@ -186,7 +188,8 @@ func TestWorkbenchDisableActiveProfileShowsNotice(t *testing.T) {
 	model := newAdminWorkbench(t, svc)
 	model.Load()
 	model.StartApply()
-	model.Apply()
+	// 纯新增走快速通道：一次确认就应用（#94）。
+	model.ConfirmQuickApply()
 	if model.Applied.ProfileID == "" || model.Problem != nil {
 		t.Fatalf("apply state/problem = %+v/%+v", model.Applied, model.Problem)
 	}
