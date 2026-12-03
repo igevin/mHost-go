@@ -4,49 +4,56 @@
 
 本项目计划使用 Go 和 [MyGo](https://github.com/egoist/mygo) 构建原生桌面应用。在延续源项目核心功能、数据兼容要求和安全边界的同时，重新设计视觉、信息架构与交互，不复刻旧版中不合理的 UI 和操作逻辑。
 
-> **当前状态：Phase 1 存储兼容落地。** 当前主入口是 Storage Workbench + 真实磁盘存储服务（`internal/storage`）：只读检查源目录、独立工作副本、v1→v2 迁移、验证变更、备份与恢复，全部写入均为原子操作并带读回验证。设置 `MHOST_WORKBENCH=hosts` 可启动 Phase 2 的 Hosts Rewrite Workbench（内存演示服务，不读写真实 `/etc/hosts`）。仓库仍不提供完整产品功能或正式安装包。
+> **当前状态：Phase 4 完成，DNS 模式可用。** 应用有两个工作台：Hosts（Profile 管理 + 改写 `/etc/hosts`，带预览、备份、读回验证与回滚）与 DNS（Profile 管理 + 域名 → IP 规则 + 启停 DNS 模式）。DNS 模式开启时接管系统 DNS（提权 proxy 转发 53 端口），未配置进 Profile 的域名照常透传给原来的上游 DNS —— **DNS 规则是补充，不是取代**。广告屏蔽（adblock）尚未实现。
+>
+> 下载与安装见 [Releases](https://github.com/igevin/mHost-go/releases)；产物是 ad-hoc 自签名、未公证的包，首次启动 Gatekeeper 会拦一下（放行方式见 Release 说明）。
 
 ## 项目方向
 
-后续版本将围绕源项目的主要功能域逐步实施：
+围绕源项目的主要功能域逐步实施，**优先保证 DNS 恢复、用户数据保护和权限操作的安全性**：
 
-- Hosts Profile 管理、导入导出、快照、Apply 和 Rollback。
-- DNS Profile、DNS 服务启停与系统 DNS 恢复。
-- 广告屏蔽、托盘、窗口生命周期、设置和更新检查。
-- 兼容源项目的代表性存储格式，并保留关键默认值语义。
-- 优先保证 DNS 恢复、用户数据保护和权限操作的安全性。
+- ✅ Hosts Profile 管理、导入导出、快照、Apply 和 Rollback。
+- ✅ DNS Profile、DNS 服务启停与系统 DNS 接管/恢复。
+- ⬜ 广告屏蔽（adblock）：源项目有，本项目计划绑定到 DNS 模式，尚未实现。
+- ⬜ 托盘、窗口生命周期、设置和更新检查的部分收尾。
+- ✅ 兼容源项目的代表性存储格式，并保留关键默认值语义。
 
 详细需求与阶段安排见：
 
 - [#1：Go 重写总体规划](https://github.com/igevin/mHost-go/issues/1)
 - [#2：Phase 0 技术验证与行为基线](https://github.com/igevin/mHost-go/issues/2)
 - [#3：Phase 1 Go 工程骨架与现有存储兼容](https://github.com/igevin/mHost-go/issues/3)
-- [#13：Storage Workbench UI 与内存演示服务](https://github.com/igevin/mHost-go/issues/13)
-- [#14：正式存储实现与集成](https://github.com/igevin/mHost-go/issues/14)
-- [#16：Hosts 改写交互重设计与 Workbench UI](https://github.com/igevin/mHost-go/issues/16)
-- [#32：简化编辑、保存、Apply 与草稿生命周期](https://github.com/igevin/mHost-go/issues/32)
-- [#33：重组 Profile 管理与 Hosts 主页面信息层级](https://github.com/igevin/mHost-go/issues/33)
-- [#34：改进 Apply 预览、冲突处理与操作反馈](https://github.com/igevin/mHost-go/issues/34)
+- [#6：Phase 4 DNS server、提权 proxy 与系统 DNS 恢复](https://github.com/igevin/mHost-go/issues/6)
+- [#86：产品化减法（统一双模式体验）](https://github.com/igevin/mHost-go/issues/86)
 - [Storage Workbench UI 与服务契约](docs/phase-1/storage-ui-design.md)
 - [Hosts 改写 Workbench UI 与服务契约](docs/phase-2/hosts-rewrite-ui-design.md)
+- [Phase 4 DNS 实现与验收文档](docs/phase-4/dns-ui-implementation.md)
 
-## 当前阶段：Phase 1
+## 当前阶段：Phase 4（DNS 模式）
 
-Phase 1 由 #13（UI 与契约）和 #14（真实存储）共同交付：主入口 `cmd/mhost` 启动 Storage Workbench，接入 `internal/storage.Service` 真实磁盘实现。源目录始终只读；迁移、验证写入、备份恢复只发生在独立工作副本。所有持久化写入均为「先备份 → 临时文件原子替换 → 读回验证」，目录 0700、文件 0600；测试全部使用隔离临时目录。
+Phase 4 由 #68（DNS 内核）→ #69（提权 proxy 与系统 DNS 生命周期）→ #70（退出与异常清理）→ #71（DNS Profile UI 与真机验收）依次交付，外加 #84～#89 这一轮真机问题修复：
 
-- 存储实现与迁移策略见 [Phase 1 存储实现](docs/phase-1/storage-implementation.md)。
-- 真实服务驱动的 UI 契约测试见 `internal/desktop/workbench_real_test.go`；新旧解析差分对照见 `internal/storage/compatibility_test.go`。
+- **DNS 内核**（`internal/dnsserver` / `dnsrule` / `dnscache`）：规则优先应答，其余转发上游；应答缓存按规则版本作废，命中时按剩余 TTL 回写。
+- **提权 proxy 与系统 DNS 生命周期**（`internal/dnslifecycle` / `dnsproxy`）：接管前记下原始 DNS，写回后读回验证；提权 proxy 以 root 运行，主人进程消失时自己把系统 DNS 恢复回去（恢复不需要再弹授权框）。
+- **上游分层**（`internal/dnslifecycle`）：`networksetup` → 接管前快照 → `scutil --dns` → DHCP（遍历所有接口）→ 公共 DNS 兜底（默认关闭，用户显式勾选）。状态卡显示当前上游与来源。
+- **DNS Profile UI**（`internal/dnsprofile` / `internal/desktop`）：域名写法三档（精确 `example.com`、后缀 `.example.com`、通配 `*.example.com`），启停立即热加载并刷新系统 DNS 缓存。
+- **安全边界**：没有上游、也没有规则时**不接管**系统 DNS；有规则时接管但明确显示「没有上游」。规则变化后刷新系统缓存时会先确认接管还在，不在了就写回去。
 
-## 下一阶段：Phase 2
+实现与验收文档见 [Phase 4 文档](docs/phase-4/)：
 
-Phase 2 的 UI 部分由 #16 交付：MyGo Hosts Rewrite Workbench、行内诊断、保存与应用流程、staged 预览、常驻回执、回滚、草稿保护与 UI 测试，全部基于内存 Demo Service（`internal/app/demo.HostsService`），不碰真实 `/etc/hosts`；通过 `MHOST_WORKBENCH=hosts` 启动。当前产品化交互（#32 起）允许 Apply… 先保存未保存草稿，再进入预览与最终确认；#33 起 Profile 管理操作收入菜单，并统一使用 Saved/Unsaved、Active、Changed outside mHost 等状态文案；#34 起预览与编辑器分栏、冲突选择批量更新，回执与错误反馈改为产品化摘要和可展开详情。
+- [DNS 内核](docs/phase-4/dns-core-implementation.md)
+- [macOS 生命周期](docs/phase-4/dns-macos-implementation.md)
+- [退出与异常清理](docs/phase-4/dns-lifecycle-implementation.md)
+- [DNS UI 与验收清单](docs/phase-4/dns-ui-implementation.md) / [验收清单](docs/phase-4/dns-ui-acceptance.md)
 
-后续交付：
+> ⚠️ **域名语义与源项目不同**：源项目里 `example.com` 含整棵子树；本项目 `example.com` 只匹配域名本身，要管子树请写 `.example.com` 或 `*.example.com`。迁移说明见 [DNS UI 文档](docs/phase-4/dns-ui-implementation.md#与源项目-mhost-的语义差异迁移必读)。
 
-1. #4 按 `internal/app.HostsService` 契约实现真实 parser、managed block 合并/冲突、原子写、备份、读回验证与回滚。
-2. #5 将已验证的交互产品化（正式布局、Profile CRUD、真实服务接入、安装包）。
+## 下一阶段
 
-Phase 0 已完成技术验证和行为基线，报告见 [Phase 0 报告](docs/phase-0/report.md)。当前主入口不启动 DNS 原型，也不修改系统 DNS。
+- [#86：产品化减法](https://github.com/igevin/mHost-go/issues/86) —— 统一 Hosts / DNS 双模式体验，收敛工程复杂度（#91 → #95）。
+- 广告屏蔽（adblock）：绑定 DNS 模式，尚未实现。
+
+Phase 0 已完成技术验证和行为基线，报告见 [Phase 0 报告](docs/phase-0/report.md)。
 
 ## 技术基线
 
