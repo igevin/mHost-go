@@ -12,6 +12,9 @@ import (
 	"github.com/igevin/mHost-go/internal/app/appname"
 )
 
+// defaultSidebarWidth 是 Profile 列表的默认宽度（DIP）。
+const defaultSidebarWidth = 230
+
 type HostsPhase string
 
 const (
@@ -68,11 +71,13 @@ type HostsWorkbenchModel struct {
 	// HostedByShell 表示通知由壳层统一展示：页面自己不再画横幅，
 	// 避免壳层与页面各挂一条、堆在一起。
 	HostedByShell bool
-	Admin         ProfileAdmin
-	SearchQuery   string
-	Picker        app.DirectoryPicker
-	Info          string // 一次性操作提示（导出/导入结果）
-	OnSafeToQuit  func()
+	// SidebarWidth 是 Profile 列表的宽度（可拖动）。
+	SidebarWidth float32
+	Admin        ProfileAdmin
+	SearchQuery  string
+	Picker       app.DirectoryPicker
+	Info         string // 一次性操作提示（导出/导入结果）
+	OnSafeToQuit func()
 
 	// PendingImportDir/PendingImportFiles 是 #36 的导入预览：用户选完
 	// 目录后先看到实际会被导入的文件清单，确认后才真正导入。
@@ -107,10 +112,11 @@ func NewHostsWorkbenchModel(service app.HostsService) *HostsWorkbenchModel {
 	buffer := editor.NewBuffer("")
 	buffer.SetLanguage(HostsLanguage())
 	return &HostsWorkbenchModel{
-		Service:  service,
-		Async:    func(fn func()) { go fn() },
-		Dispatch: func(fn func()) { fn() },
-		Phase:    HostsPhaseIdle,
+		Service:      service,
+		Async:        func(fn func()) { go fn() },
+		Dispatch:     func(fn func()) { fn() },
+		Phase:        HostsPhaseIdle,
+		SidebarWidth: defaultSidebarWidth,
 		Editor: &editor.State{
 			Buffer:         buffer,
 			Label:          "Hosts rules",
@@ -516,6 +522,39 @@ func (m *HostsWorkbenchModel) ConfirmQuickApply() {
 	m.pendingQuickApply = nil
 	m.pendingQuickApplySummary = ""
 	m.applyPlan(*plan, nil)
+}
+
+// selectProfileByOffset 按偏移切换选中的 Profile（方向键导航，#95）。
+//
+// 只在当前列表里移动：到头就停住，不循环 —— 循环会让用户以为列表
+// 到底了。
+func (m *HostsWorkbenchModel) selectProfileByOffset(offset int) {
+	if m.busy() {
+		return
+	}
+	profiles := m.filteredProfiles()
+	if len(profiles) == 0 {
+		return
+	}
+	index := -1
+	for i, profile := range profiles {
+		if profile.ID == m.SelectedID {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		m.SelectProfile(profiles[0].ID)
+		return
+	}
+	next := index + offset
+	if next < 0 {
+		next = 0
+	}
+	if next >= len(profiles) {
+		next = len(profiles) - 1
+	}
+	m.SelectProfile(profiles[next].ID)
 }
 
 // CancelQuickApply 取消纯新增的快速应用：系统 hosts 一个字节都不动。

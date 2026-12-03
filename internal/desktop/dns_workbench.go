@@ -70,6 +70,8 @@ type DNSWorkbenchModel struct {
 
 	// HostedByShell 表示通知由壳层统一展示：页面自己不再画横幅。
 	HostedByShell bool
+	// SidebarWidth 是 Profile 列表的宽度（可拖动）。
+	SidebarWidth float32
 	// Runtime 是 DNS 模式的运行时（开启/停止/恢复系统 DNS）。为空时
 	// 界面只做 Profile 管理，状态卡显示“此构建没有 DNS 模式”与原因 ——
 	// 不能什么都不显示：用户会找不到开关，也不知道为什么。
@@ -105,10 +107,11 @@ type DNSWorkbenchModel struct {
 // NewDNSWorkbenchModel 构造 DNS 工作台。
 func NewDNSWorkbenchModel(service app.DNSService) *DNSWorkbenchModel {
 	return &DNSWorkbenchModel{
-		Service:  service,
-		Async:    func(fn func()) { go fn() },
-		Dispatch: func(fn func()) { fn() },
-		Phase:    DNSPhaseIdle,
+		Service:      service,
+		Async:        func(fn func()) { go fn() },
+		Dispatch:     func(fn func()) { fn() },
+		Phase:        DNSPhaseIdle,
+		SidebarWidth: defaultSidebarWidth,
 		Editor: &editor.State{
 			Buffer:         newDNSBuffer(""),
 			Label:          "DNS rules",
