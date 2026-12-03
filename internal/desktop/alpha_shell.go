@@ -14,14 +14,14 @@ import (
 	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/app/alphaboot"
 	"github.com/igevin/mHost-go/internal/app/appname"
+	"github.com/igevin/mHost-go/internal/app/version"
 	"github.com/igevin/mHost-go/internal/hostsfile"
-	"github.com/igevin/mHost-go/internal/storage"
 )
 
-// Alpha 导航页：Hosts 为主链路；其余页面 #26 实现，本阶段标记未开放。
 // #35：Snapshots 页整合为 History（Apply 备份可恢复历史）。
 // #37：Settings 收敛为 Data（无可修改设置，只读数据信息）。
-var alphaNavTabs = []string{"Hosts", "DNS", "History", "System Hosts", "Data"}
+// #93：顶级导航只留 Hosts / DNS 两种模式，History 与 System Hosts 降级成
+// Hosts 的二级入口，Data 进应用级入口。
 
 // AlphaModel 是 Hosts-only Alpha 的应用壳（#25/#26）：导航 +
 // Hosts 主链路 + 快照/系统 Hosts/设置页 + 启动信息展示。
@@ -56,6 +56,8 @@ type AlphaModel struct {
 	// 停在别的页面时看到的就是“按了没反应”。
 	problem     *app.UIError
 	bannerShown bool
+	// aboutOpen 是关于面板的开关。
+	aboutOpen bool
 	// noticeDetailsOpen 是统一通知位里“Details”的展开状态。
 	noticeDetailsOpen bool
 	// moreNotificationsOpen 是统一通知位里“N more”的展开状态。
@@ -74,12 +76,6 @@ type AlphaModel struct {
 	restoring      bool
 	restoreInfo    string
 	restoreProblem *app.UIError
-
-	// 存储快照子区（旧存储模型，与 Apply 备份分开展示）
-	snapshotsLoaded  bool
-	snapshotsLoading bool
-	snapshots        []storage.SnapshotEntry
-	snapshotIssues   []app.StorageIssue
 
 	// 系统 Hosts 页（懒加载；#37 只读浏览器：行号、管理块标记、跳转、复制）
 	systemHostsLoaded  bool
@@ -156,7 +152,7 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 // DirectoryPicker 让 App 给原生选择器挂父窗口（与存储 Workbench 同机制）。
 func (m *AlphaModel) DirectoryPicker() app.DirectoryPicker { return m.Hosts.Picker }
 
-func (m *AlphaModel) Title() string { return appname.Name + " Alpha" }
+func (m *AlphaModel) Title() string { return appname.Name }
 
 // Start 在窗口就绪后自动加载 profile（Alpha 是产品形态，无手动 Load 按钮）。
 func (m *AlphaModel) Start() {
@@ -254,44 +250,203 @@ func (m *AlphaModel) ShutdownDNS(ctx context.Context) error {
 	return m.DNS.Runtime.Shutdown(ctx)
 }
 
+// topNav 是顶级导航：只有 Hosts 与 DNS 两种模式。
+//
+// 两种模式可以同时生效（Hosts 写 /etc/hosts，DNS 接管系统 DNS），所以
+// 各自带一个状态灯，而不是一个全局开关。History 与 System Hosts 是
+// Hosts 的二级入口，Data 在应用级入口里 —— 顶级导航只放用户真正会切
+// 换的模式。
+func (m *AlphaModel) topNav(c *ui.Context) {
+	theme := c.Theme()
+	ui.Row(c).Gap(12).Padding(10, 20).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, appname.Name).FontSize(20).Bold()
+		ui.Spacer(c)
+		m.modeButton(c, navHosts, "Hosts", m.hostsLight(), theme)
+		m.modeButton(c, navDNS, "DNS", m.dnsLight(), theme)
+		ui.Spacer(c)
+		if m.Hosts.busy() {
+			ui.Text(c, "working…").FontSize(12).TextColor(theme.TextMuted)
+		}
+		m.appMenuButton(c)
+	})
+}
+
+// modeButton 是一个模式按钮：名字 + 状态灯。
+func (m *AlphaModel) modeButton(c *ui.Context, index int, label string, light lightState, theme *ui.Theme) {
+	selected := m.selectedMode() == index
+	item := ui.ButtonBase(c).Padding(6, 10).Radius(theme.Radius)
+	if selected {
+		item.Background(theme.Accent.Alpha(0.16))
+	}
+	if item.Clicked() {
+		m.SelectedNav = index
+	}
+	item.Children(func() {
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			if light != lightNone {
+				ui.Icon(c, statusDotIcon).FontSize(9).TextColor(lightColor(light, theme))
+			}
+			text := ui.Text(c, label).FontSize(13)
+			if selected {
+				text.Bold()
+			}
+		})
+	})
+}
+
+// hostsLight 是 Hosts 模式的状态灯。
+func (m *AlphaModel) hostsLight() lightState {
+	return hostsLightState(m.Hosts.Applied)
+}
+
+// dnsLight 是 DNS 模式的状态灯。
+func (m *AlphaModel) dnsLight() lightState {
+	if m.DNS == nil || m.DNS.Runtime == nil {
+		return lightNone
+	}
+	return dnsLightState(m.DNS.dnsStatusView())
+}
+
+// selectedMode 返回当前所在的模式页（History、System Hosts 算 Hosts 的
+// 二级入口）。
+func (m *AlphaModel) selectedMode() int {
+	switch m.SelectedNav {
+	case navDNS:
+		return navDNS
+	case navHosts, navHistory, navSystemHosts:
+		return navHosts
+	default:
+		return navHosts
+	}
+}
+
+// secondaryEntry 是某个模式的二级入口。
+type secondaryEntry struct {
+	index int
+	label string
+}
+
+// modeSecondaryEntries 返回某个模式的二级入口。
+//
+// History 与 System Hosts 不是和 Hosts / DNS 并列的模式，只是 Hosts 的
+// 附属视图，放在二级入口里，顶级导航才留得下两种模式各自的状态。
+//
+// DNS 目前没有二级入口：以后要加 Rules / Ad Blocking 时挂在这里就行，
+// 但没有内容的占位入口不显示 —— 空按钮只会让人多点一次发现是空的。
+func modeSecondaryEntries(mode int) []secondaryEntry {
+	switch mode {
+	case navHosts:
+		return []secondaryEntry{
+			{index: navHistory, label: "History"},
+			{index: navSystemHosts, label: "System Hosts"},
+		}
+	default:
+		return nil
+	}
+}
+
+// secondaryNav 渲染当前模式的二级入口。
+func (m *AlphaModel) secondaryNav(c *ui.Context) {
+	entries := modeSecondaryEntries(m.selectedMode())
+	if len(entries) == 0 {
+		return
+	}
+	ui.Row(c).Gap(8).Padding(2, 20, 0, 20).Children(func() {
+		for _, entry := range entries {
+			selected := m.SelectedNav == entry.index
+			item := ui.ButtonBase(c).Padding(4, 8).Radius(c.Theme().Radius)
+			if selected {
+				item.Background(c.Theme().Accent.Alpha(0.16))
+			}
+			if item.Clicked() {
+				m.SelectedNav = entry.index
+			}
+			item.Children(func() {
+				text := ui.Text(c, entry.label).FontSize(12)
+				if selected {
+					text.Bold()
+				}
+			})
+		}
+	})
+}
+
+// appMenuButton 是应用级入口：数据目录、版本与关于。
+//
+// macOS 的应用菜单里已经有原生的 About 面板（MyGo 的 RoleAppMenu 自带），
+// 不重复画一个一模一样的；这里的关于面板只补两件原生面板没有的东西：
+// 应用图标与“未公证”的说明。
+func (m *AlphaModel) appMenuButton(c *ui.Context) {
+	ui.MenuButton(c, "Settings", func(menu *ui.Menu) {
+		if menu.Item("Data…").Chosen() {
+			m.SelectedNav = navData
+		}
+		menu.Separator()
+		menu.Item("Version " + version.Version).Disabled(true)
+		if menu.Item("About mHost-go…").Chosen() {
+			m.aboutOpen = true
+		}
+	})
+}
+
+// aboutDialog 是关于面板：图标、版本与签名说明。
+func (m *AlphaModel) aboutDialog(c *ui.Context) {
+	if !m.aboutOpen {
+		return
+	}
+	open := true
+	ui.Modal(c, &open, func() {
+		theme := c.Theme()
+		ui.Column(c).Width(360).Gap(10).Padding(16).AlignItems(ui.Center).Children(func() {
+			if logo := appLogo(); logo != nil {
+				ui.Image(c, logo).Width(96).Height(96)
+			}
+			ui.Text(c, appname.Name).FontSize(18).Bold()
+			ui.Text(c, "Version "+version.Version).FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, "Hosts and local DNS for macOS. This build is ad-hoc signed and not notarized: macOS will ask you to allow the first launch.").
+				FontSize(11).TextColor(theme.TextMuted)
+			if ui.Button(c, "Close").Clicked() {
+				m.aboutOpen = false
+			}
+		})
+	})
+	if !open {
+		m.aboutOpen = false
+	}
+}
+
 func (m *AlphaModel) View(c *ui.Context) {
 	theme := c.Theme()
 	// #37：主页面 Apply/Rollback/Undo 完成后，辅助页缓存同步失效。
 	m.invalidateOnNewReceipt()
 	ui.Column(c).Fill().Children(func() {
-		ui.Row(c).Gap(12).Padding(10, 20).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
-			ui.Text(c, appname.Name).FontSize(20).Bold()
-			ui.Badge(c, "Alpha · Hosts + DNS")
-			ui.Spacer(c)
-			if m.Hosts.busy() {
-				ui.Text(c, "working…").FontSize(12).TextColor(theme.TextMuted)
-			}
+		ui.Row(c).Gap(12).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
+			m.topNav(c)
 		})
 		m.notificationSlot(c)
-		ui.Row(c).Padding(8, 20, 0, 20).Children(func() {
-			ui.Tabs(c, &m.SelectedNav, alphaNavTabs...)
-		})
+		m.secondaryNav(c)
 		switch m.SelectedNav {
-		case 0:
-			m.Hosts.View(c)
-		case 1:
+		case navDNS:
 			m.dnsView(c)
-		case 2:
+		case navHistory:
 			m.historyView(c)
-		case 3:
+		case navSystemHosts:
 			m.systemHostsView(c)
-		default:
+		case navData:
 			m.dataView(c)
+		default:
+			m.Hosts.View(c)
 		}
 		// #37 review：退出选择框挂在 workbench 的 View 里，非 Hosts 页
 		// 按 Cmd-Q 被拦截时由壳层补渲染，避免"无反应、无提示"。
-		if m.SelectedNav != 0 {
+		if m.SelectedNav != navHosts {
 			m.Hosts.pendingQuitDialog(c)
 		}
 		// 退出门禁的选择框由壳层渲染：任何页面按 Cmd-Q 都要能看到它，
 		// 提示只写在某一页的横幅里等于没有提示。
 		m.quitDialog(c)
 	})
+	m.aboutDialog(c)
 }
 
 // dnsView 渲染 DNS 模式的 Profile 页。首次进入时才加载列表：DNS 页
@@ -542,32 +697,6 @@ func (m *AlphaModel) comingSoonView(c *ui.Context, name string) {
 	})
 }
 
-// LoadSnapshots 扫描数据目录的快照（含孤儿快照 issue，#23）。
-// 磁盘扫描在 worker 侧执行（快照页 I/O 不进渲染线程），结果合并回主线程。
-func (m *AlphaModel) LoadSnapshots() {
-	if m.snapshotsLoaded || m.snapshotsLoading || m.Boot == nil {
-		return
-	}
-	m.snapshotsLoading = true
-	m.Async(func() {
-		result, err := storage.NewStore(storage.NewOSVolume()).Scan(m.Boot.DataDir)
-		m.Dispatch(func() {
-			if m.closed.Load() {
-				return
-			}
-			m.snapshotsLoading = false
-			m.snapshotsLoaded = true
-			if err != nil {
-				m.snapshots = nil
-				m.snapshotIssues = []app.StorageIssue{{Code: "scan_failed", Severity: app.SeverityError, Message: err.Error(), Recoverable: true}}
-				return
-			}
-			m.snapshots = result.Snapshots
-			m.snapshotIssues = result.Issues
-		})
-	})
-}
-
 // LoadHistory 读取 Apply 备份历史（#35）。磁盘读取在 worker 侧执行，
 // 结果合并回主线程。
 func (m *AlphaModel) LoadHistory(ctx context.Context) {
@@ -676,14 +805,11 @@ func backupResultLabel(result string) string {
 func (m *AlphaModel) historyView(c *ui.Context) {
 	theme := c.Theme()
 	m.LoadHistory(context.Background())
-	m.LoadSnapshots()
 	ui.Column(c).Fill().Gap(12).Padding(16, 20).Children(func() {
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "History").FontSize(20).Bold().Grow(1)
 			if ui.Button(c, "Refresh").Disabled(m.historyLoading || m.restoring).Clicked() {
-				// 顶部 Refresh 同时重扫存储快照子区。
 				m.historyLoaded = false
-				m.snapshotsLoaded = false
 				m.LoadHistory(context.Background())
 			}
 		})
@@ -716,19 +842,9 @@ func (m *AlphaModel) historyView(c *ui.Context) {
 			m.historyRow(c, &m.history[i])
 		}
 
-		ui.Text(c, "Storage snapshots").FontSize(14).Bold()
-		if len(m.snapshots) == 0 {
-			ui.Text(c, "No storage snapshots.").FontSize(12).TextColor(theme.TextMuted)
-		}
-		for _, snapshot := range m.snapshots {
-			ui.Text(c, fmt.Sprintf("%s · %d profiles · %s",
-				snapshot.Meta.Name, snapshot.Meta.ProfileCount,
-				snapshot.Meta.CreatedAt.Format("2006-01-02 15:04"))).SingleLine()
-		}
-		for _, issue := range m.snapshotIssues {
-			ui.Text(c, fmt.Sprintf("%s: %s (%s)", issue.Code, issue.Message, issue.Path)).
-				FontSize(12).TextColor(theme.TextMuted)
-		}
+		// #93：旧存储快照不混进产品的恢复列表 —— 它是开发 Workbench 的
+		// 东西，跟 Apply 备份不是一回事，放在一起用户会以为能在这里
+		// 恢复它。
 	})
 }
 

@@ -384,16 +384,14 @@ func TestAlphaModelNavComingSoon(t *testing.T) {
 	svc, _ := newRealHostsService(t)
 	boot := &alphaboot.Result{Service: svc}
 	model := NewAlphaModel(boot, nil)
-	if model.Title() != appname.Name+" Alpha" {
+	// 产品窗口标题不带 Alpha / Phase / Demo 字样（#93）。
+	if model.Title() != appname.Name {
 		t.Fatalf("title = %q", model.Title())
 	}
-	for nav := 1; nav < len(alphaNavTabs); nav++ {
+	for nav := navDNS; nav <= navData; nav++ {
 		model.SelectedNav = nav
-		if alphaNavTabs[nav] == "" {
-			t.Fatal("empty tab label")
-		}
 	}
-	model.SelectedNav = 0
+	model.SelectedNav = navHosts
 }
 
 func TestAlphaModelBootBannerData(t *testing.T) {
@@ -415,49 +413,6 @@ func TestAlphaModelBootBannerData(t *testing.T) {
 func newRealSvcOnly(t *testing.T) *hostssvc.Service {
 	svc, _ := newRealHostsService(t)
 	return svc
-}
-
-func TestAlphaSnapshotsPageLoads(t *testing.T) {
-	svc, root := newRealHostsService(t, "127.0.0.1 a.com\n")
-	// alphaboot 在真实启动时会写 v2 manifest；测试补齐该前提
-	manifest := `{"version":2,"app_version":"0.1.0-alpha","updated_at":"2026-11-01T00:00:00Z","dns_enabled":false,"original_dns":{"kind":"dhcp_empty"}}`
-	if err := os.WriteFile(filepath.Join(root, "manifest.json"), []byte(manifest), 0o600); err != nil {
-		t.Fatalf("write manifest: %v", err)
-	}
-	// 写一个快照索引 + 一个孤儿快照文件
-	snapshotDir := filepath.Join(root, "snapshots")
-	if err := os.MkdirAll(snapshotDir, 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	index := `{"version":2,"snapshots":[{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"baseline","profile_count":1,"created_at":"2026-11-01T00:00:00Z"}]}`
-	if err := os.WriteFile(filepath.Join(snapshotDir, "index.json"), []byte(index), 0o600); err != nil {
-		t.Fatalf("write index: %v", err)
-	}
-	kept := `{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"baseline","profile_count":1,"created_at":"2026-11-01T00:00:00Z","profiles":[]}`
-	if err := os.WriteFile(filepath.Join(snapshotDir, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.json"), []byte(kept), 0o600); err != nil {
-		t.Fatalf("write kept: %v", err)
-	}
-	orphan := `{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"orphan","profile_count":0,"created_at":"2026-11-01T00:00:00Z","profiles":[]}`
-	if err := os.WriteFile(filepath.Join(snapshotDir, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.json"), []byte(orphan), 0o600); err != nil {
-		t.Fatalf("write orphan: %v", err)
-	}
-
-	model := NewAlphaModel(&alphaboot.Result{DataDir: root, Service: svc}, nil)
-	model.Async = func(fn func()) { fn() }
-	model.Dispatch = func(fn func()) { fn() }
-	model.LoadSnapshots()
-	if len(model.snapshots) != 1 || model.snapshots[0].Meta.Name != "baseline" {
-		t.Fatalf("snapshots = %+v issues = %+v", model.snapshots, model.snapshotIssues)
-	}
-	foundOrphan := false
-	for _, issue := range model.snapshotIssues {
-		if issue.Code == "orphan_snapshot" {
-			foundOrphan = true
-		}
-	}
-	if !foundOrphan {
-		t.Fatalf("orphan issue missing: %+v", model.snapshotIssues)
-	}
 }
 
 func TestAlphaSystemHostsPageLoads(t *testing.T) {
@@ -650,12 +605,12 @@ func applyFirstProfile(t *testing.T, svc *hostssvc.Service) app.ApplyReceipt {
 }
 
 func TestAlphaHistoryTabReplacesSnapshots(t *testing.T) {
-	// DNS 页插在 Hosts 与 History 之间（#71）。
-	if alphaNavTabs[2] != "History" {
-		t.Fatalf("nav tabs = %v, want History at index 2", alphaNavTabs)
+	// History 降级成 Hosts 的二级入口（#93），DNS 留在顶级导航。
+	if navHistory <= navDNS {
+		t.Fatalf("nav indices = %d/%d, want History after DNS", navHistory, navDNS)
 	}
-	if alphaNavTabs[1] != "DNS" {
-		t.Fatalf("nav tabs = %v, want DNS at index 1", alphaNavTabs)
+	if navHistory == navHosts || navHistory == navDNS {
+		t.Fatalf("History must not be a top-level mode: %d", navHistory)
 	}
 }
 
@@ -932,8 +887,9 @@ func TestAlphaSystemHostsRefreshReloads(t *testing.T) {
 }
 
 func TestAlphaDataTabReplacesSettings(t *testing.T) {
-	if alphaNavTabs[4] != "Data" {
-		t.Fatalf("nav tabs = %v, want Data at index 4", alphaNavTabs)
+	// Data 进应用级入口，不再占顶级导航的位置（#93）。
+	if navData == navHosts || navData == navDNS || navData == navHistory || navData == navSystemHosts {
+		t.Fatalf("Data must have its own page index: %d", navData)
 	}
 }
 

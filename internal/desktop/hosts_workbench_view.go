@@ -331,6 +331,10 @@ func (m *HostsWorkbenchModel) hostsEmptyView(c *ui.Context) {
 				m.Load()
 			}
 		} else {
+			// 空态是产品第一眼：放应用图标（#93），logo 不进顶栏。
+			if logo := appLogo(); logo != nil {
+				ui.Image(c, logo).Width(72).Height(72)
+			}
 			ui.Text(c, "No profiles").FontSize(24).Bold()
 			// 空态没有侧栏，导入入口必须在这里也露出来——否则全新
 			// 安装时唯一的批量入口够不着（#36）。
