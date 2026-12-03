@@ -8,6 +8,56 @@ import (
 	"sync"
 )
 
+// UpstreamTier 说明上游来自哪一层。
+//
+// 分层的意义：界面要能告诉用户「转发去了哪里、为什么是那里」，
+// 排查问题时这比一个地址列表有用得多。
+type UpstreamTier string
+
+const (
+	// UpstreamTierLive 是接管期间从系统设置里读到的地址。
+	UpstreamTierLive UpstreamTier = "live"
+	// UpstreamTierManual 是接管前记下的手动 DNS（用户的意图）。
+	UpstreamTierManual UpstreamTier = "manual"
+	// UpstreamTierSystem 是 `scutil --dns` 报的系统解析器在用的地址。
+	UpstreamTierSystem UpstreamTier = "system"
+	// UpstreamTierDHCP 是 ipconfig 读到的 DHCP 下发的地址。
+	UpstreamTierDHCP UpstreamTier = "dhcp"
+	// UpstreamTierPublic 是公共 DNS 兜底（用户显式同意才启用）。
+	UpstreamTierPublic UpstreamTier = "public"
+)
+
+// upstreamCandidate 是一层候选上游。
+type upstreamCandidate struct {
+	tier    UpstreamTier
+	servers []string
+}
+
+// selectUpstream 按候选顺序挑出要用的上游。
+//
+// 纯函数：好测。规则是「第一层里有能用的地址就用它，全是本机地址就往
+// 下一层走」。本机地址（loopback / unspecified）不能当上游 —— 接管之后
+// 系统 DNS 指向我们自己，把它当上游就是自己问自己。
+func selectUpstream(candidates []upstreamCandidate) ([]string, UpstreamTier) {
+	for _, candidate := range candidates {
+		usable := usableServers(candidate.servers)
+		if len(usable) == 0 {
+			continue
+		}
+		return usable, candidate.tier
+	}
+	return nil, ""
+}
+
+// publicUpstreamFallback 是公共 DNS 兜底。
+//
+// 只在用户显式同意时启用：公共 DNS 会绕过用户自己的 DNS 选择（用
+// AdGuard / 内网 DNS / 自建 DoH 的用户会介意）。源项目 mHost 的做法是
+// 直接兜底 + 打日志，用户看不见 —— 这里要摆在明面上。
+func publicUpstreamFallback() []string {
+	return []string{"8.8.8.8", "1.1.1.1"}
+}
+
 // UpstreamSource 把系统 DNS 当成本机 DNS server 的上游。
 //
 // 接管之后系统 DNS 指向 127.0.0.1，这时读到的就是自己，不能再当上游
@@ -22,6 +72,10 @@ type UpstreamSource struct {
 	mu       sync.Mutex
 	fallback []string
 	dhcp     bool
+	// public 报告用户是否同意用公共 DNS 兜底。
+	public bool
+	// tier 是上一次选中的上游层级，界面要显示它。
+	tier UpstreamTier
 }
 
 // NewUpstreamSource 创建上游来源，使用系统 networksetup。
@@ -47,37 +101,76 @@ func (s *UpstreamSource) SetFallback(servers []string, dhcp bool) {
 	s.dhcp = dhcp
 }
 
+// SetPublicFallback 决定要不要用公共 DNS 兜底。
+//
+// 默认不用：公共 DNS 会绕过用户自己的 DNS 选择。只有用户显式同意，
+// 且本地一个上游都读不到时才轮到它。
+func (s *UpstreamSource) SetPublicFallback(enabled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.public = enabled
+}
+
+// Tier 返回上一次选中的上游层级。
+func (s *UpstreamSource) Tier() UpstreamTier {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tier
+}
+
 // Servers 返回当前可用的上游服务器。
 //
-// 接管之后系统 DNS 指向 127.0.0.1，读到的上游是自己，所以这里分两种
-// 情况：
+// 分层找，越靠前越优先：
 //
-//   - 接管前是手动 DNS：手动设置跟着系统设置走，切网络也不变，直接用；
-//   - 接管前是 DHCP：用 ipconfig 读当前网络 DHCP 下发的地址，切网络、
-//     DHCP 续租都能跟上；读不到时退回接管前记下的地址。
+//  1. live —— 接管期间从系统设置里读到的地址（用户在接管期间改过设置
+//     就跟着走）；
+//  2. manual —— 接管前记下的手动 DNS。那是用户的意图，不该被别的东西
+//     顶掉；
+//  3. system —— `scutil --dns` 报的系统解析器在用的地址。DHCP 下发的、
+//     VPN 推的、MDM 配的都在里面，而且不依赖默认路由；
+//  4. dhcp —— ipconfig 读到的 DHCP 下发的地址（遍历所有接口）；
+//  5. public —— 公共 DNS 兜底，只在用户显式同意时才有。
+//
+// 接管之后系统 DNS 指向 127.0.0.1，第 1 层读到的是自己，会被剔掉。
 func (s *UpstreamSource) Servers(ctx context.Context) ([]string, error) {
 	s.mu.Lock()
 	dhcp := s.dhcp
 	fallback := append([]string(nil), s.fallback...)
+	public := s.public
 	s.mu.Unlock()
+
+	candidates := make([]upstreamCandidate, 0, 5)
 
 	// 实时读到的非 loopback 地址优先：用户在接管期间改了系统设置，
 	// 要跟着用户走。
-	live, err := s.setup.Servers(ctx)
-	if err == nil {
-		if usable := usableServers(live); len(usable) > 0 {
-			return usable, nil
-		}
+	if live, err := s.setup.Servers(ctx); err == nil {
+		candidates = append(candidates, upstreamCandidate{tier: UpstreamTierLive, servers: live})
+	}
+	if len(fallback) > 0 {
+		candidates = append(candidates, upstreamCandidate{tier: UpstreamTierManual, servers: fallback})
+	}
+	if system, err := s.setup.SCUtilServers(ctx); err == nil {
+		candidates = append(candidates, upstreamCandidate{tier: UpstreamTierSystem, servers: system})
 	}
 	if dhcp {
 		// 接管前是 DHCP：上游跟着当前网络走，切 Wi-Fi、DHCP 续租都能
 		// 拿到新的地址。
-		servers, dhcpErr := s.setup.DHCPServers(ctx)
-		if dhcpErr == nil && len(servers) > 0 {
-			return servers, nil
+		if servers, err := s.setup.DHCPServers(ctx); err == nil {
+			candidates = append(candidates, upstreamCandidate{tier: UpstreamTierDHCP, servers: servers})
 		}
 	}
-	return fallback, nil
+	if public {
+		candidates = append(candidates, upstreamCandidate{tier: UpstreamTierPublic, servers: publicUpstreamFallback()})
+	}
+
+	servers, tier := selectUpstream(candidates)
+	s.mu.Lock()
+	s.tier = tier
+	s.mu.Unlock()
+	if len(servers) == 0 {
+		return nil, fmt.Errorf("no upstream DNS server could be found")
+	}
+	return servers, nil
 }
 
 // usableServers 剔掉不能当上游的地址：loopback 与 unspecified。
@@ -104,14 +197,33 @@ func usableServers(servers []string) []string {
 func (n *NetworkSetup) DHCPServers(ctx context.Context) ([]string, error) {
 	ctx, cancel := n.withTimeout(ctx)
 	defer cancel()
-	device, _, err := n.activeDevice(ctx)
-	if err != nil {
-		return nil, err
+	devices := n.dhcpDevices(ctx)
+	if len(devices) == 0 {
+		return nil, fmt.Errorf("no network interface to read the DHCP DNS from")
 	}
+	var lastErr error
+	for _, device := range devices {
+		servers, err := n.dhcpServersForDevice(ctx, device)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if len(servers) > 0 {
+			return servers, nil
+		}
+	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("read DHCP DNS servers: %w", lastErr)
+	}
+	return nil, fmt.Errorf("no DHCP DNS server on %v", devices)
+}
+
+// dhcpServersForDevice 读一个设备的 DHCP 下发的 DNS。
+func (n *NetworkSetup) dhcpServersForDevice(ctx context.Context, device string) ([]string, error) {
 	output, err := n.runner.Run(ctx, "/usr/sbin/ipconfig", "getoption", device, "domain_name_server")
 	if err != nil {
 		// 没有 DHCP 选项时 ipconfig 会报错：那就没有 DHCP DNS。
-		return nil, fmt.Errorf("read DHCP DNS servers: %w", err)
+		return nil, fmt.Errorf("read DHCP DNS servers on %s: %w", device, err)
 	}
 	servers := make([]string, 0, 2)
 	for _, line := range strings.Split(string(output), "\n") {

@@ -2,9 +2,11 @@ package dnsruntime
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/igevin/mHost-go/internal/dnslifecycle"
 	"github.com/igevin/mHost-go/internal/dnsrule"
@@ -96,5 +98,61 @@ func TestRuntimeStatusReportsAMissingUpstream(t *testing.T) {
 	}
 	if status.UpstreamError == "" {
 		t.Fatal("expected the missing upstream to be reported in the status")
+	}
+}
+
+// 上游刷新失败不能让监视器退出。
+//
+// 切网络时上游会短暂消失（读不到 DHCP DNS）。监视器死了就再也不会更新，
+// 用户会一直卡在旧上游上 —— 而新网络的 DNS 可能早就变了。
+func TestWatchUpstreamSurvivesARefreshFailure(t *testing.T) {
+	upstream := &stubUpstreamSource{servers: []string{"9.9.9.9"}}
+	system := &stubSystemDNS{
+		capture: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindDHCPEmpty},
+		current: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindDHCPEmpty},
+	}
+	runtime, err := New(Options{
+		Store:            dnslifecycle.NewFileStore(t.TempDir()),
+		SystemDNS:        system,
+		Launcher:         &stubLauncher{},
+		UpstreamSource:   upstream,
+		LocalAddresses:   func() ([]netip.Addr, error) { return nil, nil },
+		ServerListen:     "127.0.0.1:0",
+		UpstreamInterval: 10 * time.Millisecond,
+		Rules:            dnsrule.NewRuleSet("v1", nil),
+	})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Stop(context.Background()) })
+
+	// 上游断了：刷新会失败。
+	upstream.set(nil, errors.New("the system DNS is unreachable"))
+	ctx, cancel := context.WithCancel(context.Background())
+	watchDone := make(chan error, 1)
+	go func() { watchDone <- runtime.WatchUpstream(ctx) }()
+
+	// 上游恢复后，监视器必须还在跑：再读一次就能拿到新地址。
+	time.Sleep(30 * time.Millisecond)
+	upstream.set([]string{"1.1.1.1"}, nil)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(runtime.UpstreamServers()) > 0 && runtime.UpstreamServers()[0] == "1.1.1.1" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-watchDone:
+	case <-time.After(time.Second):
+		t.Fatal("the upstream watcher did not stop")
+	}
+	if got := runtime.UpstreamServers(); len(got) == 0 || got[0] != "1.1.1.1" {
+		t.Fatalf("upstream = %v, want the recovered one", got)
 	}
 }

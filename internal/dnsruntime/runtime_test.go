@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -71,23 +72,39 @@ func (l *stubLauncher) StopStale(context.Context) error {
 
 // stubUpstreamSource 是可编程的系统 DNS 上游来源。
 type stubUpstreamSource struct {
+	mu       sync.Mutex
 	servers  []string
 	fallback []string
 	dhcp     bool
+	// err 让来源读不到上游（模拟网络切换时的短暂失效）。
+	err error
 }
 
 // Servers 模仿真实来源：live 的地址不可用（loopback，接管后就是自己）
 // 时退回接管前记下的兜底。
 func (s *stubUpstreamSource) Servers(context.Context) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return nil, s.err
+	}
 	for _, server := range s.servers {
 		if address, err := netip.ParseAddr(server); err == nil && !address.IsLoopback() && !address.IsUnspecified() {
-			return s.servers, nil
+			return append([]string(nil), s.servers...), nil
 		}
 	}
 	if len(s.fallback) > 0 {
-		return s.fallback, nil
+		return append([]string(nil), s.fallback...), nil
 	}
-	return s.servers, nil
+	return append([]string(nil), s.servers...), nil
+}
+
+// set 改来源的状态（测试与监视器并发时要加锁）。
+func (s *stubUpstreamSource) set(servers []string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.servers = servers
+	s.err = err
 }
 
 func (s *stubUpstreamSource) SetFallback(servers []string, dhcp bool) {

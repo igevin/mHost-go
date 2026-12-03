@@ -113,12 +113,24 @@ func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
 		// 上游要看得见：上游空着的话，规则之外的域名全都不通，用户
 		// 只能从界面上知道这件事。
 		if len(m.Status.UpstreamServers) > 0 {
-			ui.Text(c, "Upstream DNS: "+dnsstatus.DescribeServers(m.Status.UpstreamServers)).
-				FontSize(12).TextColor(theme.TextMuted)
+			label := "Upstream DNS: " + dnsstatus.DescribeServers(m.Status.UpstreamServers)
+			if source := dnsstatus.DescribeUpstreamTier(m.Status.UpstreamTier); source != "" {
+				label += " (from " + source + ")"
+			}
+			ui.Text(c, label).FontSize(12).TextColor(theme.TextMuted)
 		}
 		if m.Status.UpstreamError != "" {
 			ui.Text(c, m.Status.UpstreamError).FontSize(12).TextColor(theme.Warning)
 		}
+		// 公共兜底默认关着：公共 DNS 会绕过用户自己的 DNS 选择，要用
+		// 得用户自己勾。
+		fallback := m.publicFallback
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			if ui.Checkbox(c, &fallback, "Use public DNS when no other DNS server is found").Clicked() {
+				m.TogglePublicFallback(fallback)
+			}
+			ui.Text(c, "Public DNS is used only as a last resort.").FontSize(11).TextColor(theme.TextMuted)
+		})
 		if m.statusErr != nil {
 			ui.Text(c, "Cannot read the DNS status: "+m.statusErr.Error()).FontSize(12).TextColor(theme.TextMuted)
 		}

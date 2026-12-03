@@ -30,6 +30,10 @@ type DNSRuntime interface {
 	Running() bool
 	// Errors 报告运行期错误（比如 proxy 猝死）。
 	Errors() <-chan error
+	// PublicUpstreamFallback 报告是否允许公共 DNS 兜底。
+	PublicUpstreamFallback() bool
+	// SetPublicUpstreamFallback 设置是否允许公共 DNS 兜底。
+	SetPublicUpstreamFallback(enabled bool) error
 }
 
 // dnsStatusTimeout 是状态采集的超时。
@@ -48,6 +52,7 @@ func snapshotFrom(status dnsruntime.Status) dnsstatus.Snapshot {
 		PendingRecovery: status.PendingRecovery,
 		ManualRecovery:  status.ManualRecovery,
 		UpstreamServers: status.UpstreamServers,
+		UpstreamTier:    status.UpstreamTier,
 	}
 }
 
@@ -63,6 +68,7 @@ func (m *DNSWorkbenchModel) RefreshStatus() {
 	go func() {
 		defer cancel()
 		status, err := m.Runtime.Status(ctx)
+		publicFallback := m.Runtime.PublicUpstreamFallback()
 		m.dispatch(func() {
 			if m.closed.Load() {
 				return
@@ -73,6 +79,7 @@ func (m *DNSWorkbenchModel) RefreshStatus() {
 			}
 			m.statusErr = nil
 			m.Status = status
+			m.publicFallback = publicFallback
 			m.Verdict = dnsstatus.Evaluate(snapshotFrom(status))
 		})
 	}()
@@ -183,6 +190,41 @@ func (m *DNSWorkbenchModel) StopDNSMode() {
 				return
 			}
 			m.Info = "DNS mode is off; the system DNS is back to normal."
+			m.RefreshStatus()
+		})
+	})
+}
+
+// TogglePublicFallback 设置「读不到上游时是否用公共 DNS 兜底」。
+//
+// 默认关着：公共 DNS 会绕过用户自己的 DNS 选择。这个开关必须由用户
+// 显式打开，不能由应用替用户决定。
+func (m *DNSWorkbenchModel) TogglePublicFallback(enabled bool) {
+	if m.busy() || m.Runtime == nil {
+		return
+	}
+	id, _ := m.beginOperation()
+	m.Phase = DNSPhaseOperating
+	m.BusyLabel = "Saving…"
+	m.Problem = nil
+	m.runAsync(func() {
+		err := m.Runtime.SetPublicUpstreamFallback(enabled)
+		m.dispatch(func() {
+			if !m.current(id) {
+				return
+			}
+			m.Phase = DNSPhaseIdle
+			m.finishOperation()
+			if err != nil {
+				m.setError("public_fallback", err)
+				return
+			}
+			m.publicFallback = enabled
+			if enabled {
+				m.Info = "Public DNS fallback is on: it is used only when no other DNS server can be found."
+			} else {
+				m.Info = "Public DNS fallback is off."
+			}
 			m.RefreshStatus()
 		})
 	})

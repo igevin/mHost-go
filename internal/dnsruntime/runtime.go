@@ -60,6 +60,11 @@ type Options struct {
 	UpstreamInterval time.Duration
 	// EncryptedDNS 探测系统自带加密 DNS，可为空。
 	EncryptedDNS EncryptedDNSDetector
+	// SettingsPath 是 DNS 模式设置文件的路径。
+	//
+	// 设置（当前只有「读不到上游时是否用公共 DNS 兜底」）由界面写、
+	// 运行时读。路径为空时用默认设置，不落盘。
+	SettingsPath string
 	// ManagerOptions 透传给 dnslifecycle.Manager 的选项。
 	//
 	// 主要是实例标识与进程探测这类平台差异，测试里用来构造“另一个实例
@@ -84,6 +89,12 @@ type Runtime struct {
 	// manualRecovery 表示上一次恢复失败、需要用户手工把系统 DNS 改回
 	// 去。界面要把它显示出来：那种情况下用户可能已经上不了网。
 	manualRecovery atomic.Bool
+	// upstreamTier 记录当前上游来自哪一层。
+	upstreamTier atomic.Value
+	// settingsPath 是设置文件路径（为空表示不落盘）。
+	settingsPath string
+	// settingsErr 是设置读不出来时的原因（设置文件坏了）。
+	settingsErr string
 	// upstreamError 记录上游不可用的原因。
 	//
 	// 上游为空时，未命中规则的域名全部 SERVFAIL，用户等于半个断网。
@@ -122,7 +133,7 @@ func New(options Options) (*Runtime, error) {
 		interval = defaultUpstreamInterval
 	}
 
-	runtime := &Runtime{options: options, rules: options.Rules}
+	runtime := &Runtime{options: options, rules: options.Rules, settingsPath: options.SettingsPath}
 	runtime.manager = dnslifecycle.NewManager(options.Store, options.SystemDNS, options.Launcher, options.ManagerOptions...)
 	runtime.resolver = dnsupstream.NewResolver(dnsupstream.Options{
 		Source:         options.UpstreamSource,
@@ -133,7 +144,22 @@ func New(options Options) (*Runtime, error) {
 	})
 	runtime.options.UpstreamInterval = interval
 	runtime.options.ServerListen = listen
+	// 设置决定要不要用公共 DNS 兜底：读设置失败不能挡住启动，用默认
+	// 值（不兜底）继续 —— 少一个上游来源好过整个 DNS 模式起不来。
+	settings, err := LoadSettings(runtime.settingsPath)
+	if err != nil {
+		runtime.settingsErr = err.Error()
+	} else {
+		runtime.applyPublicFallback(settings.PublicUpstreamFallback)
+	}
 	return runtime, nil
+}
+
+// applyPublicFallback 把「公共兜底」开关接到上游来源上。
+func (r *Runtime) applyPublicFallback(enabled bool) {
+	if setter, ok := r.options.UpstreamSource.(interface{ SetPublicFallback(bool) }); ok {
+		setter.SetPublicFallback(enabled)
+	}
 }
 
 // Start 启动本地 DNS server、刷新上游，然后接管系统 DNS。
@@ -171,10 +197,7 @@ func (r *Runtime) Start(ctx context.Context) error {
 		return fmt.Errorf("read the system DNS before taking it over: %w", err)
 	}
 
-	if err := r.RefreshUpstream(ctx); err != nil {
-		_ = r.Stop(ctx)
-		return fmt.Errorf("refresh DNS upstream: %w", err)
-	}
+	refreshErr := r.RefreshUpstream(ctx)
 
 	// 安全闸：没有上游就不接管系统 DNS。
 	//
@@ -183,10 +206,21 @@ func (r *Runtime) Start(ctx context.Context) error {
 	// 状态必须拦在接管之前：探测失败一次不能等于把用户的网络打死。
 	if len(r.UpstreamServers()) == 0 {
 		_ = r.Stop(ctx)
+		if refreshErr != nil {
+			return fmt.Errorf("no upstream DNS server is available (%w): "+
+				"DNS mode cannot take over the system DNS without one, "+
+				"because the domains outside your DNS profiles would stop resolving", refreshErr)
+		}
 		return fmt.Errorf(
-			"no upstream DNS server is available: DNS mode cannot take over the system DNS without one, " +
+			"no upstream DNS server is available: " +
+				"DNS mode cannot take over the system DNS without one, " +
 				"because the domains outside your DNS profiles would stop resolving",
 		)
+	}
+	if refreshErr != nil {
+		// 上游还在（之前读到过），只是这次刷新失败：记下来，别让一次
+		// 瞬时故障把会话掀了。
+		r.manager.ReportError(fmt.Errorf("refresh the DNS upstream: %w", refreshErr))
 	}
 
 	if err := r.manager.Start(ctx); err != nil {
@@ -204,6 +238,31 @@ func (r *Runtime) RecoverLeftovers(ctx context.Context) error {
 	err := r.manager.Recover(ctx)
 	r.manualRecovery.Store(errors.Is(err, dnslifecycle.ErrManualRecoveryRequired))
 	return err
+}
+
+// PublicUpstreamFallback 报告当前是否允许公共 DNS 兜底。
+func (r *Runtime) PublicUpstreamFallback() bool {
+	settings, err := LoadSettings(r.settingsPath)
+	if err != nil {
+		return false
+	}
+	return settings.PublicUpstreamFallback
+}
+
+// SetPublicUpstreamFallback 设置是否允许公共 DNS 兜底。
+//
+// 立刻生效：上游刷新时就会用上。
+func (r *Runtime) SetPublicUpstreamFallback(enabled bool) error {
+	settings, err := LoadSettings(r.settingsPath)
+	if err != nil {
+		return err
+	}
+	settings.PublicUpstreamFallback = enabled
+	if err := SaveSettings(r.settingsPath, settings); err != nil {
+		return err
+	}
+	r.applyPublicFallback(enabled)
+	return nil
 }
 
 // ManualRecovery 报告是否需要用户手工恢复系统 DNS。
@@ -270,7 +329,28 @@ func (r *Runtime) ServerAddr() string {
 
 // RefreshUpstream 重新读取系统 DNS 并刷新上游。
 func (r *Runtime) RefreshUpstream(ctx context.Context) error {
-	return r.resolver.Refresh(ctx)
+	if err := r.resolver.Refresh(ctx); err != nil {
+		// 刷新失败时保留旧上游（还能用），但原因要记下来：界面要能
+		// 说出「上次刷新上游失败」。
+		r.setUpstreamError(err)
+		return err
+	}
+	r.refreshUpstreamTier()
+	return nil
+}
+
+// refreshUpstreamTier 记下上游来自哪一层。
+//
+// 上游来源是可选能力：不是所有来源都能报告层级（比如测试替身），拿不到
+// 就先不管，不能因此报错。
+func (r *Runtime) refreshUpstreamTier() {
+	reporter, ok := r.options.UpstreamSource.(interface {
+		Tier() dnslifecycle.UpstreamTier
+	})
+	if !ok {
+		return
+	}
+	r.upstreamTier.Store(string(reporter.Tier()))
 }
 
 // UpstreamServers 返回当前上游列表。
@@ -280,8 +360,26 @@ func (r *Runtime) UpstreamServers() []string {
 
 // WatchUpstream 定期刷新上游，直到 ctx 取消。网络切换、DHCP 续租都会
 // 换上游，这时要把新的上游接给引擎。
+//
+// 一次刷新失败不能让监视器就此退出：切网络时上游会短暂消失（读不到
+// DHCP DNS），监视器死了就再也不会更新，用户会一直卡在旧上游上。
+// 失败要报出来，然后继续轮询。
 func (r *Runtime) WatchUpstream(ctx context.Context) error {
-	return r.resolver.Watch(ctx, r.options.UpstreamInterval)
+	for {
+		err := r.resolver.Watch(ctx, r.options.UpstreamInterval)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		r.manager.ReportError(fmt.Errorf("refresh the DNS upstream: %w", err))
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(r.options.UpstreamInterval):
+		}
+	}
 }
 
 // Status 是运行时的对外状态快照。
@@ -314,6 +412,9 @@ type Status struct {
 	UpstreamServers []string
 	// UpstreamError 是上游不可用的原因（读不到上游、地址非法等）。
 	UpstreamError string
+	// UpstreamTier 说明上游来自哪一层（手动设置 / 系统解析器 / DHCP /
+	// 公共兜底）。排查「转发去了哪里」时比一个地址列表有用。
+	UpstreamTier string
 }
 
 // Running 报告本地 DNS server 是否在跑（DNS 模式是否开着）。
@@ -403,6 +504,9 @@ func (r *Runtime) Status(ctx context.Context) (Status, error) {
 	status.UpstreamServers = r.UpstreamServers()
 	if message, ok := r.upstreamError.Load().(string); ok {
 		status.UpstreamError = message
+	}
+	if tier, ok := r.upstreamTier.Load().(string); ok {
+		status.UpstreamTier = tier
 	}
 	return status, nil
 }
