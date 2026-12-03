@@ -222,6 +222,20 @@ func (s *Store) scanSnapshots(root string, result *ScanResult) {
 		}
 	}
 	for _, meta := range index.Snapshots {
+		// 索引里的 id 会被拼进文件路径，而索引来自磁盘、可能被篡改：
+		// 不校验就等于允许扫描跳出存储根目录去读任意文件。
+		//
+		// 备份记录（validBackupRecord）与备份内容（BackupContent）早就
+		// 守着「id 必须是 UUID」这条规矩，快照索引是唯一漏网之鱼 ——
+		// 这里补齐，口径与 legacyprobe 的 validUUID 一致。
+		if !validUUID(meta.ID) {
+			result.Issues = append(result.Issues, ScanIssue{
+				Code: "invalid_snapshot_id", Severity: app.SeverityError, Path: FileSnapshotIndex,
+				Message:     fmt.Sprintf("snapshot id %q in the index is not a valid UUID; the file was not read", meta.ID),
+				Recoverable: true,
+			})
+			continue
+		}
 		rel := filepath.Join(DirSnapshots, meta.ID+".json")
 		data, err := s.vol.ReadFile(filepath.Join(root, rel))
 		if err != nil {
