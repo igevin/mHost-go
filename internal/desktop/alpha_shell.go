@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	app "github.com/igevin/mHost-go/internal/app"
@@ -51,12 +52,16 @@ type AlphaModel struct {
 	dnsCancel context.CancelFunc
 	// dnsStop 停掉状态轮询 goroutine。
 	dnsStop chan struct{}
-	// problem 是壳层自己的问题横幅：跨页可见。只写在某一页的横幅里，
-	// 用户停在别的页面时看到的就是“按了没反应”。
+	// problem 是壳层自己的问题：跨页可见。只写在某一页的横幅里，用户
+	// 停在别的页面时看到的就是“按了没反应”。
 	problem     *app.UIError
 	bannerShown bool
-	started     bool
-	closed      atomic.Bool
+	// noticeDetailsOpen 是统一通知位里“Details”的展开状态。
+	noticeDetailsOpen bool
+	// moreNotificationsOpen 是统一通知位里“N more”的展开状态。
+	moreNotificationsOpen bool
+	started               bool
+	closed                atomic.Bool
 
 	// 历史页（#35）：Apply 备份列表（懒加载，读盘在 worker 侧执行）
 	historyLoaded  bool
@@ -101,6 +106,8 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 	hosts.Admin = boot.Service
 	hosts.Picker = picker
 	hosts.Chromeless = true
+	// 通知由壳层统一展示：页面自己不再画横幅。
+	hosts.HostedByShell = true
 	model := &AlphaModel{
 		Hosts:    hosts,
 		Boot:     boot,
@@ -111,6 +118,7 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 		dns := NewDNSWorkbenchModel(boot.DNS)
 		dns.Admin = boot.DNS
 		dns.Picker = picker
+		dns.HostedByShell = true
 		if boot.DNSRuntime != nil {
 			dns.Runtime = boot.DNSRuntime
 		} else {
@@ -127,7 +135,11 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 			// 保存 Profile 后立刻重载规则：不用等文件监视器发现变化。
 			dns.OnProfileSaved = func() {
 				if err := boot.DNSRules.Reload(); err != nil {
-					dns.Problem = classifyUIError("reload_dns_rules", err)
+					problem := classifyUIError("reload_dns_rules", err)
+					dns.Problem = problem
+					if dns.OnProblem != nil {
+						dns.OnProblem(problem)
+					}
 				}
 			}
 		}
@@ -173,7 +185,14 @@ func (m *AlphaModel) startDNS() {
 		go func() {
 			_ = m.Boot.DNSRules.Watch(ctx, dnsRulesWatchInterval, func(err error) {
 				m.DNS.Dispatch(func() {
-					m.DNS.Problem = classifyUIError("reload_dns_rules", err)
+					problem := classifyUIError("reload_dns_rules", err)
+					m.DNS.Problem = problem
+					// 规则热加载失败要全局可见：用户可能停在 Hosts 页，
+					// 只写在 DNS 页就等于没有提示。同一个错误对象进两处，
+					// 通知位会去重。
+					if m.DNS.OnProblem != nil {
+						m.DNS.OnProblem(problem)
+					}
 				})
 			})
 		}()
@@ -248,8 +267,7 @@ func (m *AlphaModel) View(c *ui.Context) {
 				ui.Text(c, "working…").FontSize(12).TextColor(theme.TextMuted)
 			}
 		})
-		m.shellProblemBanner(c)
-		m.bootBanner(c)
+		m.notificationSlot(c)
 		ui.Row(c).Padding(8, 20, 0, 20).Children(func() {
 			ui.Tabs(c, &m.SelectedNav, alphaNavTabs...)
 		})
@@ -359,50 +377,144 @@ func (m *AlphaModel) quitNow() {
 	}
 }
 
-// shellProblemBanner 是壳层的问题横幅：跨页可见。
-func (m *AlphaModel) shellProblemBanner(c *ui.Context) {
-	if m.problem == nil {
+// shellNotifications 收集候选通知：全局的 + 当前页面的。
+//
+// 当前页面的通知只在该页显示：用户在 Hosts 页看到的必须是 Hosts 页的事，
+// 切到 DNS 页它不跟着跑，回来还在（页面的状态没被清掉）。
+func (m *AlphaModel) shellNotifications() []Notification {
+	var items []Notification
+	if m.problem != nil {
+		items = append(items, Notification{
+			ID:       "shell.problem",
+			Key:      problemKey(m.problem),
+			Severity: severityForProblem(m.problem),
+			Message:  m.problem.Message,
+			Detail:   m.problem.Detail,
+			Dismiss:  func() { m.problem = nil },
+		})
+	}
+	if notice := m.bootNotice(); notice != nil {
+		items = append(items, *notice)
+	}
+	switch m.SelectedNav {
+	case 0:
+		if m.Hosts != nil {
+			items = append(items, m.Hosts.Notifications()...)
+		}
+	case 1:
+		if m.DNS != nil {
+			items = append(items, m.DNS.Notifications()...)
+		}
+	}
+	return items
+}
+
+// notificationSlot 是统一通知展示位。
+//
+// 同一时刻最多一条全宽通知：其余的收在“N more”里，用户要看得到
+// 还有几条、也能展开看。严重度用文字标出来，不只靠颜色。
+func (m *AlphaModel) notificationSlot(c *ui.Context) {
+	items := dedupeNotifications(m.shellNotifications())
+	if len(items) == 0 {
+		return
+	}
+	top, ok := pickNotification(items)
+	if !ok {
 		return
 	}
 	theme := c.Theme()
-	problem := *m.problem
-	ui.Row(c).Gap(10).Padding(10, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, problem.Message).Bold().Grow(1).MinWidth(0)
-		if ui.Button(c, "Dismiss").Clicked() {
-			m.problem = nil
+	color := theme.TextMuted
+	switch top.Severity {
+	case SeverityError:
+		color = theme.Danger
+	case SeverityWarning:
+		color = theme.Warning
+	}
+	ui.Column(c).Gap(4).Padding(8, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, top.Severity.Label()).Bold().FontSize(12).TextColor(color)
+			if scope := notificationScopeLabel(top); scope != "" {
+				ui.Badge(c, scope)
+			}
+			ui.Text(c, top.Message).Grow(1).MinWidth(0)
+			if top.Retryable && top.Retry != nil && ui.Button(c, "Retry").Clicked() {
+				top.Retry()
+			}
+			if top.Detail != "" && ui.Button(c, "Copy Details").Clicked() {
+				mygo.Clipboard.WriteText(top.Detail)
+			}
+			if top.Dismiss != nil && ui.Button(c, "Dismiss").Clicked() {
+				top.Dismiss()
+			}
+		})
+		if top.Detail != "" {
+			ui.Collapsible(c, "Details", &m.noticeDetailsOpen, func() {
+				ui.Text(c, top.Detail).FontSize(11).TextColor(theme.TextMuted)
+			})
+		}
+		if rest := otherNotifications(items, top); len(rest) > 0 {
+			ui.Collapsible(c, fmt.Sprintf("%d more", len(rest)), &m.moreNotificationsOpen, func() {
+				for _, line := range formatNotificationList(rest) {
+					ui.Text(c, line).FontSize(12).TextColor(theme.TextMuted)
+				}
+			})
 		}
 	})
 }
 
-// bootBanner 一次性展示启动迁移回执与扫描 issue；可关闭。
-func (m *AlphaModel) bootBanner(c *ui.Context) {
-	if m.Boot == nil || m.bannerShown {
-		return
+// otherNotifications 取出除已展示那条之外的通知。
+func otherNotifications(items []Notification, top Notification) []Notification {
+	rest := make([]Notification, 0, len(items)-1)
+	for _, item := range items {
+		if item.ID == top.ID && item.Message == top.Message {
+			continue
+		}
+		rest = append(rest, item)
 	}
-	theme := c.Theme()
+	return rest
+}
+
+// bootNotice 是启动时的一次性提示（数据迁移、导入旧目录）。
+//
+// 保持一次性：用户关掉就不再出现。
+func (m *AlphaModel) bootNotice() *Notification {
+	if m.Boot == nil || m.bannerShown {
+		return nil
+	}
 	migrationDone := m.Boot.Migration != nil
 	imported := m.Boot.ImportedFrom != ""
 	if !migrationDone && !imported && len(m.Boot.Issues) == 0 {
-		return
+		return nil
 	}
-	ui.Row(c).Gap(10).Padding(8, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
-		ui.Column(c).Grow(1).Gap(2).Children(func() {
-			if imported {
-				// #66：数据从历史共享目录复制过来，源目录保持原样。
-				ui.Text(c, fmt.Sprintf("Existing data imported from %s.", m.Boot.ImportedFrom)).Bold()
-			}
-			if migrationDone {
-				ui.Text(c, "Data upgraded from v1 to v2 on this launch.").Bold()
-				ui.Text(c, receiptSummaryLine(*m.Boot.Migration)).FontSize(11).TextColor(theme.TextMuted)
-			}
-			for _, issue := range m.Boot.Issues {
-				ui.Text(c, fmt.Sprintf("%s: %s", issue.Code, issue.Message)).FontSize(11).TextColor(theme.TextMuted)
-			}
-		})
-		if ui.Button(c, "Dismiss").Clicked() {
-			m.bannerShown = true
-		}
-	})
+	var message string
+	var detail []string
+	switch {
+	case migrationDone:
+		message = "Data upgraded from v1 to v2 on this launch."
+		detail = append(detail, receiptSummaryLine(*m.Boot.Migration))
+	case imported:
+		message = fmt.Sprintf("Existing data imported from %s.", m.Boot.ImportedFrom)
+	}
+	if imported && migrationDone {
+		detail = append(detail, fmt.Sprintf("Existing data imported from %s.", m.Boot.ImportedFrom))
+	}
+	for _, issue := range m.Boot.Issues {
+		detail = append(detail, fmt.Sprintf("%s: %s", issue.Code, issue.Message))
+	}
+	if message == "" {
+		message = "The startup reported issues."
+	}
+	severity := SeverityNotice
+	if len(m.Boot.Issues) > 0 {
+		severity = SeverityWarning
+	}
+	return &Notification{
+		ID:       "shell.boot",
+		Severity: severity,
+		Message:  message,
+		Detail:   strings.Join(detail, "\n"),
+		Dismiss:  func() { m.bannerShown = true },
+	}
 }
 
 func receiptSummaryLine(receipt app.WriteReceipt) string {

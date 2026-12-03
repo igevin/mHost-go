@@ -42,39 +42,45 @@ func (m *HostsWorkbenchModel) View(c *ui.Context) {
 			m.chromeHeader(c, theme)
 		}
 
-		if m.Problem != nil {
-			problem := *m.Problem // 动作回调可能清空 Problem；当前帧使用快照渲染。
-			ui.Column(c).Gap(4).Padding(10, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
-				ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, hostsErrorLabel(problem)+problem.Message).Bold().Grow(1).MinWidth(0)
-					if problem.Retryable && m.canRetryProblem() && ui.Button(c, "Retry").Disabled(m.busy()).Clicked() {
-						m.RetryProblem()
-					}
-					if problem.Detail != "" && ui.Button(c, "Copy Details").Clicked() {
-						mygo.Clipboard.WriteText(problem.Detail)
-					}
-					if ui.Button(c, "Dismiss").Clicked() {
-						m.DismissProblem()
+		// 通知由壳层统一展示时，页面自己不再画横幅：壳层一条、页面
+		// 一条，堆在一起用户不知道该先看哪条。
+		if !m.HostedByShell {
+			if m.Problem != nil {
+				problem := *m.Problem // 动作回调可能清空 Problem；当前帧使用快照渲染。
+				ui.Column(c).Gap(4).Padding(10, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
+					ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, hostsErrorLabel(problem)+problem.Message).Bold().Grow(1).MinWidth(0)
+						if problem.Retryable && m.canRetryProblem() && ui.Button(c, "Retry").Disabled(m.busy()).Clicked() {
+							m.RetryProblem()
+						}
+						if problem.Detail != "" && ui.Button(c, "Copy Details").Clicked() {
+							mygo.Clipboard.WriteText(problem.Detail)
+						}
+						if ui.Button(c, "Dismiss").Clicked() {
+							m.DismissProblem()
+						}
+					})
+					if problem.Detail != "" {
+						ui.Collapsible(c, "Technical details", &m.ProblemDetailsOpen, func() {
+							ui.Text(c, problem.Detail).FontSize(11).TextColor(theme.TextMuted)
+						})
 					}
 				})
-				if problem.Detail != "" {
-					ui.Collapsible(c, "Technical details", &m.ProblemDetailsOpen, func() {
-						ui.Text(c, problem.Detail).FontSize(11).TextColor(theme.TextMuted)
-					})
-				}
-			})
-		}
-		if m.Info != "" {
-			ui.Row(c).Gap(10).Padding(8, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
-				ui.Text(c, m.Info).FontSize(12)
-				if ui.Button(c, "Dismiss").Clicked() {
-					m.Info = ""
-				}
-			})
+			}
+			if m.Info != "" {
+				ui.Row(c).Gap(10).Padding(8, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
+					ui.Text(c, m.Info).FontSize(12)
+					if ui.Button(c, "Dismiss").Clicked() {
+						m.Info = ""
+					}
+				})
+			}
 		}
 		// 导入结果面板放在横幅下面、与 Profile 是否被选中无关：全部导入
 		// 失败时往往一个 Profile 都没有，逐项原因恰恰是这时唯一的反馈。
-		m.importResultsPanel(c)
+		if !m.HostedByShell {
+			m.importResultsPanel(c)
+		}
 
 		if len(m.Profiles) == 0 {
 			m.hostsEmptyView(c)

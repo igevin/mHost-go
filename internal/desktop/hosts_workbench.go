@@ -60,6 +60,9 @@ type HostsWorkbenchModel struct {
 	QuitRequested bool
 	DemoMode      bool
 	Chromeless    bool // Alpha 壳嵌入时隐藏自身标题栏（壳已有导航头）
+	// HostedByShell 表示通知由壳层统一展示：页面自己不再画横幅，
+	// 避免壳层与页面各挂一条、堆在一起。
+	HostedByShell bool
 	Admin         ProfileAdmin
 	SearchQuery   string
 	Picker        app.DirectoryPicker
