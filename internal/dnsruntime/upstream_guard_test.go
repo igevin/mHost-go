@@ -12,11 +12,9 @@ import (
 	"github.com/igevin/mHost-go/internal/dnsrule"
 )
 
-// 上游拿不到时绝不能接管系统 DNS。
+// 上游拿不到、又没有任何规则时，绝不能接管系统 DNS。
 //
-// 真机事故：上游探测失败 → 上游为空 → 引擎回答不了任何未命中规则的
-// 域名 → 但系统 DNS 已经被切到 127.0.0.1 → 用户彻底断网，而且界面
-// 什么都不说。安全闸就是拦住这一条：没有上游就不接管。
+// 那时接管了也是全都不通：纯断网。这种情况必须拦在接管之前。
 func TestRuntimeStartRefusesToTakeOverWithoutAnUpstream(t *testing.T) {
 	upstream := &stubUpstreamSource{servers: []string{}, fallback: []string{}}
 	system := &stubSystemDNS{
@@ -228,5 +226,51 @@ func TestRuntimeKeepsManualDNSWithoutWatching(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if got := runtime.UpstreamServers(); len(got) == 0 || got[0] != "223.5.5.5" {
 		t.Fatalf("upstream = %v, want the manual one", got)
+	}
+}
+
+// 上游拿不到、但有规则时：要接管。
+//
+// 真机教训：闸门太硬会把用户已经能用的规则一起弄没（用户反馈「DNS
+// Profile 里的域名 ping 不通了」）。规则不需要上游 —— 有规则就还能服务
+// 一部分域名，比完全不放行好。其余域名不解析这件事要由界面说出来。
+func TestRuntimeTakesOverWhenThereAreRulesButNoUpstream(t *testing.T) {
+	upstream := &stubUpstreamSource{servers: []string{}, fallback: []string{}}
+	system := &stubSystemDNS{
+		capture: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindDHCPEmpty},
+		current: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindDHCPEmpty},
+	}
+	runtime, err := New(Options{
+		Store:          dnslifecycle.NewFileStore(t.TempDir()),
+		SystemDNS:      system,
+		Launcher:       &stubLauncher{},
+		UpstreamSource: upstream,
+		LocalAddresses: func() ([]netip.Addr, error) { return nil, nil },
+		ServerListen:   "127.0.0.1:0",
+		Rules: dnsrule.NewRuleSet("v1", []dnsrule.Rule{{
+			ID:      "r1",
+			Pattern: dnsrule.Pattern{Kind: dnsrule.KindExact, Domain: "phase4.test"},
+			IP:      netip.MustParseAddr("192.0.2.53"),
+		}}),
+	})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Stop(context.Background()) })
+
+	// 接管发生了：系统 DNS 指向本机。
+	if len(system.current.Servers) != 1 || system.current.Servers[0] != "127.0.0.1" {
+		t.Fatalf("system DNS = %v, want the loopback proxy", system.current.Servers)
+	}
+	// 但原因必须看得见。
+	status, err := runtime.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status(): %v", err)
+	}
+	if status.UpstreamError == "" {
+		t.Fatal("expected the missing upstream to be reported")
 	}
 }

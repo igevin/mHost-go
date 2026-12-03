@@ -205,25 +205,43 @@ func (r *Runtime) Start(ctx context.Context) error {
 
 	refreshErr := r.RefreshUpstream(ctx)
 
-	// 安全闸：没有上游就不接管系统 DNS。
+	// 安全闸：没有上游就**不要接管**系统 DNS —— 但前提是接管了也没有
+	// 任何东西可服务。
 	//
-	// 上游为空时，命中规则的域名照常解析，但其余所有域名都会得到
-	// SERVFAIL —— 而系统 DNS 已经指向 127.0.0.1，用户等于断网。这个
-	// 状态必须拦在接管之前：探测失败一次不能等于把用户的网络打死。
+	// 上游为空时，命中规则的域名照常解析（规则不需要上游），但其余
+	// 所有域名都会得到 SERVFAIL。
+	//
+	//   - 有规则：接管。只放行一半的域名，比完全不放行好 —— 用户要的
+	//     就是这些域名。这时必须**大声警告**：状态卡显示「没有上游」，
+	//     其余域名解析不了是用户要知道的事实。
+	//   - 没有规则：接管了也是全都不通，纯断网。这种情况不接管。
+	//
+	// 真机教训：闸门太硬会把用户已经能用的规则也一起弄没（用户反馈：
+	// 「DNS Profile 里的域名 ping 不通了」）。规则能用就得能用。
 	if len(r.UpstreamServers()) == 0 {
-		_ = r.Stop(ctx)
-		if refreshErr != nil {
-			return fmt.Errorf("no upstream DNS server is available (%w): "+
-				"DNS mode cannot take over the system DNS without one, "+
-				"because the domains outside your DNS profiles would stop resolving", refreshErr)
+		if rules == nil || rules.Len() == 0 {
+			_ = r.Stop(ctx)
+			if refreshErr != nil {
+				return fmt.Errorf("no upstream DNS server is available (%w): "+
+					"DNS mode cannot take over the system DNS without one, "+
+					"because nothing would resolve at all", refreshErr)
+			}
+			return fmt.Errorf(
+				"no upstream DNS server is available: " +
+					"DNS mode cannot take over the system DNS without one, " +
+					"because nothing would resolve at all",
+			)
 		}
-		return fmt.Errorf(
-			"no upstream DNS server is available: " +
-				"DNS mode cannot take over the system DNS without one, " +
-				"because the domains outside your DNS profiles would stop resolving",
-		)
-	}
-	if refreshErr != nil {
+		// 有规则：放行，但把原因记下来，界面必须显示出来。
+		reason := fmt.Errorf("no upstream DNS server is available: " +
+			"the domains outside your DNS profiles will not resolve")
+		if refreshErr != nil {
+			reason = fmt.Errorf("no upstream DNS server is available (%w): "+
+				"the domains outside your DNS profiles will not resolve", refreshErr)
+		}
+		r.setUpstreamError(reason)
+		r.manager.ReportError(&UpstreamError{Err: reason})
+	} else if refreshErr != nil {
 		// 上游还在（之前读到过），只是这次刷新失败：记下来，别让一次
 		// 瞬时故障把会话掀了。
 		r.manager.ReportError(fmt.Errorf("refresh the DNS upstream: %w", refreshErr))
