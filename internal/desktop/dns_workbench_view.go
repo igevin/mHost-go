@@ -88,6 +88,7 @@ func (m *DNSWorkbenchModel) View(c *ui.Context) {
 // 会以为规则生效着。
 func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
 	if m.Runtime == nil {
+		m.unavailableCard(c)
 		return
 	}
 	theme := c.Theme()
@@ -133,6 +134,25 @@ func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
 				m.RefreshStatus()
 			}
 		})
+	})
+}
+
+// unavailableCard 是“此构建没有 DNS 模式”的状态卡。
+//
+// 运行时不可用时（提权 helper 没打进包里，或 go run 起的开发构建），
+// 必须明说原因与出路。静默不渲染的结果就是用户找不到开关，也不知道
+// 为什么 —— 这是真机验收发现的第一个问题。
+func (m *DNSWorkbenchModel) unavailableCard(c *ui.Context) {
+	theme := c.Theme()
+	ui.Column(c).Gap(6).Padding(10).BorderWidth(1).BorderColor(theme.Border).Children(func() {
+		ui.Text(c, "DNS mode is unavailable in this build").Bold()
+		ui.Text(c, "Turning DNS mode on needs the privileged helper bundled inside the app (Contents/Resources/bin/mhost-dns-proxy). A build started with go run does not have it.").
+			FontSize(12).TextColor(theme.TextMuted)
+		ui.Text(c, "Use the packaged app from a release DMG, or build one with scripts/build-darwin-arm64.sh. Managing DNS profiles works either way.").
+			FontSize(12).TextColor(theme.TextMuted)
+		if m.UnavailableReason != "" {
+			ui.Text(c, m.UnavailableReason).FontSize(11).TextColor(theme.TextMuted)
+		}
 	})
 }
 

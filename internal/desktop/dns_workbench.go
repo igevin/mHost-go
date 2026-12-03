@@ -69,8 +69,12 @@ type DNSWorkbenchModel struct {
 	ImportResults []app.ProfileImportResult
 
 	// Runtime 是 DNS 模式的运行时（开启/停止/恢复系统 DNS）。为空时
-	// 界面只做 Profile 管理，不显示状态与开关。
+	// 界面只做 Profile 管理，状态卡显示“此构建没有 DNS 模式”与原因 ——
+	// 不能什么都不显示：用户会找不到开关，也不知道为什么。
 	Runtime DNSRuntime
+	// UnavailableReason 是 Runtime 为空时的技术原因（提权 helper 缺失
+	// 之类），显示在状态卡里。
+	UnavailableReason string
 	// OnProfileSaved 在 Profile 保存成功后调用（规则热加载用）。
 	OnProfileSaved func()
 	// OnProblem 把问题交给壳层（跨页可见的横幅）。
