@@ -34,6 +34,11 @@ const (
 	StateNeedsManualRecovery State = "needs_manual_recovery"
 	// StateLeftover 表示上次留下了残留的接管记录，等着恢复。
 	StateLeftover State = "leftover"
+	// StateNoUpstream 表示 DNS 模式开着，但没有可用的上游 DNS。
+	//
+	// 上游空 = 未命中规则的域名没有地方转发，全部 SERVFAIL：规则里的
+	// 域名照常解析，其他域名一律解析不了。这种状态不能说“运行中”。
+	StateNoUpstream State = "no_upstream"
 )
 
 // Action 是状态页可以提供的动作。
@@ -66,6 +71,10 @@ type Snapshot struct {
 	ManualRecovery bool
 	// Problem 是最近一次错误的可读说明。
 	Problem string
+	// UpstreamServers 是本地 DNS server 当前使用的上游服务器。
+	//
+	// 空 = 没有上游（DNS 模式没开时是正常的）。
+	UpstreamServers []string
 }
 
 // Verdict 是判定结果：状态、说明与可执行的动作。
@@ -129,6 +138,17 @@ func Evaluate(snapshot Snapshot) Verdict {
 			Title:   "The system DNS no longer points at this app",
 			Detail:  "The system DNS was changed outside this app, so the DNS profiles are not being applied. Restoring puts the system DNS back to the value it had before this app took over — the domains then resolve the way they did before, not through your DNS profiles.",
 			Actions: []Action{ActionRestore, ActionStart},
+			Warning: true,
+		}
+	}
+
+	// 上游检查放在最后：proxy 没了、系统 DNS 被改了这两种情况更急。
+	if len(snapshot.UpstreamServers) == 0 {
+		return Verdict{
+			State:   StateNoUpstream,
+			Title:   "No upstream DNS is available",
+			Detail:  "DNS mode is on, but there is no DNS server to forward the other domains to. The domains in your DNS profiles still resolve; everything else fails to resolve until this is fixed.",
+			Actions: []Action{ActionStop, ActionRestore},
 			Warning: true,
 		}
 	}

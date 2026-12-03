@@ -110,6 +110,15 @@ func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
 		if notice := encryptedDNSNotice(m.Status.Encrypted); notice != "" {
 			ui.Text(c, notice).FontSize(12).TextColor(theme.Warning)
 		}
+		// 上游要看得见：上游空着的话，规则之外的域名全都不通，用户
+		// 只能从界面上知道这件事。
+		if len(m.Status.UpstreamServers) > 0 {
+			ui.Text(c, "Upstream DNS: "+dnsstatus.DescribeServers(m.Status.UpstreamServers)).
+				FontSize(12).TextColor(theme.TextMuted)
+		}
+		if m.Status.UpstreamError != "" {
+			ui.Text(c, m.Status.UpstreamError).FontSize(12).TextColor(theme.Warning)
+		}
 		if m.statusErr != nil {
 			ui.Text(c, "Cannot read the DNS status: "+m.statusErr.Error()).FontSize(12).TextColor(theme.TextMuted)
 		}

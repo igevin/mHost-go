@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	app "github.com/igevin/mHost-go/internal/app"
@@ -46,6 +47,7 @@ func snapshotFrom(status dnsruntime.Status) dnsstatus.Snapshot {
 		Encrypted:       status.Encrypted.Enabled,
 		PendingRecovery: status.PendingRecovery,
 		ManualRecovery:  status.ManualRecovery,
+		UpstreamServers: status.UpstreamServers,
 	}
 }
 
@@ -92,6 +94,12 @@ func (m *DNSWorkbenchModel) watchRuntimeErrors() {
 					Kind:    app.ErrorInternal,
 					Message: "The DNS proxy stopped unexpectedly.",
 					Detail:  err.Error(),
+				}
+				// 「没有上游」不是 proxy 猝死：用户的动作不一样（看网络
+				// 设置，而不是重开 DNS 模式），提示不能说错。
+				var upstreamErr *dnsruntime.UpstreamError
+				if errors.As(err, &upstreamErr) {
+					problem.Message = "DNS mode has no upstream DNS server."
 				}
 				m.Problem = problem
 				if m.OnProblem != nil {

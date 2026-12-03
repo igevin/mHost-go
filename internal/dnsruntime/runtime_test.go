@@ -76,7 +76,17 @@ type stubUpstreamSource struct {
 	dhcp     bool
 }
 
+// Servers 模仿真实来源：live 的地址不可用（loopback，接管后就是自己）
+// 时退回接管前记下的兜底。
 func (s *stubUpstreamSource) Servers(context.Context) ([]string, error) {
+	for _, server := range s.servers {
+		if address, err := netip.ParseAddr(server); err == nil && !address.IsLoopback() && !address.IsUnspecified() {
+			return s.servers, nil
+		}
+	}
+	if len(s.fallback) > 0 {
+		return s.fallback, nil
+	}
 	return s.servers, nil
 }
 

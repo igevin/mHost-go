@@ -14,10 +14,11 @@ func TestEvaluateOffWhenNothingIsRunning(t *testing.T) {
 
 func TestEvaluateRunningWhenTheSystemPointsAtTheLocalResolver(t *testing.T) {
 	verdict := Evaluate(Snapshot{
-		Running:       true,
-		ProxyAlive:    true,
-		SystemServers: []string{"127.0.0.1"},
-		LocalServers:  []string{"127.0.0.1"},
+		Running:         true,
+		ProxyAlive:      true,
+		SystemServers:   []string{"127.0.0.1"},
+		LocalServers:    []string{"127.0.0.1"},
+		UpstreamServers: []string{"9.9.9.9"},
 	})
 	if verdict.State != StateRunning {
 		t.Fatalf("state = %q", verdict.State)
@@ -90,11 +91,12 @@ func TestEvaluateLeftoverAfterACrash(t *testing.T) {
 func TestEvaluateWarnsAboutEncryptedDNS(t *testing.T) {
 	// 系统开着加密 DNS：它可能绕过本地 proxy，规则对加密查询不生效。
 	verdict := Evaluate(Snapshot{
-		Running:       true,
-		ProxyAlive:    true,
-		SystemServers: []string{"127.0.0.1"},
-		LocalServers:  []string{"127.0.0.1"},
-		Encrypted:     true,
+		Running:         true,
+		ProxyAlive:      true,
+		SystemServers:   []string{"127.0.0.1"},
+		LocalServers:    []string{"127.0.0.1"},
+		UpstreamServers: []string{"9.9.9.9"},
+		Encrypted:       true,
 	})
 	if verdict.State != StateRunning {
 		t.Fatalf("state = %q", verdict.State)
@@ -134,4 +136,47 @@ func indexOf(text, needle string) int {
 		}
 	}
 	return -1
+}
+
+// 上游为空时不能显示“运行中”。
+//
+// 上游空 = 没有地方转发未命中规则的域名：规则里的域名照常解析，其他
+// 域名全部 SERVFAIL。用户看到“运行中”会以为整个网络都正常。
+func TestEvaluateReportsAMissingUpstream(t *testing.T) {
+	verdict := Evaluate(Snapshot{
+		Running:       true,
+		ProxyAlive:    true,
+		SystemServers: []string{"127.0.0.1"},
+		LocalServers:  []string{"127.0.0.1"},
+	})
+	if verdict.State != StateNoUpstream {
+		t.Fatalf("state = %q, want %q", verdict.State, StateNoUpstream)
+	}
+	if !verdict.Warning {
+		t.Fatal("expected the missing upstream to be a warning")
+	}
+	if verdict.Detail == "" {
+		t.Fatal("expected an explanation of what is broken")
+	}
+}
+
+func TestEvaluateKeepsTheRunningStateWithAnUpstream(t *testing.T) {
+	verdict := Evaluate(Snapshot{
+		Running:         true,
+		ProxyAlive:      true,
+		SystemServers:   []string{"127.0.0.1"},
+		LocalServers:    []string{"127.0.0.1"},
+		UpstreamServers: []string{"9.9.9.9"},
+	})
+	if verdict.State != StateRunning {
+		t.Fatalf("state = %q, want %q", verdict.State, StateRunning)
+	}
+}
+
+// DNS 模式没开时上游为空是正常的：那时系统 DNS 是用户自己的。
+func TestEvaluateDoesNotComplainAboutTheUpstreamWhenOff(t *testing.T) {
+	verdict := Evaluate(Snapshot{Running: false})
+	if verdict.State != StateOff {
+		t.Fatalf("state = %q, want %q", verdict.State, StateOff)
+	}
 }
