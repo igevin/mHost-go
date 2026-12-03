@@ -80,6 +80,21 @@ VS Code 在 `.vscode/launch.json` 中添加配置即可图形化调试（属本�
 make debug-mhost   # 仅 macOS
 ```
 
+### 三种运行方式与 DNS 模式
+
+DNS 模式的开关需要一个**提权 helper**（监听 53 端口），它正常放在
+`.app` 的 `Contents/Resources/bin/mhost-dns-proxy`。运行方式决定了它在不在：
+
+| 方式 | 适用 | DNS 模式 |
+| --- | --- | --- |
+| `make run` | 日常 UI / Profile 开发 | **不可用**：`go run` 没有 app bundle，DNS 页显示“此构建没有 DNS 模式”的卡片（预期行为） |
+| `make run-dns` | 开发调试 DNS 接管、状态卡、退出恢复 | **可用**：自动构建本机 helper，通过 `MHOST_DNS_PROXY` 显式指定 |
+| `make build-darwin-arm64` 后打开 `.app` | 真机验收 | **可用**：与发布产物同一条路径，验收必须至少走一遍这条 |
+
+`make run-dns` 会在开启 DNS 模式时照常弹管理员授权框 —— 它只是省掉
+打包，不改变权限模型。`MHOST_DNS_PROXY` 必须是绝对路径且指向可执行文件；
+显式指定了却不可用会直接报错，不会静默回退。
+
 ## 数据目录
 
 mHost-go 把自己的数据放在**自己独占**的目录里：
@@ -132,6 +147,7 @@ mHost-go 把自己的数据放在**自己独占**的目录里：
 | --- | --- |
 | `MHOST_DATA_DIR` | 指定数据目录。**指定后不做历史导入**：显式选择优先。 |
 | `MHOST_LEGACY_DATA_DIR` | 指定历史共享目录（导入来源）。可用路径分隔符给多个候选。 |
+| `MHOST_DNS_PROXY` | 开发用：显式指定提权 helper 的绝对路径（`make run-dns` 自动设置）。打包运行不需要它。 |
 
 例：
 

@@ -26,9 +26,12 @@ const helperExecutableName = "mhost-dns-proxy"
 // 组装失败不算致命：DNS 模式是可选功能，起不来时应用照常可用，只是
 // DNS 页没有状态与开关。错误作为 issue 返回给界面。
 func dnsRuntime(dataDir string) (*dnsruntime.Runtime, *dnsreload.Controller, []app.StorageIssue, error) {
-	proxyPath := helperExecutablePath()
+	proxyPath, err := helperExecutablePath()
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	if proxyPath == "" {
-		return nil, nil, nil, fmt.Errorf("the DNS helper (%s) is missing from the application bundle", helperExecutableName)
+		return nil, nil, nil, fmt.Errorf("the DNS helper (%s) is missing from the application bundle (for development, use make run-dns)", helperExecutableName)
 	}
 	runtimeDir := filepath.Join(dataDir, "dns")
 	store := dnslifecycle.NewFileStore(runtimeDir)
@@ -87,21 +90,40 @@ func errorDetail(err error) string {
 	return err.Error()
 }
 
-// helperExecutablePath 找出打包里的提权 helper。
+// helperExecutablePath 找出提权 helper。
 //
-// 可执行文件在 .app 的 Contents/MacOS/ 下，helper 在 Contents/Resources/bin/：
-// 开发时（go run）两者都不存在，那就没有 DNS 模式。
-func helperExecutablePath() string {
+// 正常路径：可执行文件在 .app 的 Contents/MacOS/ 下，helper 在
+// Contents/Resources/bin/。
+//
+// 开发路径：go run 时没有 app bundle，用 MHOST_DNS_PROXY 显式指定 helper
+// （make run-dns 会自动构建并设置）。显式指定了却不可用必须报错 ——
+// 静默回退会让开发者以为自己在测刚改的 helper，实际不是。
+//
+// 这不改变权限模型：helper 仍由 osascript 提权启动，用户照样要过授权框。
+func helperExecutablePath() (string, error) {
+	if override := os.Getenv("MHOST_DNS_PROXY"); override != "" {
+		if !filepath.IsAbs(override) {
+			return "", fmt.Errorf("MHOST_DNS_PROXY must be an absolute path, got %q", override)
+		}
+		info, err := os.Stat(override)
+		if err != nil {
+			return "", fmt.Errorf("MHOST_DNS_PROXY points at an unusable helper: %w", err)
+		}
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+			return "", fmt.Errorf("MHOST_DNS_PROXY must point at an executable file: %s", override)
+		}
+		return filepath.Clean(override), nil
+	}
 	executable, err := os.Executable()
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	candidate := filepath.Join(filepath.Dir(executable), "..", "Resources", "bin", helperExecutableName)
 	info, err := os.Stat(candidate)
 	if err != nil || info.IsDir() {
-		return ""
+		return "", nil
 	}
-	return filepath.Clean(candidate)
+	return filepath.Clean(candidate), nil
 }
 
 // localAddresses 列出本机地址：上游里要把这些地址剔掉，否则系统 DNS

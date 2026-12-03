@@ -100,6 +100,9 @@
 ## 已知边界
 
 - 提权 helper 必须在 `.app` 的 `Contents/Resources/bin/mhost-dns-proxy`；
-  `go run` 起的开发版本没有它，DNS 模式会显示 “DNS mode is unavailable in
-  this build”（这是预期行为，不是 bug）。
+  `make run`（`go run`）没有它，DNS 页会显示 “DNS mode is unavailable in
+  this build” 的卡片（这是预期行为，不是 bug）。
+- 开发调试 DNS 模式用 `make run-dns`：自动构建本机 helper 并通过
+  `MHOST_DNS_PROXY` 指定，不用每次打包。**正式验收仍要用打包的 `.app`
+  至少完整跑一遍**（与发布产物同一条路径）。
 - v1 只支持 UDP 明文上游，不监听 TCP 53，不支持 DoH/DoT。
