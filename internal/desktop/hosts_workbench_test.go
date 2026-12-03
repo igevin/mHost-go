@@ -599,13 +599,13 @@ func TestHostsWorkbenchSidebarMarksActiveProfile(t *testing.T) {
 
 	// The demo boots with "protected"（内置系统）applied while "dev" is
 	// selected: the marker must sit on the applied profile, not the selection.
-	icon, ok := tester.Find("Active profile")
+	icon, ok := tester.Find("In use on this system")
 	if !ok {
 		t.Fatalf("active profile marker missing: %q", tester.Texts())
 	}
 	occurrences := 0
 	for _, text := range tester.Texts() {
-		if text == "Active profile" {
+		if text == "In use on this system" {
 			occurrences++
 		}
 	}
@@ -635,8 +635,13 @@ func TestHostsWorkbenchSidebarMarksActiveProfileWhenDrifted(t *testing.T) {
 	}
 	tester := ui.NewTester(model.View, 1120, 760)
 	tester.Frame()
-	if _, ok := tester.Find("Active profile"); !ok {
-		t.Fatalf("drifted active profile lost its marker: %q", tester.Texts())
+	// 漂移不再用颜色表达，改成一句人话提示：状态点只有「在用」一种含义，
+	// 用户不用记「黄色点 = 出问题了」。
+	if _, ok := tester.Find("In use on this system"); !ok {
+		t.Fatalf("the in-use marker is gone: %q", tester.Texts())
+	}
+	if !tester.HasText("changed outside this app") {
+		t.Fatalf("the drift notice is missing: %q", tester.Texts())
 	}
 }
 
@@ -654,7 +659,7 @@ func TestHostsWorkbenchProblemsPanelWithManyDiagnostics(t *testing.T) {
 	tester.Frame()
 	// The editor status row and the problems header must both stay visible
 	// regardless of how many diagnostics exist.
-	if !tester.HasText("Cmd-F find · edits invalidate a staged preview") {
+	if !tester.HasText("Cmd-F find · your edits update the preview") {
 		t.Fatalf("editor status row squeezed out: %q", tester.Texts())
 	}
 	if !tester.HasText("Problems (30)") {
@@ -674,7 +679,7 @@ func TestHostsWorkbenchProblemsSplitGivesEditorTheMajorShare(t *testing.T) {
 	model.SyncFromEditor()
 	tester := ui.NewTester(model.View, 1120, 760)
 	tester.Frame()
-	statusRect, ok := tester.Find("Cmd-F find · edits invalidate a staged preview")
+	statusRect, ok := tester.Find("Cmd-F find · your edits update the preview")
 	if !ok {
 		t.Fatalf("editor status row missing: %q", tester.Texts())
 	}
@@ -740,7 +745,7 @@ func TestHostsWorkbenchStagedPreviewKeepsEditorVisible(t *testing.T) {
 	}
 	tester := ui.NewTester(model.View, 1120, 760)
 	tester.Frame()
-	for _, text := range []string{"Apply preview", "Cmd-F find · edits invalidate a staged preview", "Back to Editing"} {
+	for _, text := range []string{"Apply preview", "Cmd-F find · your edits update the preview", "Back to Editing"} {
 		if !tester.HasText(text) {
 			t.Fatalf("%q missing in split preview: %q", text, tester.Texts())
 		}
@@ -763,7 +768,7 @@ func TestHostsWorkbenchStagedPreviewKeepsEditorVisible(t *testing.T) {
 	if model.Staged != nil {
 		t.Fatalf("staged plan still active after Back to Editing: %+v", model.Staged)
 	}
-	if !tester.HasText("Cmd-F find · edits invalidate a staged preview") {
+	if !tester.HasText("Cmd-F find · your edits update the preview") {
 		t.Fatalf("editor not restored: %q", tester.Texts())
 	}
 }
@@ -919,7 +924,7 @@ func TestHostsWorkbenchReceiptUsesPlainSummaryAndFoldableDetails(t *testing.T) {
 	}
 	model.ReceiptDetailsOpen = true
 	tester.Frame()
-	for _, text := range []string{"System Hosts", "Read-back verification"} {
+	for _, text := range []string{"System Hosts", "Verified after writing"} {
 		if !tester.HasText(text) {
 			t.Fatalf("%q missing from receipt details: %q", text, tester.Texts())
 		}

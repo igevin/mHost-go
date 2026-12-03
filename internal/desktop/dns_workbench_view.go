@@ -86,29 +86,38 @@ func (m *DNSWorkbenchModel) View(c *ui.Context) {
 // 状态不是“一个开关”：系统 DNS 可能被用户改掉了、proxy 可能已经退出、
 // 上一轮可能留下没收干净的接管 —— 这些情况下界面如果说“运行中”，用户
 // 会以为规则生效着。
+//
+// 顶部只给三种稳定状态（关闭 / 运行中 / 需要处理），具体是什么情况放在
+// 下面一行；警告与运行状态分开表达，采集失败时明说“可能已过期”。
 func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
 	if m.Runtime == nil {
 		m.unavailableCard(c)
 		return
 	}
 	theme := c.Theme()
-	verdict := m.Verdict
+	view := m.dnsStatusView()
 	border := theme.Border
-	if verdict.Warning {
+	if view.State == dnsstatus.DisplayAttention {
 		border = theme.Warning
 	}
 	ui.Column(c).Gap(6).Padding(10).BorderWidth(1).BorderColor(border).Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, verdict.Title).Bold().Grow(1).MinWidth(0)
-			if m.busy() {
-				ui.Text(c, m.BusyLabel).FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, view.Title).Bold().Grow(1).MinWidth(0)
+			if view.Progress != "" {
+				ui.Text(c, view.Progress).FontSize(12).TextColor(theme.TextMuted)
 			}
 		})
-		if verdict.Detail != "" {
-			ui.Text(c, verdict.Detail).FontSize(12).TextColor(theme.TextMuted)
+		if view.Reason != "" {
+			ui.Text(c, view.Reason).FontSize(13).Grow(1).MinWidth(0)
 		}
-		if notice := encryptedDNSNotice(m.Status.Encrypted); notice != "" {
-			ui.Text(c, notice).FontSize(12).TextColor(theme.Warning)
+		if view.Detail != "" {
+			ui.Text(c, view.Detail).FontSize(12).TextColor(theme.TextMuted)
+		}
+		for _, warning := range view.Warnings {
+			ui.Text(c, warning).FontSize(12).TextColor(theme.Warning)
+		}
+		if view.Stale {
+			ui.Text(c, "The status shown may be out of date: "+view.StaleText).FontSize(12).TextColor(theme.Warning)
 		}
 		// 上游要看得见：上游空着的话，规则之外的域名全都不通，用户
 		// 只能从界面上知道这件事。
@@ -119,9 +128,6 @@ func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
 			}
 			ui.Text(c, label).FontSize(12).TextColor(theme.TextMuted)
 		}
-		if m.Status.UpstreamError != "" {
-			ui.Text(c, m.Status.UpstreamError).FontSize(12).TextColor(theme.Warning)
-		}
 		// 公共兜底默认关着：公共 DNS 会绕过用户自己的 DNS 选择，要用
 		// 得用户自己勾。
 		fallback := m.publicFallback
@@ -131,11 +137,8 @@ func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
 			}
 			ui.Text(c, "Public DNS is used only as a last resort.").FontSize(11).TextColor(theme.TextMuted)
 		})
-		if m.statusErr != nil {
-			ui.Text(c, "Cannot read the DNS status: "+m.statusErr.Error()).FontSize(12).TextColor(theme.TextMuted)
-		}
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			for _, action := range verdict.Actions {
+			for _, action := range view.Actions {
 				switch action {
 				case dnsstatus.ActionStart:
 					if ui.PrimaryButton(c, "Turn On").Disabled(m.busy()).Clicked() {
@@ -151,7 +154,9 @@ func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
 					}
 				}
 			}
-			if ui.Button(c, "Refresh Status").Disabled(m.busy()).Clicked() {
+			// 状态正常时不摆“刷新”按钮：那是开发时的动作。采集失败时
+			// 才给一个重试入口。
+			if view.ShowRetry && ui.Button(c, "Try Again").Disabled(m.busy()).Clicked() {
 				m.RefreshStatus()
 			}
 		})
@@ -238,15 +243,16 @@ func (m *DNSWorkbenchModel) profileListRow(c *ui.Context, profile app.DNSProfile
 	}
 	item.Children(func() {
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			if profile.Enabled {
+				// 与 Hosts 页一致的语言：绿点 = 正在参与应答。
+				ui.Icon(c, activeProfileIcon).FontSize(9).TextColor(theme.Success).Label("Its rules are in use")
+			}
 			name := ui.Text(c, profile.Name).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 			if selected {
 				name.Bold()
 			}
 			if draft := m.drafts[profile.ID]; draft != nil && draft.content != draft.savedContent {
-				ui.Badge(c, "Unsaved")
-			}
-			if !profile.Enabled {
-				ui.Badge(c, "Disabled")
+				ui.Icon(c, unsavedProfileIcon).FontSize(8).TextColor(theme.Warning).Label("Unsaved changes")
 			}
 		})
 		ui.Text(c, fmt.Sprintf("%d rule(s)", profile.RuleCount)).FontSize(11).TextColor(theme.TextMuted)
@@ -254,6 +260,9 @@ func (m *DNSWorkbenchModel) profileListRow(c *ui.Context, profile app.DNSProfile
 }
 
 // profileHeader 是右侧的 Profile 标题行。
+//
+// 状态用一句话说清：内容存没存、这个 Profile 的规则是不是在用。不用
+// badge 堆“enabled / unsaved changes”——用户要自己拼出结论。
 func (m *DNSWorkbenchModel) profileHeader(c *ui.Context) {
 	theme := c.Theme()
 	profile := m.selectedProfile()
@@ -261,41 +270,61 @@ func (m *DNSWorkbenchModel) profileHeader(c *ui.Context) {
 		return
 	}
 	ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, profile.Name).FontSize(18).Bold().Grow(1).MinWidth(0)
-		state := enabledLabel(profile.Enabled)
-		if m.Modified() {
-			state += " · unsaved changes"
+		ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
+			ui.Text(c, profile.Name).FontSize(18).Bold().Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			ui.Text(c, dnsProfileSummary(!m.Modified(), profile.Enabled)).FontSize(12).TextColor(theme.TextMuted)
+		})
+		if m.Admin != nil {
+			m.profileActionsMenu(c, profile)
 		}
-		ui.Text(c, state).FontSize(12).TextColor(theme.TextMuted)
 	})
+}
+
+// profileActionsMenu 是 Profile 的管理操作菜单。
+//
+// 与 Hosts 页同一套菜单与措辞：两页各写一套，用户要学两遍。
+func (m *DNSWorkbenchModel) profileActionsMenu(c *ui.Context, profile *app.DNSProfile) {
+	ui.MenuButton(c, "Profile actions", func(menu *ui.Menu) {
+		if menu.Item("Rename…").Disabled(m.busy()).Chosen() {
+			m.RequestRenameProfile()
+		}
+		if menu.Item("Duplicate").Disabled(m.busy()).Chosen() {
+			m.DuplicateProfile()
+		}
+		// “用不用这个 Profile”对用户来说就是个开关，但它不是主流程：
+		// 摆在菜单里，标题行用一句话说清当前是不是在用。
+		useLabel := "Use this profile"
+		if profile.Enabled {
+			useLabel = "Stop using this profile"
+		}
+		if menu.Item(useLabel).Disabled(m.busy()).Subtitle("Its rules are answered while DNS mode is on").Chosen() {
+			m.ToggleProfileEnabled()
+		}
+		if m.Picker != nil {
+			if menu.Item("Export…").Disabled(m.busy()).Chosen() {
+				m.ExportProfile()
+			}
+		}
+		menu.Separator()
+		if menu.Item("Delete").Danger().Disabled(m.busy()).Chosen() {
+			m.RequestDeleteProfile()
+		}
+	}).Disabled(m.busy())
 }
 
 // toolbar 是 Profile 的操作区。
 func (m *DNSWorkbenchModel) toolbar(c *ui.Context) {
+	theme := c.Theme()
 	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-		if ui.PrimaryButton(c, "Save").Disabled(m.busy() || !m.Modified()).Clicked() {
+		if ui.Button(c, "Save").Tooltip("Save the rules without changing what is running").Disabled(m.busy() || !m.Modified()).Clicked() {
 			m.Save()
 		}
-		if m.Admin != nil {
-			toggle := "Enable"
-			if profile := m.selectedProfile(); profile != nil && profile.Enabled {
-				toggle = "Disable"
-			}
-			if ui.Button(c, toggle).Disabled(m.busy()).Clicked() {
-				m.ToggleProfileEnabled()
-			}
-			if ui.Button(c, "Duplicate").Disabled(m.busy()).Clicked() {
-				m.DuplicateProfile()
-			}
-			if ui.Button(c, "Rename…").Disabled(m.busy()).Clicked() {
-				m.RequestRenameProfile()
-			}
-			if ui.Button(c, "Delete…").Disabled(m.busy()).Clicked() {
-				m.RequestDeleteProfile()
-			}
-		}
-		if m.Admin != nil && m.Picker != nil && ui.Button(c, "Export…").Disabled(m.busy()).Clicked() {
-			m.ExportProfile()
+		if m.busy() {
+			ui.Text(c, m.BusyLabel).FontSize(11).TextColor(theme.TextMuted)
+		} else if !m.Modified() {
+			ui.Text(c, "Everything is saved").FontSize(11).TextColor(theme.TextMuted)
+		} else {
+			ui.Text(c, "Unsaved changes · save them to put them in effect").FontSize(11).TextColor(theme.TextMuted)
 		}
 	})
 }

@@ -741,7 +741,7 @@ func (m *AlphaModel) presentSystemHosts() {
 		marks = append(marks, editor.Diagnostic{
 			Start: start, End: end,
 			Severity: editor.SeverityInfo,
-			Message:  "mHost managed block",
+			Message:  "Written by mHost",
 			Source:   "mHost",
 		})
 	}
@@ -780,13 +780,13 @@ func (m *AlphaModel) systemHostsView(c *ui.Context) {
 		}
 		if blockLine := managedBlockBounds(m.systemHosts); blockLine >= 0 {
 			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, fmt.Sprintf("mHost managed block at line %d", blockLine+1)).FontSize(12).TextColor(theme.TextMuted)
-				if ui.Button(c, "Jump to Managed Block").Clicked() {
+				ui.Text(c, fmt.Sprintf("The part mHost wrote starts at line %d", blockLine+1)).FontSize(12).TextColor(theme.TextMuted)
+				if ui.Button(c, "Jump to the mHost section").Clicked() {
 					m.systemHostsViewerState().GoTo(editor.Pos{Line: blockLine})
 				}
 			})
 		} else {
-			ui.Text(c, "No mHost managed block yet.").FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, "mHost has not written to the system hosts file yet.").FontSize(12).TextColor(theme.TextMuted)
 		}
 		if m.systemHostsLoading {
 			ui.Text(c, "Refreshing…").FontSize(12).TextColor(theme.TextMuted)

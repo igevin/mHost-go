@@ -14,10 +14,18 @@ import (
 	"github.com/igevin/mHost-go/internal/elevate"
 )
 
-// activeProfileIcon 是侧栏激活（Applied）profile 的状态点（#44）。
-// 颜色跟随语义：Success=与系统 hosts 一致，Warning=外部改动（Drift）。
+// activeProfileIcon 是侧栏里「这个 Profile 正在系统上生效」的状态点（#44）。
+//
+// 侧栏只承担列表概览：状态点说明概览，具体说明在右侧的标题行。
 var activeProfileIcon = ui.MustParseSVG([]byte(
 	`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>`))
+
+// unsavedProfileIcon 是侧栏里「这个 Profile 有未保存修改」的标记。
+//
+// 用菱形而不是圆点：圆点已经被「正在生效」占用了，同一个形状配不同
+// 颜色，用户要靠记忆区分。形状不同就不用记。
+var unsavedProfileIcon = ui.MustParseSVG([]byte(
+	`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M8 2.5l5.5 5.5L8 13.5 2.5 8z"/></svg>`))
 
 func (m *HostsWorkbenchModel) View(c *ui.Context) {
 	theme := c.Theme()
@@ -289,7 +297,7 @@ func (m *HostsWorkbenchModel) chromeHeader(c *ui.Context, theme *ui.Theme) {
 					ui.Badge(c, "Demo service · no /etc/hosts writes")
 				}
 			})
-			ui.Text(c, "Edit hosts profiles and stage the managed-block rewrite").FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, "Edit hosts profiles and apply them to the system hosts file").FontSize(12).TextColor(theme.TextMuted)
 		})
 		if ui.Button(c, "Reload Profiles").Disabled(m.busy()).Clicked() {
 			m.Load()
@@ -312,7 +320,7 @@ func (m *HostsWorkbenchModel) hostsEmptyView(c *ui.Context) {
 		} else if m.DemoMode {
 			ui.Text(c, "Hosts rewrite workbench").FontSize(24).Bold()
 			ui.Text(c, "No profile is loaded until you start the demo.").TextColor(theme.TextMuted)
-			ui.Text(c, "Nothing touches /etc/hosts; the managed block is simulated in memory.").FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, "Nothing touches /etc/hosts; the changes are simulated in memory.").FontSize(12).TextColor(theme.TextMuted)
 			if ui.PrimaryButton(c, "Load Demo Profiles").Disabled(m.busy()).Clicked() {
 				m.Load()
 			}
@@ -376,62 +384,48 @@ func (m *HostsWorkbenchModel) profileListRow(c *ui.Context, profile app.HostsPro
 	item.Children(func() {
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 			if active {
-				// #44：激活的 profile 在列表里只有一个状态点来区分，
-				// 选中态背景说明的是"正在编辑"，不是"已应用到系统"。
-				dotColor := theme.Success
-				if m.Applied.Drifted {
-					dotColor = theme.Warning
-				}
-				ui.Icon(c, activeProfileIcon).FontSize(9).TextColor(dotColor).Label("Active profile")
+				// 侧栏只做概览：一个点说明这个 Profile 正在系统上生效，
+				// 选中态背景说明的是“正在编辑”，不是“已应用到系统”。
+				ui.Icon(c, activeProfileIcon).FontSize(9).TextColor(theme.Success).Label("In use on this system")
 			}
 			name := ui.Text(c, profile.Name).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 			if selected {
 				name.Bold()
 			}
+			// 未保存修改用标记而不是 badge：标题行已经用一句话说了状态，
+			// 侧栏再挂一个 badge 就是同一件事说两遍。
 			if draft := m.drafts[profile.ID]; draft != nil && draft.content != draft.savedContent {
-				ui.Badge(c, "Unsaved")
-			}
-			if !profile.Enabled {
-				ui.Badge(c, "Disabled")
+				ui.Icon(c, unsavedProfileIcon).FontSize(8).TextColor(theme.Warning).Label("Unsaved changes")
 			}
 		})
 	})
 }
 
+// activeStatusText 是侧栏底部的一句话概览：现在系统上生效的是哪个
+// Profile。
 func (m *HostsWorkbenchModel) activeStatusText() string {
 	if m.Applied.ProfileID == "" {
-		return "No active profile"
+		return "No profile is in use"
 	}
-	status := "Active: " + m.Applied.ProfileName
-	if m.Applied.Drifted {
-		status += " · changed outside mHost"
-	}
-	return status
+	return "In use: " + m.Applied.ProfileName
 }
 
 func (m *HostsWorkbenchModel) profileHeader(c *ui.Context) {
 	theme := c.Theme()
 	profile := m.selectedProfile()
+	applied := m.SelectedID != "" && m.Applied.ProfileID == m.SelectedID
 	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 		ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 				if profile != nil {
 					ui.Text(c, profile.Name).FontSize(20).Bold().Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 				}
-				if m.Modified() {
-					ui.Badge(c, "Unsaved")
-				} else {
-					ui.Badge(c, "Saved")
-				}
-				if m.Applied.ProfileID == m.SelectedID && m.SelectedID != "" {
-					if m.Applied.Drifted {
-						ui.Badge(c, "Changed outside mHost")
-					} else {
-						ui.Badge(c, "Active")
-					}
-				}
 			})
+			// 状态用一句话说清：内容存没存、现在生效的是哪一版。
+			// 以前这里挂的是 Saved / Unsaved / Active 一串 badge，同一件
+			// 事说好几遍，用户要自己拼出结论。
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, hostsProfileSummary(!m.Modified(), applied)).FontSize(12).TextColor(theme.TextMuted)
 				if profile != nil {
 					ui.Text(c, fmt.Sprintf("%d rules", profile.RuleCount)).FontSize(12).TextColor(theme.TextMuted).SingleLine()
 				}
@@ -439,6 +433,10 @@ func (m *HostsWorkbenchModel) profileHeader(c *ui.Context) {
 					ui.Badge(c, "Read only")
 				}
 			})
+			// 系统 hosts 被外部改动过：按需出现的一句话提示，不常驻。
+			if notice := hostsDriftNotice(m.Applied.Drifted); notice != "" {
+				ui.Text(c, notice).FontSize(12).TextColor(theme.Warning)
+			}
 		})
 		if m.Admin != nil && profile != nil {
 			m.profileActionsMenu(c, profile)
@@ -454,13 +452,9 @@ func (m *HostsWorkbenchModel) profileActionsMenu(c *ui.Context, profile *app.Hos
 		if menu.Item("Duplicate").Disabled(m.busy()).Chosen() {
 			m.DuplicateSelected()
 		}
-		enableLabel := "Disable Profile"
-		if !profile.Enabled {
-			enableLabel = "Enable Profile"
-		}
-		if menu.Item(enableLabel).Disabled(m.busy()).Subtitle("Storage state · not the same as Active").Chosen() {
-			m.ToggleSelectedEnabled()
-		}
+		// 这里没有单独的启用/停用开关：停用的 Profile 也能直接 Apply，
+		// Apply 会先把它启用。摆一个存储态开关在界面上，用户反而要
+		// 先想清楚“启用”和“生效”是不是一回事。
 		for _, entry := range m.ExportMenuEntries() {
 			exportItem := menu.Item(entry.Title).Disabled(m.busy() || m.Picker == nil)
 			exportItem.Subtitle(entry.Subtitle)
@@ -478,27 +472,21 @@ func (m *HostsWorkbenchModel) profileActionsMenu(c *ui.Context, profile *app.Hos
 func (m *HostsWorkbenchModel) toolbar(c *ui.Context) {
 	theme := c.Theme()
 	ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-		if ui.Button(c, "Save").Disabled(m.busy() || !m.Modified()).Clicked() {
+		// Save 与 Apply 的区别要说清楚：Save 只存盘，Apply 还要写系统。
+		if ui.Button(c, "Save").Tooltip("Save the profile without touching the system hosts file").Disabled(m.busy() || !m.Modified()).Clicked() {
 			m.Save()
 		}
 		if m.busy() {
 			ui.Text(c, m.busyStatusText()).FontSize(11).TextColor(theme.TextMuted)
 		} else if !m.Modified() {
-			ui.Text(c, "Draft matches the stored profile").FontSize(11).TextColor(theme.TextMuted)
+			ui.Text(c, "Everything is saved").FontSize(11).TextColor(theme.TextMuted)
 		} else {
-			ui.Text(c, "Unsaved changes · Apply will save this profile first").FontSize(11).TextColor(theme.TextMuted)
+			ui.Text(c, "Unsaved changes · Apply saves them first").FontSize(11).TextColor(theme.TextMuted)
 		}
 		ui.Spacer(c)
 		if m.Staged == nil {
-			applyLabel := "Apply…"
-			if profile := m.selectedProfile(); profile != nil && !profile.Enabled {
-				applyLabel = "Enable and Preview…"
-			}
-			if ui.PrimaryButton(c, applyLabel).Disabled(m.busy() || m.SelectedID == "").Clicked() {
+			if ui.PrimaryButton(c, "Apply…").Tooltip("Save the profile and write it to the system hosts file").Disabled(m.busy() || m.SelectedID == "").Clicked() {
 				m.StartApply()
-			}
-			if profile := m.selectedProfile(); profile != nil && !profile.Enabled {
-				ui.Text(c, "This profile is disabled · enabling allows applying it").FontSize(11).TextColor(theme.TextMuted)
 			}
 		} else {
 			// 预览态的 Cancel/Apply/Update 统一放在预览面板，工具栏只保留
@@ -506,7 +494,7 @@ func (m *HostsWorkbenchModel) toolbar(c *ui.Context) {
 			if reason := m.ApplyBlockedReason(); reason != "" {
 				ui.Text(c, reason).FontSize(11).TextColor(theme.TextMuted)
 			} else {
-				ui.Text(c, "Preview ready · review the staged diff").FontSize(11).TextColor(theme.TextMuted)
+				ui.Text(c, "Review the changes below, then apply").FontSize(11).TextColor(theme.TextMuted)
 			}
 		}
 	})
@@ -549,7 +537,7 @@ func (m *HostsWorkbenchModel) editorSurface(c *ui.Context) {
 		ui.Text(c, fmt.Sprintf("Ln %d, Col %d", position.Line+1, position.Col+1)).FontSize(12).TextColor(theme.TextMuted)
 		ui.Text(c, fmt.Sprintf("%d lines", m.Editor.Buffer.LineCount())).FontSize(12).TextColor(theme.TextMuted)
 		ui.Text(c, fmt.Sprintf("%d diagnostics", len(m.Editor.Diagnostics()))).FontSize(12).TextColor(theme.TextMuted)
-		ui.Text(c, "Cmd-F find · edits invalidate a staged preview").FontSize(12).TextColor(theme.TextMuted)
+		ui.Text(c, "Cmd-F find · your edits update the preview").FontSize(12).TextColor(theme.TextMuted)
 	})
 }
 
@@ -567,7 +555,7 @@ func (m *HostsWorkbenchModel) stagedPreview(c *ui.Context) {
 		ui.Text(c, fmt.Sprintf("From %d lines to %d lines · a backup is created before writing.", lineCount(plan.CurrentBlock), lineCount(plan.MergedBlock))).FontSize(12).TextColor(theme.TextMuted)
 		if m.PlanStale || m.PreviewNeedsUpdate {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "The staged diff no longer matches the editor or conflict choices.").FontSize(12).TextColor(theme.TextMuted).Grow(1)
+				ui.Text(c, "The preview no longer matches your edits or the choices below.").FontSize(12).TextColor(theme.TextMuted).Grow(1)
 				if ui.Button(c, "Update Preview").Disabled(m.busy()).Clicked() {
 					m.UpdatePreview()
 				}
@@ -674,7 +662,7 @@ func receiptResultText(result app.ApplyResult) string {
 	entity := map[string]string{
 		"backup":        "Backup",
 		"managed_block": "System Hosts",
-		"verification":  "Read-back verification",
+		"verification":  "Verified after writing",
 	}[result.Entity]
 	if entity == "" {
 		entity = result.Entity

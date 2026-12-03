@@ -575,7 +575,7 @@ func (m *DNSWorkbenchModel) ToggleProfileEnabled() {
 				draft.revision = detail.Revision
 			}
 			m.replaceProfile(detail.DNSProfile)
-			m.Info = fmt.Sprintf("%q is now %s.", detail.Name, enabledLabel(detail.Enabled))
+			m.Info = fmt.Sprintf("%q is now %s.", detail.Name, dnsProfileUseLabel(detail.Enabled))
 			m.Phase = DNSPhaseIdle
 			m.finishOperation()
 			// 启停与保存一样改变规则集：立刻重载（并随之刷新系统 DNS
@@ -797,12 +797,15 @@ func (m *DNSWorkbenchModel) profileName(profileID string) string {
 	return ""
 }
 
-// enabledLabel 把启用状态翻译成可读文案。
-func enabledLabel(enabled bool) string {
-	if enabled {
-		return "enabled"
+// dnsProfileUseLabel 把“是否在用”翻译成可读文案。
+//
+// 不用“启用/停用”：那是存储层的说法，用户关心的是“这个 Profile 的规则
+// 现在管不管用”。
+func dnsProfileUseLabel(inUse bool) string {
+	if inUse {
+		return "in use"
 	}
-	return "disabled"
+	return "not in use"
 }
 
 func (m *DNSWorkbenchModel) busy() bool {
