@@ -200,6 +200,10 @@ func (m *DNSWorkbenchModel) updateDNSDiagnostics() {
 func (m *DNSWorkbenchModel) dnsEmptyView(c *ui.Context) {
 	theme := c.Theme()
 	ui.Column(c).Fill().Center().Gap(10).Padding(32).Children(func() {
+		// 空态是产品第一眼：放应用图标（#93），logo 不进顶栏。
+		if logo := appLogo(); logo != nil {
+			ui.Image(c, logo).Width(72).Height(72)
+		}
 		ui.Text(c, "No DNS profiles yet").FontSize(20).Bold()
 		ui.Text(c, "A DNS profile maps domains to IP addresses; the local DNS server answers those domains directly.").
 			FontSize(12).TextColor(theme.TextMuted)
