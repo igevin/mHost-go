@@ -22,34 +22,37 @@ func (m *DNSWorkbenchModel) View(c *ui.Context) {
 	m.SyncFromEditor()
 	m.updateDNSDiagnostics()
 	ui.Column(c).Fill().Children(func() {
-		if m.Problem != nil {
-			problem := *m.Problem
-			ui.Column(c).Gap(4).Padding(10, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
-				ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, problem.Message).Bold().Grow(1).MinWidth(0)
-					if problem.Detail != "" && ui.Button(c, "Copy Details").Clicked() {
-						mygo.Clipboard.WriteText(problem.Detail)
-					}
-					if ui.Button(c, "Dismiss").Clicked() {
-						m.Problem = nil
+		// 通知由壳层统一展示时，页面自己不再画横幅。
+		if !m.HostedByShell {
+			if m.Problem != nil {
+				problem := *m.Problem
+				ui.Column(c).Gap(4).Padding(10, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
+					ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, problem.Message).Bold().Grow(1).MinWidth(0)
+						if problem.Detail != "" && ui.Button(c, "Copy Details").Clicked() {
+							mygo.Clipboard.WriteText(problem.Detail)
+						}
+						if ui.Button(c, "Dismiss").Clicked() {
+							m.Problem = nil
+						}
+					})
+					if problem.Detail != "" {
+						ui.Collapsible(c, "Technical details", &m.problemDetailsOpen, func() {
+							ui.Text(c, problem.Detail).FontSize(11).TextColor(theme.TextMuted)
+						})
 					}
 				})
-				if problem.Detail != "" {
-					ui.Collapsible(c, "Technical details", &m.problemDetailsOpen, func() {
-						ui.Text(c, problem.Detail).FontSize(11).TextColor(theme.TextMuted)
-					})
-				}
-			})
+			}
+			if m.Info != "" {
+				ui.Row(c).Gap(10).Padding(8, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
+					ui.Text(c, m.Info).FontSize(12).Grow(1)
+					if ui.Button(c, "Dismiss").Clicked() {
+						m.Info = ""
+					}
+				})
+			}
+			m.importResultsPanel(c)
 		}
-		if m.Info != "" {
-			ui.Row(c).Gap(10).Padding(8, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
-				ui.Text(c, m.Info).FontSize(12).Grow(1)
-				if ui.Button(c, "Dismiss").Clicked() {
-					m.Info = ""
-				}
-			})
-		}
-		m.importResultsPanel(c)
 		m.statusCard(c)
 
 		if m.Phase == DNSPhaseLoading && len(m.Profiles) == 0 {

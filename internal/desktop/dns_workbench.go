@@ -68,6 +68,8 @@ type DNSWorkbenchModel struct {
 	Picker        app.DirectoryPicker
 	ImportResults []app.ProfileImportResult
 
+	// HostedByShell 表示通知由壳层统一展示：页面自己不再画横幅。
+	HostedByShell bool
 	// Runtime 是 DNS 模式的运行时（开启/停止/恢复系统 DNS）。为空时
 	// 界面只做 Profile 管理，状态卡显示“此构建没有 DNS 模式”与原因 ——
 	// 不能什么都不显示：用户会找不到开关，也不知道为什么。
