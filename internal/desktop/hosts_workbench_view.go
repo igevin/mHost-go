@@ -35,8 +35,15 @@ func (m *HostsWorkbenchModel) View(c *ui.Context) {
 	}
 	m.SyncFromEditor()
 	m.updateHostsDiagnostics()
+	// 快捷键（#95）：
+	//   Cmd+S 保存、Cmd+Return 应用 —— 编辑器自己用的是 Cmd+F 查找、
+	//   Cmd+Z 撤销等，不冲突；对话框与输入框有各自的焦点作用域。
 	ui.Column(c).Fill().OnShortcut(ui.Cmd, ui.KeyN, func() {
 		m.RequestCreateProfile()
+	}).OnShortcut(ui.Cmd, ui.KeyS, func() {
+		m.Save()
+	}).OnShortcut(ui.Cmd, ui.KeyEnter, func() {
+		m.StartApply()
 	}).Children(func() {
 		if !m.Chromeless {
 			m.chromeHeader(c, theme)
@@ -87,8 +94,10 @@ func (m *HostsWorkbenchModel) View(c *ui.Context) {
 			return
 		}
 
-		ui.Row(c).Grow(1).FillWidth().Children(func() {
+		// 侧栏可以拖宽（#95）：Split 的分隔条能拖，聚焦后也能用方向键。
+		ui.Split(c, &m.SidebarWidth, func() {
 			m.profileSidebar(c)
+		}, func() {
 			ui.Column(c).Grow(1).FillHeight().Padding(12, 16).Gap(10).Children(func() {
 				if m.SelectedID == "" {
 					ui.Text(c, "Choose a profile on the left.").TextColor(theme.TextMuted)
@@ -110,7 +119,7 @@ func (m *HostsWorkbenchModel) View(c *ui.Context) {
 					m.receiptArea(c)
 				}
 			})
-		})
+		}).Grow(1).FillWidth()
 	})
 	m.createProfileDialog(c)
 	m.renameProfileDialog(c)
@@ -380,7 +389,14 @@ func (m *HostsWorkbenchModel) hostsEmptyView(c *ui.Context) {
 func (m *HostsWorkbenchModel) profileSidebar(c *ui.Context) {
 	theme := c.Theme()
 	profiles := m.filteredProfiles()
-	ui.Column(c).Width(230).FillHeight().Padding(10, 12).Gap(6).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
+	// 方向键只在侧栏有焦点时生效（OnShortcut 绑在焦点子树上）：编辑器
+	// 里的上下键还得用来移动光标。
+	ui.Column(c).Width(230).FillHeight().Padding(10, 12).Gap(6).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).
+		OnShortcut(ui.Modifiers(0), ui.KeyDown, func() {
+			m.selectProfileByOffset(1)
+		}).OnShortcut(ui.Modifiers(0), ui.KeyUp, func() {
+		m.selectProfileByOffset(-1)
+	}).Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "PROFILES").FontSize(11).TextColor(theme.TextMuted).Grow(1)
 			if m.Admin != nil && ui.Button(c, "＋ New").Disabled(m.busy()).Clicked() {
@@ -410,7 +426,11 @@ func (m *HostsWorkbenchModel) profileListRow(c *ui.Context, profile app.HostsPro
 	theme := c.Theme()
 	selected := profile.ID == m.SelectedID
 	active := profile.ID != "" && profile.ID == m.Applied.ProfileID
-	item := ui.ButtonBase(c).FillWidth().Padding(8, 10).Radius(theme.Radius).Tooltip(profile.Name)
+	tooltip := profile.Name
+	if selected {
+		tooltip = profile.Name + " · selected"
+	}
+	item := ui.ButtonBase(c).FillWidth().Padding(8, 10).Radius(theme.Radius).Tooltip(tooltip)
 	if selected {
 		item.Background(theme.Accent.Alpha(0.16))
 	}
@@ -426,6 +446,8 @@ func (m *HostsWorkbenchModel) profileListRow(c *ui.Context, profile app.HostsPro
 			}
 			name := ui.Text(c, profile.Name).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 			if selected {
+				// 选中不能只靠背景色（#95）：加粗是一个不靠颜色的线索，
+				// 提示文字里也说明当前选中的是哪一个。
 				name.Bold()
 			}
 			// 未保存修改用标记而不是 badge：标题行已经用一句话说了状态，

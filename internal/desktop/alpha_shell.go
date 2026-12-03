@@ -15,6 +15,7 @@ import (
 	"github.com/igevin/mHost-go/internal/app/alphaboot"
 	"github.com/igevin/mHost-go/internal/app/appname"
 	"github.com/igevin/mHost-go/internal/app/version"
+	"github.com/igevin/mHost-go/internal/dnsrule"
 	"github.com/igevin/mHost-go/internal/hostsfile"
 )
 
@@ -58,6 +59,8 @@ type AlphaModel struct {
 	bannerShown bool
 	// aboutOpen 是关于面板的开关。
 	aboutOpen bool
+	// overlapOpen 是跨模式重叠说明的开关。
+	overlapOpen bool
 	// noticeDetailsOpen 是统一通知位里“Details”的展开状态。
 	noticeDetailsOpen bool
 	// moreNotificationsOpen 是统一通知位里“N more”的展开状态。
@@ -263,12 +266,75 @@ func (m *AlphaModel) topNav(c *ui.Context) {
 		ui.Spacer(c)
 		m.modeButton(c, navHosts, "Hosts", m.hostsLight(), theme)
 		m.modeButton(c, navDNS, "DNS", m.dnsLight(), theme)
+		// 跨模式重叠按需提示（#95）：有重叠才出现，点开才解释。不做
+		// 常驻警告 —— 两种模式本来就以并存，重叠不是错误。
+		if len(m.crossModeOverlap()) > 0 {
+			if ui.Button(c, "Overlapping rules").Tooltip("Hosts and DNS both have rules for some domains — click to see which one wins").Clicked() {
+				m.overlapOpen = true
+			}
+		}
 		ui.Spacer(c)
 		if m.Hosts.busy() {
 			ui.Text(c, "working…").FontSize(12).TextColor(theme.TextMuted)
 		}
 		m.appMenuButton(c)
 	})
+}
+
+// crossModeOverlap 找出两种模式都管着的域名。
+//
+// 取的是**正在生效**的 Hosts Profile 与**启用中**的 DNS Profile：
+// 没生效的东西不会跟人抢解析。
+func (m *AlphaModel) crossModeOverlap() []string {
+	if m.Hosts == nil || m.DNS == nil {
+		return nil
+	}
+	hostsContent := ""
+	if draft := m.Hosts.drafts[m.Hosts.Applied.ProfileID]; draft != nil {
+		hostsContent = draft.content
+	}
+	if hostsContent == "" {
+		return nil
+	}
+	var patterns []dnsrule.Pattern
+	for _, profile := range m.DNS.Profiles {
+		if !profile.Enabled {
+			continue
+		}
+		draft := m.DNS.drafts[profile.ID]
+		if draft == nil {
+			continue
+		}
+		patterns = append(patterns, dnsPatterns(draft.content)...)
+	}
+	if len(patterns) == 0 {
+		return nil
+	}
+	return overlapBetween(hostsDomains(hostsContent), patterns)
+}
+
+// overlapDialog 解释两种模式重叠时谁优先。
+func (m *AlphaModel) overlapDialog(c *ui.Context) {
+	if !m.overlapOpen {
+		return
+	}
+	overlapping := m.crossModeOverlap()
+	open := true
+	ui.Modal(c, &open, func() {
+		theme := c.Theme()
+		ui.Column(c).Width(420).Gap(10).Padding(16).Children(func() {
+			ui.Text(c, "Hosts and DNS both have rules").FontSize(16).Bold()
+			ui.Text(c, overlapExplanation(overlapping)).FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, "Both modes can stay on. Only these domains are decided by the Hosts rule.").
+				FontSize(11).TextColor(theme.TextMuted)
+			if ui.Button(c, "Close").Clicked() {
+				m.overlapOpen = false
+			}
+		})
+	})
+	if !open {
+		m.overlapOpen = false
+	}
 }
 
 // modeButton 是一个模式按钮：名字 + 状态灯。
@@ -447,6 +513,7 @@ func (m *AlphaModel) View(c *ui.Context) {
 		m.quitDialog(c)
 	})
 	m.aboutDialog(c)
+	m.overlapDialog(c)
 }
 
 // dnsView 渲染 DNS 模式的 Profile 页。首次进入时才加载列表：DNS 页
@@ -1066,8 +1133,8 @@ func (m *AlphaModel) dataView(c *ui.Context) {
 	ui.Column(c).Gap(12).Padding(16, 20).Children(func() {
 		ui.Text(c, "Data").FontSize(20).Bold()
 		if m.Boot != nil {
-			m.dataPathRow(c, "Data directory", m.Boot.DataDir)
-			m.dataPathRow(c, "System hosts", m.Boot.HostsPath)
+			m.dataPathRow(c, "Data directory", m.Boot.DataDir, true)
+			m.dataPathRow(c, "System hosts", m.Boot.HostsPath, false)
 			// #66：数据目录是本应用独占的，不再与源项目 mHost 共用。
 			ui.Text(c, "This app owns its data directory; the original mHost app keeps using its own.").FontSize(11).TextColor(theme.TextMuted)
 		}
@@ -1092,12 +1159,20 @@ func (m *AlphaModel) dataView(c *ui.Context) {
 }
 
 // dataPathRow 展示一条长路径：单行截断 + 复制入口（#37）。
-func (m *AlphaModel) dataPathRow(c *ui.Context, label, path string) {
+//
+// 数据目录还给一个「在 Finder 中打开」：路径再长，Finder 里也能一眼
+// 看到里面装了什么（#95）。
+func (m *AlphaModel) dataPathRow(c *ui.Context, label, path string, revealable bool) {
 	ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, label+":").SingleLine()
 		ui.Text(c, path).SingleLine().Grow(1)
 		if path != "" && ui.Button(c, "Copy").Clicked() {
 			c.WriteClipboard(path)
+		}
+		if revealable && path != "" && ui.Button(c, "Show in Finder").Clicked() {
+			if err := revealInFinder(path); err != nil {
+				m.setShellProblem("Could not open the data directory in Finder.", err)
+			}
 		}
 	})
 }

@@ -21,7 +21,11 @@ func (m *DNSWorkbenchModel) View(c *ui.Context) {
 	theme := c.Theme()
 	m.SyncFromEditor()
 	m.updateDNSDiagnostics()
-	ui.Column(c).Fill().Children(func() {
+	// Cmd+S 保存（#95）。DNS 页没有“应用”这一步：保存即生效（规则热
+	// 加载），所以这里不绑 Cmd+Return。
+	ui.Column(c).Fill().OnShortcut(ui.Cmd, ui.KeyS, func() {
+		m.Save()
+	}).Children(func() {
 		// 通知由壳层统一展示时，页面自己不再画横幅。
 		if !m.HostedByShell {
 			if m.Problem != nil {
@@ -66,8 +70,9 @@ func (m *DNSWorkbenchModel) View(c *ui.Context) {
 			return
 		}
 
-		ui.Row(c).Grow(1).FillWidth().Children(func() {
+		ui.Split(c, &m.SidebarWidth, func() {
 			m.profileSidebar(c)
+		}, func() {
 			ui.Column(c).Grow(1).FillHeight().Padding(12, 16).Gap(10).Children(func() {
 				if m.SelectedID == "" {
 					ui.Text(c, "Choose a profile on the left.").TextColor(theme.TextMuted)
@@ -77,7 +82,7 @@ func (m *DNSWorkbenchModel) View(c *ui.Context) {
 				m.toolbar(c)
 				editor.View(c, m.Editor).Grow(1).FillWidth()
 			})
-		})
+		}).Grow(1).FillWidth()
 	})
 	m.createProfileDialog(c)
 	m.renameProfileDialog(c)
@@ -218,7 +223,13 @@ func (m *DNSWorkbenchModel) dnsEmptyView(c *ui.Context) {
 // profileSidebar 是左侧的 Profile 列表。
 func (m *DNSWorkbenchModel) profileSidebar(c *ui.Context) {
 	theme := c.Theme()
-	ui.Column(c).Width(230).FillHeight().Padding(10, 12).Gap(6).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
+	// 方向键只在侧栏有焦点时生效（OnShortcut 绑在焦点子树上）。
+	ui.Column(c).Width(230).FillHeight().Padding(10, 12).Gap(6).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).
+		OnShortcut(ui.Modifiers(0), ui.KeyDown, func() {
+			m.selectProfileByOffset(1)
+		}).OnShortcut(ui.Modifiers(0), ui.KeyUp, func() {
+		m.selectProfileByOffset(-1)
+	}).Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "DNS PROFILES").FontSize(11).TextColor(theme.TextMuted).Grow(1)
 			if m.Admin != nil && ui.Button(c, "＋ New").Disabled(m.busy()).Clicked() {
@@ -241,7 +252,11 @@ func (m *DNSWorkbenchModel) profileSidebar(c *ui.Context) {
 func (m *DNSWorkbenchModel) profileListRow(c *ui.Context, profile app.DNSProfile) {
 	theme := c.Theme()
 	selected := profile.ID == m.SelectedID
-	item := ui.ButtonBase(c).FillWidth().Padding(8, 10).Radius(theme.Radius).Tooltip(profile.Name)
+	tooltip := profile.Name
+	if selected {
+		tooltip = profile.Name + " · selected"
+	}
+	item := ui.ButtonBase(c).FillWidth().Padding(8, 10).Radius(theme.Radius).Tooltip(tooltip)
 	if selected {
 		item.Background(theme.Accent.Alpha(0.16))
 	}
@@ -454,6 +469,39 @@ func (m *DNSWorkbenchModel) deleteProfileDialog(c *ui.Context) {
 			m.CancelDeleteProfile()
 		}
 	}
+}
+
+// selectProfileByOffset 按偏移切换选中的 Profile（方向键导航，#95）。
+//
+// 只在当前列表里移动：到头就停住，不循环 —— 循环会让用户以为列表
+// 到底了。
+func (m *DNSWorkbenchModel) selectProfileByOffset(offset int) {
+	if m.busy() {
+		return
+	}
+	profiles := m.Profiles
+	if len(profiles) == 0 {
+		return
+	}
+	index := -1
+	for i, profile := range profiles {
+		if profile.ID == m.SelectedID {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		m.SelectProfile(profiles[0].ID)
+		return
+	}
+	next := index + offset
+	if next < 0 {
+		next = 0
+	}
+	if next >= len(profiles) {
+		next = len(profiles) - 1
+	}
+	m.SelectProfile(profiles[next].ID)
 }
 
 // RequestQuit 报告可以安全退出。
