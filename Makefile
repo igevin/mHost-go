@@ -19,11 +19,12 @@ GOBUILD := CGO_ENABLED=0 $(GO) build
 
 BUILD_DIR   := build
 PROXY_BIN   := resources/darwin-arm64/bin/mhost-dns-proxy
+DEV_PROXY_BIN := $(BUILD_DIR)/dev/mhost-dns-proxy
 COVER_OUT   := coverage.out
 COVER_HTML  := coverage.html
 
 .PHONY: help tidy fmt fmt-check vet test test-race test-cover build \
-	run run-proxy run-storage-probe run-hosts-fixture \
+	run run-dns run-proxy run-storage-probe run-hosts-fixture \
 	debug-mhost debug-proxy debug-test \
 	build-darwin-arm64 verify-darwin-arm64 package-darwin clean
 
@@ -63,8 +64,12 @@ test-cover: ## 跑测试并生成覆盖率报告
 build: ## 编译全部二进制到 build/local/
 	$(GOBUILD) -trimpath -o $(BUILD_DIR)/local/ ./cmd/...
 
-run: ## 运行桌面端原型（仅 macOS 可起 GUI）
+run: ## 运行桌面端原型（仅 macOS 可起 GUI；无 DNS 模式开关）
 	$(GO) run ./cmd/mhost
+
+run-dns: ## 开发模式运行桌面端并启用 DNS 模式（自动构建本机 helper；仅 macOS）
+	$(GOBUILD) -trimpath -o $(DEV_PROXY_BIN) ./cmd/mhost-dns-proxy
+	MHOST_DNS_PROXY="$(CURDIR)/$(DEV_PROXY_BIN)" $(GO) run ./cmd/mhost
 
 run-proxy: ## 运行 DNS proxy（高位端口，无需 root）
 	$(GO) run ./cmd/mhost-dns-proxy \
