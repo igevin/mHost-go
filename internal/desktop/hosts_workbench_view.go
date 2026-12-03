@@ -69,14 +69,14 @@ func (m *HostsWorkbenchModel) View(c *ui.Context) {
 					})
 					if problem.Detail != "" {
 						ui.Collapsible(c, "Technical details", &m.ProblemDetailsOpen, func() {
-							ui.Text(c, problem.Detail).FontSize(11).TextColor(theme.TextMuted)
+							ui.Text(c, problem.Detail).FontSize(fontCaption).TextColor(theme.TextMuted)
 						})
 					}
 				})
 			}
 			if m.Info != "" {
 				ui.Row(c).Gap(10).Padding(8, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
-					ui.Text(c, m.Info).FontSize(12)
+					ui.Text(c, m.Info).FontSize(fontSecondary)
 					if ui.Button(c, "Dismiss").Clicked() {
 						m.Info = ""
 					}
@@ -164,15 +164,15 @@ func (m *HostsWorkbenchModel) importPreviewDialog(c *ui.Context) {
 	ui.Modal(c, &open, func() {
 		theme := c.Theme()
 		ui.Column(c).Width(420).Gap(12).Padding(16).Children(func() {
-			ui.Text(c, "Import Profiles").FontSize(18).Bold()
-			ui.Text(c, fmt.Sprintf("%d .hosts file(s) will be imported from this folder:", len(m.PendingImportFiles))).FontSize(12).TextColor(theme.TextMuted)
-			ui.Text(c, m.PendingImportDir).FontSize(11).TextColor(theme.TextMuted)
+			ui.Text(c, "Import Profiles").FontSize(fontTitle).Bold()
+			ui.Text(c, fmt.Sprintf("%d .hosts file(s) will be imported from this folder:", len(m.PendingImportFiles))).FontSize(fontSecondary).TextColor(theme.TextMuted)
+			ui.Text(c, m.PendingImportDir).FontSize(fontCaption).TextColor(theme.TextMuted)
 			ui.Scroll(c).MaxHeight(200).FillWidth().Children(func() {
 				for _, path := range m.PendingImportFiles {
-					ui.Text(c, filepath.Base(path)).FontSize(12)
+					ui.Text(c, filepath.Base(path)).FontSize(fontSecondary)
 				}
 			})
-			ui.Text(c, "Existing profiles are never overwritten: a file whose name matches one is imported with a suffix like \"(imported)\".").FontSize(11).TextColor(theme.TextMuted)
+			ui.Text(c, "Existing profiles are never overwritten: a file whose name matches one is imported with a suffix like \"(imported)\".").FontSize(fontCaption).TextColor(theme.TextMuted)
 			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 				if ui.Button(c, "Cancel").Clicked() {
 					m.CancelImport()
@@ -197,14 +197,14 @@ func (m *HostsWorkbenchModel) importResultsPanel(c *ui.Context) {
 	theme := c.Theme()
 	ui.Column(c).Gap(4).Padding(8).BorderWidth(1).BorderColor(theme.Border).Children(func() {
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, fmt.Sprintf("Import results (%d)", len(m.ImportResults))).FontSize(12).Bold().Grow(1)
+			ui.Text(c, fmt.Sprintf("Import results (%d)", len(m.ImportResults))).FontSize(fontSecondary).Bold().Grow(1)
 			if ui.Button(c, "Dismiss").Clicked() {
 				m.ImportResults = nil
 			}
 		})
 		ui.Scroll(c).MaxHeight(160).FillWidth().Children(func() {
 			for _, result := range m.ImportResults {
-				ui.Text(c, importResultText(result)).FontSize(12).TextColor(theme.TextMuted)
+				ui.Text(c, importResultText(result)).FontSize(fontSecondary).TextColor(theme.TextMuted)
 			}
 		})
 	})
@@ -233,8 +233,8 @@ func (m *HostsWorkbenchModel) createProfileDialog(c *ui.Context) {
 	open := true
 	ui.Modal(c, &open, func() {
 		ui.Column(c).Width(360).Gap(12).Padding(16).Children(func() {
-			ui.Text(c, "New Profile").FontSize(18).Bold()
-			ui.Text(c, "Choose a name for this hosts profile.").FontSize(12).TextColor(c.Theme().TextMuted)
+			ui.Text(c, "New Profile").FontSize(fontTitle).Bold()
+			ui.Text(c, "Choose a name for this hosts profile.").FontSize(fontSecondary).TextColor(c.Theme().TextMuted)
 			name := ui.TextInput(c, &m.createName).AutoFocus().Placeholder("Profile name")
 			if strings.TrimSpace(m.createName) == "" {
 				name.Error("Name is required")
@@ -264,8 +264,8 @@ func (m *HostsWorkbenchModel) renameProfileDialog(c *ui.Context) {
 	open := true
 	ui.Modal(c, &open, func() {
 		ui.Column(c).Width(360).Gap(12).Padding(16).Children(func() {
-			ui.Text(c, "Rename Profile").FontSize(18).Bold()
-			ui.Text(c, "Rules and system hosts content stay unchanged.").FontSize(12).TextColor(c.Theme().TextMuted)
+			ui.Text(c, "Rename Profile").FontSize(fontTitle).Bold()
+			ui.Text(c, "Rules and system hosts content stay unchanged.").FontSize(fontSecondary).TextColor(c.Theme().TextMuted)
 			name := ui.TextInput(c, &m.renameName).AutoFocus().Placeholder("Profile name")
 			if strings.TrimSpace(m.renameName) == "" {
 				name.Error("Name is required")
@@ -332,13 +332,13 @@ func (m *HostsWorkbenchModel) chromeHeader(c *ui.Context, theme *ui.Theme) {
 	ui.Row(c).Gap(12).Padding(16, 20).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
 		ui.Column(c).Grow(1).Gap(3).Children(func() {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, appname.Name).FontSize(22).Bold()
+				ui.Text(c, appname.Name).FontSize(fontPageTitle).Bold()
 				ui.Badge(c, "Phase 2 · Hosts Rewrite Workbench")
 				if m.DemoMode {
 					ui.Badge(c, "Demo service · no /etc/hosts writes")
 				}
 			})
-			ui.Text(c, "Edit hosts profiles and apply them to the system hosts file").FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, "Edit hosts profiles and apply them to the system hosts file").FontSize(fontSecondary).TextColor(theme.TextMuted)
 		})
 		if ui.Button(c, "Reload Profiles").Disabled(m.busy()).Clicked() {
 			m.Load()
@@ -357,11 +357,11 @@ func (m *HostsWorkbenchModel) hostsEmptyView(c *ui.Context) {
 		}
 		if m.Phase == HostsPhaseLoading {
 			ui.Spinner(c)
-			ui.Text(c, "Loading profiles…").FontSize(18).Bold()
+			ui.Text(c, "Loading profiles…").FontSize(fontTitle).Bold()
 		} else if m.DemoMode {
-			ui.Text(c, "Hosts rewrite workbench").FontSize(24).Bold()
+			ui.Text(c, "Hosts rewrite workbench").FontSize(fontPageTitle).Bold()
 			ui.Text(c, "No profile is loaded until you start the demo.").TextColor(theme.TextMuted)
-			ui.Text(c, "Nothing touches /etc/hosts; the changes are simulated in memory.").FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, "Nothing touches /etc/hosts; the changes are simulated in memory.").FontSize(fontSecondary).TextColor(theme.TextMuted)
 			if ui.PrimaryButton(c, "Load Demo Profiles").Disabled(m.busy()).Clicked() {
 				m.Load()
 			}
@@ -370,10 +370,10 @@ func (m *HostsWorkbenchModel) hostsEmptyView(c *ui.Context) {
 			if logo := appLogo(); logo != nil {
 				ui.Image(c, logo).Width(72).Height(72)
 			}
-			ui.Text(c, "No profiles").FontSize(24).Bold()
+			ui.Text(c, "No profiles").FontSize(fontPageTitle).Bold()
 			// 空态没有侧栏，导入入口必须在这里也露出来——否则全新
 			// 安装时唯一的批量入口够不着（#36）。
-			ui.Text(c, "Create a profile, or import .hosts files from a folder.").FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, "Create a profile, or import .hosts files from a folder.").FontSize(fontSecondary).TextColor(theme.TextMuted)
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 				if m.Admin != nil && ui.PrimaryButton(c, "＋ New Profile").Disabled(m.busy()).Clicked() {
 					m.RequestCreateProfile()
@@ -398,7 +398,7 @@ func (m *HostsWorkbenchModel) profileSidebar(c *ui.Context) {
 		m.selectProfileByOffset(-1)
 	}).Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "PROFILES").FontSize(11).TextColor(theme.TextMuted).Grow(1)
+			ui.Text(c, "PROFILES").FontSize(fontCaption).TextColor(theme.TextMuted).Grow(1)
 			if m.Admin != nil && ui.Button(c, "＋ New").Disabled(m.busy()).Clicked() {
 				m.RequestCreateProfile()
 			}
@@ -412,13 +412,13 @@ func (m *HostsWorkbenchModel) profileSidebar(c *ui.Context) {
 			ui.TextInput(c, &m.SearchQuery).Placeholder("Search profiles")
 		}
 		if len(profiles) == 0 && m.SearchQuery != "" {
-			ui.Text(c, "No profiles match").FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, "No profiles match").FontSize(fontSecondary).TextColor(theme.TextMuted)
 		}
 		for _, profile := range profiles {
 			m.profileListRow(c, profile)
 		}
 		ui.Spacer(c)
-		ui.Text(c, m.activeStatusText()).FontSize(11).TextColor(theme.TextMuted).MinWidth(0).SingleLine().Ellipsis("…")
+		ui.Text(c, m.activeStatusText()).FontSize(fontCaption).TextColor(theme.TextMuted).MinWidth(0).SingleLine().Ellipsis("…")
 	})
 }
 
@@ -432,7 +432,7 @@ func (m *HostsWorkbenchModel) profileListRow(c *ui.Context, profile app.HostsPro
 	}
 	item := ui.ButtonBase(c).FillWidth().Padding(8, 10).Radius(theme.Radius).Tooltip(tooltip)
 	if selected {
-		item.Background(theme.Accent.Alpha(0.16))
+		item.Background(selectedBackground(theme))
 	}
 	if item.Disabled(m.busy()).Clicked() {
 		m.SelectProfile(profile.ID)
@@ -442,7 +442,7 @@ func (m *HostsWorkbenchModel) profileListRow(c *ui.Context, profile app.HostsPro
 			if active {
 				// 侧栏只做概览：一个点说明这个 Profile 正在系统上生效，
 				// 选中态背景说明的是“正在编辑”，不是“已应用到系统”。
-				ui.Icon(c, activeProfileIcon).FontSize(9).TextColor(theme.Success).Label("In use on this system")
+				ui.Icon(c, activeProfileIcon).FontSize(iconMark).TextColor(theme.Success).Label("In use on this system")
 			}
 			name := ui.Text(c, profile.Name).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 			if selected {
@@ -453,7 +453,7 @@ func (m *HostsWorkbenchModel) profileListRow(c *ui.Context, profile app.HostsPro
 			// 未保存修改用标记而不是 badge：标题行已经用一句话说了状态，
 			// 侧栏再挂一个 badge 就是同一件事说两遍。
 			if draft := m.drafts[profile.ID]; draft != nil && draft.content != draft.savedContent {
-				ui.Icon(c, unsavedProfileIcon).FontSize(8).TextColor(theme.Warning).Label("Unsaved changes")
+				ui.Icon(c, unsavedProfileIcon).FontSize(iconMark).TextColor(theme.Warning).Label("Unsaved changes")
 			}
 		})
 	})
@@ -476,16 +476,16 @@ func (m *HostsWorkbenchModel) profileHeader(c *ui.Context) {
 		ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 				if profile != nil {
-					ui.Text(c, profile.Name).FontSize(20).Bold().Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+					ui.Text(c, profile.Name).FontSize(fontPageTitle).Bold().Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 				}
 			})
 			// 状态用一句话说清：内容存没存、现在生效的是哪一版。
 			// 以前这里挂的是 Saved / Unsaved / Active 一串 badge，同一件
 			// 事说好几遍，用户要自己拼出结论。
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, hostsProfileSummary(!m.Modified(), applied)).FontSize(12).TextColor(theme.TextMuted)
+				ui.Text(c, hostsProfileSummary(!m.Modified(), applied)).FontSize(fontSecondary).TextColor(theme.TextMuted)
 				if profile != nil {
-					ui.Text(c, fmt.Sprintf("%d rules", profile.RuleCount)).FontSize(12).TextColor(theme.TextMuted).SingleLine()
+					ui.Text(c, fmt.Sprintf("%d rules", profile.RuleCount)).FontSize(fontSecondary).TextColor(theme.TextMuted).SingleLine()
 				}
 				if profile != nil && profile.Protected {
 					ui.Badge(c, "Read only")
@@ -493,7 +493,7 @@ func (m *HostsWorkbenchModel) profileHeader(c *ui.Context) {
 			})
 			// 系统 hosts 被外部改动过：按需出现的一句话提示，不常驻。
 			if notice := hostsDriftNotice(m.Applied.Drifted); notice != "" {
-				ui.Text(c, notice).FontSize(12).TextColor(theme.Warning)
+				ui.Text(c, notice).FontSize(fontSecondary).TextColor(theme.Warning)
 			}
 		})
 		if m.Admin != nil && profile != nil {
@@ -535,11 +535,11 @@ func (m *HostsWorkbenchModel) toolbar(c *ui.Context) {
 			m.Save()
 		}
 		if m.busy() {
-			ui.Text(c, m.busyStatusText()).FontSize(11).TextColor(theme.TextMuted)
+			ui.Text(c, m.busyStatusText()).FontSize(fontCaption).TextColor(theme.TextMuted)
 		} else if !m.Modified() {
-			ui.Text(c, "Everything is saved").FontSize(11).TextColor(theme.TextMuted)
+			ui.Text(c, "Everything is saved").FontSize(fontCaption).TextColor(theme.TextMuted)
 		} else {
-			ui.Text(c, "Unsaved changes · Apply saves them first").FontSize(11).TextColor(theme.TextMuted)
+			ui.Text(c, "Unsaved changes · Apply saves them first").FontSize(fontCaption).TextColor(theme.TextMuted)
 		}
 		ui.Spacer(c)
 		if m.Staged == nil {
@@ -550,9 +550,9 @@ func (m *HostsWorkbenchModel) toolbar(c *ui.Context) {
 			// 预览态的 Cancel/Apply/Update 统一放在预览面板，工具栏只保留
 			// 状态说明，避免同一动作两套文案并行出现。
 			if reason := m.ApplyBlockedReason(); reason != "" {
-				ui.Text(c, reason).FontSize(11).TextColor(theme.TextMuted)
+				ui.Text(c, reason).FontSize(fontCaption).TextColor(theme.TextMuted)
 			} else {
-				ui.Text(c, "Review the changes below, then apply").FontSize(11).TextColor(theme.TextMuted)
+				ui.Text(c, "Review the changes below, then apply").FontSize(fontCaption).TextColor(theme.TextMuted)
 			}
 		}
 	})
@@ -592,10 +592,10 @@ func (m *HostsWorkbenchModel) editorSurface(c *ui.Context) {
 	editor.View(c, m.Editor).Grow(1).FillWidth()
 	position := m.Editor.CursorPos()
 	ui.Row(c).Gap(16).Padding(6, 0).BorderWidth(1, 0, 0, 0).BorderColor(theme.Border).Children(func() {
-		ui.Text(c, fmt.Sprintf("Ln %d, Col %d", position.Line+1, position.Col+1)).FontSize(12).TextColor(theme.TextMuted)
-		ui.Text(c, fmt.Sprintf("%d lines", m.Editor.Buffer.LineCount())).FontSize(12).TextColor(theme.TextMuted)
-		ui.Text(c, fmt.Sprintf("%d diagnostics", len(m.Editor.Diagnostics()))).FontSize(12).TextColor(theme.TextMuted)
-		ui.Text(c, "Cmd-F find · your edits update the preview").FontSize(12).TextColor(theme.TextMuted)
+		ui.Text(c, fmt.Sprintf("Ln %d, Col %d", position.Line+1, position.Col+1)).FontSize(fontSecondary).TextColor(theme.TextMuted)
+		ui.Text(c, fmt.Sprintf("%d lines", m.Editor.Buffer.LineCount())).FontSize(fontSecondary).TextColor(theme.TextMuted)
+		ui.Text(c, fmt.Sprintf("%d diagnostics", len(m.Editor.Diagnostics()))).FontSize(fontSecondary).TextColor(theme.TextMuted)
+		ui.Text(c, "Cmd-F find · your edits update the preview").FontSize(fontSecondary).TextColor(theme.TextMuted)
 	})
 }
 
@@ -604,16 +604,16 @@ func (m *HostsWorkbenchModel) stagedPreview(c *ui.Context) {
 	plan := m.Staged
 	ui.Column(c).Grow(1).FillWidth().Gap(8).Padding(10).BorderWidth(1).BorderColor(theme.Border).Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "Apply preview").FontSize(16).Bold().Grow(1)
+			ui.Text(c, "Apply preview").FontSize(fontCardTitle).Bold().Grow(1)
 			if m.PlanStale || m.PreviewNeedsUpdate {
 				ui.Badge(c, "Update needed")
 			}
 		})
-		ui.Text(c, m.previewTargetText()).FontSize(12).TextColor(theme.TextMuted)
-		ui.Text(c, fmt.Sprintf("From %d lines to %d lines · a backup is created before writing.", lineCount(plan.CurrentBlock), lineCount(plan.MergedBlock))).FontSize(12).TextColor(theme.TextMuted)
+		ui.Text(c, m.previewTargetText()).FontSize(fontSecondary).TextColor(theme.TextMuted)
+		ui.Text(c, fmt.Sprintf("From %d lines to %d lines · a backup is created before writing.", lineCount(plan.CurrentBlock), lineCount(plan.MergedBlock))).FontSize(fontSecondary).TextColor(theme.TextMuted)
 		if m.PlanStale || m.PreviewNeedsUpdate {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "The preview no longer matches your edits or the choices below.").FontSize(12).TextColor(theme.TextMuted).Grow(1)
+				ui.Text(c, "The preview no longer matches your edits or the choices below.").FontSize(fontSecondary).TextColor(theme.TextMuted).Grow(1)
 				if ui.Button(c, "Update Preview").Disabled(m.busy()).Clicked() {
 					m.UpdatePreview()
 				}
@@ -621,17 +621,17 @@ func (m *HostsWorkbenchModel) stagedPreview(c *ui.Context) {
 		}
 		if len(plan.Blockers) != 0 {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, fmt.Sprintf("%d parse error(s) must be fixed before applying.", len(plan.Blockers))).FontSize(12).TextColor(theme.TextMuted).Grow(1)
+				ui.Text(c, fmt.Sprintf("%d parse error(s) must be fixed before applying.", len(plan.Blockers))).FontSize(fontSecondary).TextColor(theme.TextMuted).Grow(1)
 				if ui.Button(c, "Go to Problem").Clicked() {
 					m.GoToFirstProblem()
 				}
 			})
 			for _, blocker := range plan.Blockers {
-				ui.Text(c, blocker.Message).FontSize(12).TextColor(theme.TextMuted)
+				ui.Text(c, blocker.Message).FontSize(fontSecondary).TextColor(theme.TextMuted)
 			}
 		}
 		if len(plan.Conflicts) != 0 {
-			ui.Text(c, "Choose one IP to keep for each domain, then update the preview.").FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, "Choose one IP to keep for each domain, then update the preview.").FontSize(fontSecondary).TextColor(theme.TextMuted)
 			m.conflictBulkRow(c, plan.Conflicts)
 			for _, conflict := range plan.Conflicts {
 				m.conflictRow(c, conflict)
@@ -644,10 +644,10 @@ func (m *HostsWorkbenchModel) stagedPreview(c *ui.Context) {
 		}
 		editor.DiffView(c, &diff).Grow(1).FillWidth()
 		if reason := m.ApplyBlockedReason(); reason != "" && !m.PlanStale && !m.PreviewNeedsUpdate {
-			ui.Text(c, reason).FontSize(11).TextColor(theme.TextMuted)
+			ui.Text(c, reason).FontSize(fontCaption).TextColor(theme.TextMuted)
 		}
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "Back to Editing keeps the current system block unchanged.").FontSize(11).TextColor(theme.TextMuted).Grow(1)
+			ui.Text(c, "Back to Editing keeps the current system block unchanged.").FontSize(fontCaption).TextColor(theme.TextMuted).Grow(1)
 			if ui.Button(c, "Back to Editing").Disabled(m.busy()).Clicked() {
 				m.CancelStaged()
 			}
@@ -667,7 +667,7 @@ func (m *HostsWorkbenchModel) previewTargetText() string {
 
 func (m *HostsWorkbenchModel) conflictRow(c *ui.Context, conflict app.Conflict) {
 	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, fmt.Sprintf("%s · lines %v", conflict.Domain, conflict.Lines)).FontSize(12).Grow(1).MinWidth(0).SingleLine()
+		ui.Text(c, fmt.Sprintf("%s · lines %v", conflict.Domain, conflict.Lines)).FontSize(fontSecondary).Grow(1).MinWidth(0).SingleLine()
 		for _, ip := range conflict.IPs {
 			label := "Keep " + ip
 			if m.Resolutions[conflict.Domain] == ip {
@@ -691,7 +691,7 @@ func (m *HostsWorkbenchModel) conflictBulkRow(c *ui.Context, conflicts []app.Con
 		return
 	}
 	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, "Keep the same IP everywhere:").FontSize(11).TextColor(c.Theme().TextMuted)
+		ui.Text(c, "Keep the same IP everywhere:").FontSize(fontCaption).TextColor(c.Theme().TextMuted)
 		for _, ip := range ips {
 			if ui.Button(c, ip).Disabled(m.busy()).Clicked() {
 				m.ChooseResolutionForAll(ip)
@@ -719,7 +719,7 @@ func conflictIPs(conflicts []app.Conflict) []string {
 func (m *HostsWorkbenchModel) problemsPanel(c *ui.Context) {
 	diagnostics := m.Editor.Diagnostics()
 	ui.Column(c).Fill().Gap(4).Padding(8).BorderWidth(1, 0, 0, 0).BorderColor(c.Theme().Border).Children(func() {
-		ui.Text(c, fmt.Sprintf("Problems (%d)", len(diagnostics))).FontSize(12).Bold()
+		ui.Text(c, fmt.Sprintf("Problems (%d)", len(diagnostics))).FontSize(fontSecondary).Bold()
 		ui.Scroll(c).Fill().Children(func() {
 			for _, diagnostic := range diagnostics {
 				pos := m.Editor.Buffer.Pos(diagnostic.Start)
@@ -742,7 +742,7 @@ func (m *HostsWorkbenchModel) receiptArea(c *ui.Context) {
 	// 不是编辑区的一部分。
 	card(c).Children(func() {
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, statusDotIcon).FontSize(10).TextColor(receiptColor(receipt, theme))
+			statusDot(c, receiptColor(receipt, theme), iconMark)
 			ui.Text(c, applyReceiptSummary(*receipt)).Bold().Grow(1)
 			if receipt.RollbackRef != nil && ui.Button(c, "Undo This Apply").Disabled(m.busy()).Clicked() {
 				m.Rollback(receipt.RollbackRef.ID)
@@ -750,7 +750,7 @@ func (m *HostsWorkbenchModel) receiptArea(c *ui.Context) {
 		})
 		ui.Collapsible(c, "Details", &m.ReceiptDetailsOpen, func() {
 			for _, result := range receipt.Results {
-				ui.Text(c, receiptResultText(result)).FontSize(12).TextColor(theme.TextMuted)
+				ui.Text(c, receiptResultText(result)).FontSize(fontSecondary).TextColor(theme.TextMuted)
 			}
 		})
 	})

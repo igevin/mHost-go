@@ -42,14 +42,14 @@ func (m *DNSWorkbenchModel) View(c *ui.Context) {
 					})
 					if problem.Detail != "" {
 						ui.Collapsible(c, "Technical details", &m.problemDetailsOpen, func() {
-							ui.Text(c, problem.Detail).FontSize(11).TextColor(theme.TextMuted)
+							ui.Text(c, problem.Detail).FontSize(fontCaption).TextColor(theme.TextMuted)
 						})
 					}
 				})
 			}
 			if m.Info != "" {
 				ui.Row(c).Gap(10).Padding(8, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
-					ui.Text(c, m.Info).FontSize(12).Grow(1)
+					ui.Text(c, m.Info).FontSize(fontSecondary).Grow(1)
 					if ui.Button(c, "Dismiss").Clicked() {
 						m.Info = ""
 					}
@@ -118,23 +118,23 @@ func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
 		// Hero 行：状态灯 + 大字标题。用户打开 app 第一眼要回答的问题
 		// 只有一个 —— DNS 模式现在是什么状态。
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, statusDotIcon).FontSize(14).TextColor(lightColor(dnsLightState(view), theme))
-			ui.Text(c, view.Title).FontSize(18).Bold().Grow(1).MinWidth(0)
+			statusDot(c, lightColor(dnsLightState(view), theme), iconLarge)
+			ui.Text(c, view.Title).FontSize(fontTitle).Bold().Grow(1).MinWidth(0)
 			if view.Progress != "" {
-				ui.Text(c, view.Progress).FontSize(12).TextColor(theme.TextMuted)
+				ui.Text(c, view.Progress).FontSize(fontSecondary).TextColor(theme.TextMuted)
 			}
 		})
 		if view.Reason != "" {
-			ui.Text(c, view.Reason).FontSize(13).Grow(1).MinWidth(0)
+			ui.Text(c, view.Reason).FontSize(fontBody).Grow(1).MinWidth(0)
 		}
 		if view.Detail != "" {
-			ui.Text(c, view.Detail).FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, view.Detail).FontSize(fontSecondary).TextColor(theme.TextMuted)
 		}
 		for _, warning := range view.Warnings {
-			ui.Text(c, warning).FontSize(12).TextColor(theme.Warning)
+			ui.Text(c, warning).FontSize(fontSecondary).TextColor(theme.Warning)
 		}
 		if view.Stale {
-			ui.Text(c, "The status shown may be out of date: "+view.StaleText).FontSize(12).TextColor(theme.Warning)
+			ui.Text(c, "The status shown may be out of date: "+view.StaleText).FontSize(fontSecondary).TextColor(theme.Warning)
 		}
 		// 上游要看得见：上游空着的话，规则之外的域名全都不通，用户
 		// 只能从界面上知道这件事。
@@ -143,7 +143,7 @@ func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
 			if source := dnsstatus.DescribeUpstreamTier(m.Status.UpstreamTier); source != "" {
 				label += " (from " + source + ")"
 			}
-			ui.Text(c, label).FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, label).FontSize(fontSecondary).TextColor(theme.TextMuted)
 		}
 		// 公共兜底默认关着：公共 DNS 会绕过用户自己的 DNS 选择，要用
 		// 得用户自己勾。
@@ -152,7 +152,7 @@ func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
 			if ui.Checkbox(c, &fallback, "Use public DNS when no other DNS server is found").Clicked() {
 				m.TogglePublicFallback(fallback)
 			}
-			ui.Text(c, "Public DNS is used only as a last resort.").FontSize(11).TextColor(theme.TextMuted)
+			ui.Text(c, "Public DNS is used only as a last resort.").FontSize(fontCaption).TextColor(theme.TextMuted)
 		})
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			for _, action := range view.Actions {
@@ -188,13 +188,13 @@ func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
 func (m *DNSWorkbenchModel) unavailableCard(c *ui.Context) {
 	theme := c.Theme()
 	card(c).Children(func() {
-		ui.Text(c, "DNS mode is unavailable in this build").FontSize(15).Bold()
+		ui.Text(c, "DNS mode is unavailable in this build").FontSize(fontCardTitle).Bold()
 		ui.Text(c, "Turning DNS mode on needs the privileged helper bundled inside the app (Contents/Resources/bin/mhost-dns-proxy). A build started with go run does not have it.").
-			FontSize(12).TextColor(theme.TextMuted)
+			FontSize(fontSecondary).TextColor(theme.TextMuted)
 		ui.Text(c, "Use the packaged app from a release DMG, or build one with scripts/build-darwin-arm64.sh. Managing DNS profiles works either way.").
-			FontSize(12).TextColor(theme.TextMuted)
+			FontSize(fontSecondary).TextColor(theme.TextMuted)
 		if m.UnavailableReason != "" {
-			ui.Text(c, m.UnavailableReason).FontSize(11).TextColor(theme.TextMuted)
+			ui.Text(c, m.UnavailableReason).FontSize(fontCaption).TextColor(theme.TextMuted)
 		}
 	})
 }
@@ -218,11 +218,11 @@ func (m *DNSWorkbenchModel) dnsEmptyView(c *ui.Context) {
 		if logo := appLogo(); logo != nil {
 			ui.Image(c, logo).Width(72).Height(72)
 		}
-		ui.Text(c, "No DNS profiles yet").FontSize(20).Bold()
+		ui.Text(c, "No DNS profiles yet").FontSize(fontPageTitle).Bold()
 		ui.Text(c, "A DNS profile maps domains to IP addresses; the local DNS server answers those domains directly.").
-			FontSize(12).TextColor(theme.TextMuted)
+			FontSize(fontSecondary).TextColor(theme.TextMuted)
 		ui.Text(c, "Example: 1.2.3.4 intranet.example.com   (.example.com matches subdomains, *.example.com matches subdomains only)").
-			FontSize(11).TextColor(theme.TextMuted)
+			FontSize(fontCaption).TextColor(theme.TextMuted)
 		if m.Admin != nil && ui.Button(c, "Create the first profile").Clicked() {
 			m.RequestCreateProfile()
 		}
@@ -240,7 +240,7 @@ func (m *DNSWorkbenchModel) profileSidebar(c *ui.Context) {
 		m.selectProfileByOffset(-1)
 	}).Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "DNS PROFILES").FontSize(11).TextColor(theme.TextMuted).Grow(1)
+			ui.Text(c, "DNS PROFILES").FontSize(fontCaption).TextColor(theme.TextMuted).Grow(1)
 			if m.Admin != nil && ui.Button(c, "＋ New").Disabled(m.busy()).Clicked() {
 				m.RequestCreateProfile()
 			}
@@ -253,7 +253,7 @@ func (m *DNSWorkbenchModel) profileSidebar(c *ui.Context) {
 		}
 		ui.Spacer(c)
 		ui.Text(c, "Profiles are stored in the data directory; the DNS server reads them from there.").
-			FontSize(11).TextColor(theme.TextMuted).MinWidth(0)
+			FontSize(fontCaption).TextColor(theme.TextMuted).MinWidth(0)
 	})
 }
 
@@ -267,7 +267,7 @@ func (m *DNSWorkbenchModel) profileListRow(c *ui.Context, profile app.DNSProfile
 	}
 	item := ui.ButtonBase(c).FillWidth().Padding(8, 10).Radius(theme.Radius).Tooltip(tooltip)
 	if selected {
-		item.Background(theme.Accent.Alpha(0.16))
+		item.Background(selectedBackground(theme))
 	}
 	if item.Disabled(m.busy()).Clicked() {
 		m.SelectProfile(profile.ID)
@@ -276,17 +276,17 @@ func (m *DNSWorkbenchModel) profileListRow(c *ui.Context, profile app.DNSProfile
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 			if profile.Enabled {
 				// 与 Hosts 页一致的语言：绿点 = 正在参与应答。
-				ui.Icon(c, activeProfileIcon).FontSize(9).TextColor(theme.Success).Label("Its rules are in use")
+				ui.Icon(c, activeProfileIcon).FontSize(iconMark).TextColor(theme.Success).Label("Its rules are in use")
 			}
 			name := ui.Text(c, profile.Name).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 			if selected {
 				name.Bold()
 			}
 			if draft := m.drafts[profile.ID]; draft != nil && draft.content != draft.savedContent {
-				ui.Icon(c, unsavedProfileIcon).FontSize(8).TextColor(theme.Warning).Label("Unsaved changes")
+				ui.Icon(c, unsavedProfileIcon).FontSize(iconMark).TextColor(theme.Warning).Label("Unsaved changes")
 			}
 		})
-		ui.Text(c, fmt.Sprintf("%d rule(s)", profile.RuleCount)).FontSize(11).TextColor(theme.TextMuted)
+		ui.Text(c, fmt.Sprintf("%d rule(s)", profile.RuleCount)).FontSize(fontCaption).TextColor(theme.TextMuted)
 	})
 }
 
@@ -302,8 +302,8 @@ func (m *DNSWorkbenchModel) profileHeader(c *ui.Context) {
 	}
 	ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 		ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-			ui.Text(c, profile.Name).FontSize(18).Bold().Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-			ui.Text(c, dnsProfileSummary(!m.Modified(), profile.Enabled)).FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, profile.Name).FontSize(fontTitle).Bold().Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			ui.Text(c, dnsProfileSummary(!m.Modified(), profile.Enabled)).FontSize(fontSecondary).TextColor(theme.TextMuted)
 		})
 		if m.Admin != nil {
 			m.profileActionsMenu(c, profile)
@@ -351,11 +351,11 @@ func (m *DNSWorkbenchModel) toolbar(c *ui.Context) {
 			m.Save()
 		}
 		if m.busy() {
-			ui.Text(c, m.BusyLabel).FontSize(11).TextColor(theme.TextMuted)
+			ui.Text(c, m.BusyLabel).FontSize(fontCaption).TextColor(theme.TextMuted)
 		} else if !m.Modified() {
-			ui.Text(c, "Everything is saved").FontSize(11).TextColor(theme.TextMuted)
+			ui.Text(c, "Everything is saved").FontSize(fontCaption).TextColor(theme.TextMuted)
 		} else {
-			ui.Text(c, "Unsaved changes · save them to put them in effect").FontSize(11).TextColor(theme.TextMuted)
+			ui.Text(c, "Unsaved changes · save them to put them in effect").FontSize(fontCaption).TextColor(theme.TextMuted)
 		}
 	})
 }
@@ -368,14 +368,14 @@ func (m *DNSWorkbenchModel) importResultsPanel(c *ui.Context) {
 	theme := c.Theme()
 	ui.Column(c).Gap(4).Padding(8).BorderWidth(1).BorderColor(theme.Border).Children(func() {
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, fmt.Sprintf("Import results (%d)", len(m.ImportResults))).FontSize(12).Bold().Grow(1)
+			ui.Text(c, fmt.Sprintf("Import results (%d)", len(m.ImportResults))).FontSize(fontSecondary).Bold().Grow(1)
 			if ui.Button(c, "Dismiss").Clicked() {
 				m.ImportResults = nil
 			}
 		})
 		ui.Scroll(c).MaxHeight(160).FillWidth().Children(func() {
 			for _, result := range m.ImportResults {
-				ui.Text(c, dnsImportResultText(result)).FontSize(12).TextColor(theme.TextMuted)
+				ui.Text(c, dnsImportResultText(result)).FontSize(fontSecondary).TextColor(theme.TextMuted)
 			}
 		})
 	})
@@ -406,8 +406,8 @@ func (m *DNSWorkbenchModel) createProfileDialog(c *ui.Context) {
 	ui.Modal(c, &open, func() {
 		theme := c.Theme()
 		ui.Column(c).Width(360).Gap(12).Padding(16).Children(func() {
-			ui.Text(c, "New DNS Profile").FontSize(18).Bold()
-			ui.Text(c, "The profile starts from a template; edit the rules on the right.").FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, "New DNS Profile").FontSize(fontTitle).Bold()
+			ui.Text(c, "The profile starts from a template; edit the rules on the right.").FontSize(fontSecondary).TextColor(theme.TextMuted)
 			name := ui.TextInput(c, &m.createName).AutoFocus().Placeholder("Profile name")
 			if strings.TrimSpace(m.createName) == "" {
 				name.Error("Name is required")
@@ -438,7 +438,7 @@ func (m *DNSWorkbenchModel) renameProfileDialog(c *ui.Context) {
 	open := true
 	ui.Modal(c, &open, func() {
 		ui.Column(c).Width(360).Gap(12).Padding(16).Children(func() {
-			ui.Text(c, "Rename Profile").FontSize(18).Bold()
+			ui.Text(c, "Rename Profile").FontSize(fontTitle).Bold()
 			name := ui.TextInput(c, &m.renameName).AutoFocus()
 			if strings.TrimSpace(m.renameName) == "" {
 				name.Error("Name is required")

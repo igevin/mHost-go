@@ -262,7 +262,7 @@ func (m *AlphaModel) ShutdownDNS(ctx context.Context) error {
 func (m *AlphaModel) topNav(c *ui.Context) {
 	theme := c.Theme()
 	ui.Row(c).Gap(12).Padding(10, 20).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, appname.Name).FontSize(20).Bold()
+		ui.Text(c, appname.Name).FontSize(fontPageTitle).Bold()
 		ui.Spacer(c)
 		m.modeButton(c, navHosts, "Hosts", m.hostsLight(), theme)
 		m.modeButton(c, navDNS, "DNS", m.dnsLight(), theme)
@@ -275,7 +275,7 @@ func (m *AlphaModel) topNav(c *ui.Context) {
 		}
 		ui.Spacer(c)
 		if m.Hosts.busy() {
-			ui.Text(c, "working…").FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, "working…").FontSize(fontSecondary).TextColor(theme.TextMuted)
 		}
 		m.appMenuButton(c)
 	})
@@ -323,10 +323,10 @@ func (m *AlphaModel) overlapDialog(c *ui.Context) {
 	ui.Modal(c, &open, func() {
 		theme := c.Theme()
 		ui.Column(c).Width(420).Gap(10).Padding(16).Children(func() {
-			ui.Text(c, "Hosts and DNS both have rules").FontSize(16).Bold()
-			ui.Text(c, overlapExplanation(overlapping)).FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, "Hosts and DNS both have rules").FontSize(fontCardTitle).Bold()
+			ui.Text(c, overlapExplanation(overlapping)).FontSize(fontSecondary).TextColor(theme.TextMuted)
 			ui.Text(c, "Both modes can stay on. Only these domains are decided by the Hosts rule.").
-				FontSize(11).TextColor(theme.TextMuted)
+				FontSize(fontCaption).TextColor(theme.TextMuted)
 			if ui.Button(c, "Close").Clicked() {
 				m.overlapOpen = false
 			}
@@ -345,7 +345,7 @@ func (m *AlphaModel) modeButton(c *ui.Context, index int, label string, light li
 	selected := m.selectedMode() == index
 	item := ui.ButtonBase(c).Padding(6, 12).Radius(theme.Radius)
 	if selected {
-		item.Background(theme.Accent.Alpha(0.16))
+		item.Background(selectedBackground(theme))
 	}
 	if item.Clicked() {
 		m.SelectedNav = index
@@ -353,14 +353,14 @@ func (m *AlphaModel) modeButton(c *ui.Context, index int, label string, light li
 	item.Children(func() {
 		ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
 			if icon := modeNavIcon(index); icon != nil {
-				ui.Icon(c, icon).FontSize(14).TextColor(theme.TextMuted)
+				ui.Icon(c, icon).FontSize(iconLarge).TextColor(theme.TextMuted)
 			}
-			text := ui.Text(c, label).FontSize(13)
+			text := ui.Text(c, label).FontSize(fontBody)
 			if selected {
 				text.Bold()
 			}
 			if light != lightNone {
-				ui.Icon(c, statusDotIcon).FontSize(12).TextColor(lightColor(light, theme))
+				statusDot(c, lightColor(light, theme), iconStatus)
 			}
 		})
 	})
@@ -440,13 +440,13 @@ func (m *AlphaModel) secondaryNav(c *ui.Context) {
 			selected := m.SelectedNav == entry.index
 			item := ui.ButtonBase(c).Padding(4, 8).Radius(c.Theme().Radius)
 			if selected {
-				item.Background(c.Theme().Accent.Alpha(0.16))
+				item.Background(selectedBackground(c.Theme()))
 			}
 			if item.Clicked() {
 				m.SelectedNav = entry.index
 			}
 			item.Children(func() {
-				text := ui.Text(c, entry.label).FontSize(12)
+				text := ui.Text(c, entry.label).FontSize(fontSecondary)
 				if selected {
 					text.Bold()
 				}
@@ -485,10 +485,10 @@ func (m *AlphaModel) aboutDialog(c *ui.Context) {
 			if logo := appLogo(); logo != nil {
 				ui.Image(c, logo).Width(96).Height(96)
 			}
-			ui.Text(c, appname.Name).FontSize(18).Bold()
-			ui.Text(c, "Version "+version.Version).FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, appname.Name).FontSize(fontTitle).Bold()
+			ui.Text(c, "Version "+version.Version).FontSize(fontSecondary).TextColor(theme.TextMuted)
 			ui.Text(c, "Hosts and local DNS for macOS. This build is ad-hoc signed and not notarized: macOS will ask you to allow the first launch.").
-				FontSize(11).TextColor(theme.TextMuted)
+				FontSize(fontCaption).TextColor(theme.TextMuted)
 			if ui.Button(c, "Close").Clicked() {
 				m.aboutOpen = false
 			}
@@ -675,7 +675,7 @@ func (m *AlphaModel) notificationSlot(c *ui.Context) {
 	ui.Column(c).FillWidth().Padding(8, 20, 4, 20).Children(func() {
 		card(c).BorderWidth(0, 0, 0, 3).BorderColor(color).Children(func() {
 			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, top.Severity.Label()).Bold().FontSize(12).TextColor(color)
+				ui.Text(c, top.Severity.Label()).Bold().FontSize(fontSecondary).TextColor(color)
 				if scope := notificationScopeLabel(top); scope != "" {
 					ui.Badge(c, scope)
 				}
@@ -692,13 +692,13 @@ func (m *AlphaModel) notificationSlot(c *ui.Context) {
 			})
 			if top.Detail != "" {
 				ui.Collapsible(c, "Details", &m.noticeDetailsOpen, func() {
-					ui.Text(c, top.Detail).FontSize(11).TextColor(theme.TextMuted)
+					ui.Text(c, top.Detail).FontSize(fontCaption).TextColor(theme.TextMuted)
 				})
 			}
 			if rest := otherNotifications(items, top); len(rest) > 0 {
 				ui.Collapsible(c, fmt.Sprintf("%d more", len(rest)), &m.moreNotificationsOpen, func() {
 					for _, line := range formatNotificationList(rest) {
-						ui.Text(c, line).FontSize(12).TextColor(theme.TextMuted)
+						ui.Text(c, line).FontSize(fontSecondary).TextColor(theme.TextMuted)
 					}
 				})
 			}
@@ -780,9 +780,9 @@ func receiptSummaryLine(receipt app.WriteReceipt) string {
 func (m *AlphaModel) comingSoonView(c *ui.Context, name string) {
 	theme := c.Theme()
 	ui.Column(c).Fill().Center().Gap(8).Padding(32).Children(func() {
-		ui.Text(c, name).FontSize(22).Bold()
+		ui.Text(c, name).FontSize(fontPageTitle).Bold()
 		ui.Text(c, "This mode is not available in this build.").TextColor(theme.TextMuted)
-		ui.Text(c, "Hosts mode works as usual.").FontSize(12).TextColor(theme.TextMuted)
+		ui.Text(c, "Hosts mode works as usual.").FontSize(fontSecondary).TextColor(theme.TextMuted)
 	})
 }
 
@@ -894,9 +894,8 @@ func backupResultLabel(result string) string {
 func (m *AlphaModel) historyView(c *ui.Context) {
 	theme := c.Theme()
 	m.LoadHistory(context.Background())
-	ui.Column(c).Fill().Gap(12).Padding(16, 20).Children(func() {
-		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "History").FontSize(20).Bold().Grow(1)
+	pageColumn(c).Children(func() {
+		pageHeader(c, "History", func() {
 			if ui.Button(c, "Refresh").Disabled(m.historyLoading || m.restoring).Clicked() {
 				m.historyLoaded = false
 				m.LoadHistory(context.Background())
@@ -909,7 +908,7 @@ func (m *AlphaModel) historyView(c *ui.Context) {
 		if m.restoreProblem != nil {
 			ui.Text(c, "Restore failed: "+m.restoreProblem.Message).TextColor(theme.TextMuted)
 			ui.Text(c, "The system hosts was not changed unless stated above. A safety backup is created before every restore; press Refresh and try again.").
-				FontSize(11).TextColor(theme.TextMuted)
+				FontSize(fontCaption).TextColor(theme.TextMuted)
 		}
 		if m.restoreInfo != "" {
 			ui.Text(c, m.restoreInfo).Bold()
@@ -917,7 +916,7 @@ func (m *AlphaModel) historyView(c *ui.Context) {
 
 		m.restoreConfirmDialog(c)
 
-		ui.Text(c, "Apply backups").FontSize(14).Bold()
+		ui.Text(c, "Apply backups").FontSize(fontSection).Bold()
 		if m.historyLoading && !m.historyLoaded {
 			ui.Text(c, "Loading…").TextColor(theme.TextMuted)
 		}
@@ -945,11 +944,11 @@ func (m *AlphaModel) historyRow(c *ui.Context, backup *app.ApplyBackupRef) {
 		ui.Text(c, backup.CreatedAt.Format("2006-01-02 15:04")).SingleLine()
 		ui.Text(c, historyProfileLabel(*backup)).SingleLine().Grow(1)
 		if backup.Kind == app.BackupKindSafety {
-			ui.Text(c, "Safety backup").FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, "Safety backup").FontSize(fontSecondary).TextColor(theme.TextMuted)
 		}
-		ui.Text(c, backupResultLabel(backup.Result)).FontSize(12).TextColor(theme.TextMuted)
+		ui.Text(c, backupResultLabel(backup.Result)).FontSize(fontSecondary).TextColor(theme.TextMuted)
 		if !backup.Available {
-			ui.Text(c, "backup file missing").FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, "backup file missing").FontSize(fontSecondary).TextColor(theme.TextMuted)
 			return
 		}
 		if ui.Button(c, "Restore…").Disabled(m.restoring).Clicked() {
@@ -1068,9 +1067,8 @@ func (m *AlphaModel) presentSystemHosts() {
 func (m *AlphaModel) systemHostsView(c *ui.Context) {
 	theme := c.Theme()
 	m.LoadSystemHosts(context.Background())
-	ui.Column(c).Fill().Gap(12).Padding(16, 20).Children(func() {
-		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "System Hosts · read only").FontSize(20).Bold().Grow(1)
+	pageColumn(c).Children(func() {
+		pageHeader(c, "System Hosts · read only", func() {
 			if ui.Button(c, "Refresh").Disabled(m.systemHostsLoading).Clicked() {
 				m.RefreshSystemHosts()
 			}
@@ -1088,7 +1086,7 @@ func (m *AlphaModel) systemHostsView(c *ui.Context) {
 			ui.Text(c, "Cannot read the system hosts file: "+m.systemHostsErr.Error()).TextColor(theme.TextMuted)
 			if !m.systemHostsReadAt.IsZero() {
 				ui.Text(c, "Last successful read: "+m.systemHostsReadAt.Format("2006-01-02 15:04")).
-					FontSize(12).TextColor(theme.TextMuted)
+					FontSize(fontSecondary).TextColor(theme.TextMuted)
 			}
 			return
 		}
@@ -1097,16 +1095,16 @@ func (m *AlphaModel) systemHostsView(c *ui.Context) {
 		}
 		if blockLine := managedBlockBounds(m.systemHosts); blockLine >= 0 {
 			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, fmt.Sprintf("The part mHost wrote starts at line %d", blockLine+1)).FontSize(12).TextColor(theme.TextMuted)
+				ui.Text(c, fmt.Sprintf("The part mHost wrote starts at line %d", blockLine+1)).FontSize(fontSecondary).TextColor(theme.TextMuted)
 				if ui.Button(c, "Jump to the mHost section").Clicked() {
 					m.systemHostsViewerState().GoTo(editor.Pos{Line: blockLine})
 				}
 			})
 		} else {
-			ui.Text(c, "mHost has not written to the system hosts file yet.").FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, "mHost has not written to the system hosts file yet.").FontSize(fontSecondary).TextColor(theme.TextMuted)
 		}
 		if m.systemHostsLoading {
-			ui.Text(c, "Refreshing…").FontSize(12).TextColor(theme.TextMuted)
+			ui.Text(c, "Refreshing…").FontSize(fontSecondary).TextColor(theme.TextMuted)
 		}
 		editor.View(c, m.systemHostsViewerState()).Grow(1).FillWidth()
 	})
@@ -1153,12 +1151,12 @@ func (m *AlphaModel) dataView(c *ui.Context) {
 	theme := c.Theme()
 	m.LoadBackupCount(context.Background())
 	ui.Column(c).Gap(12).Padding(16, 20).Children(func() {
-		ui.Text(c, "Data").FontSize(20).Bold()
+		pageHeader(c, "Data", nil)
 		if m.Boot != nil {
 			m.dataPathRow(c, "Data directory", m.Boot.DataDir, true)
 			m.dataPathRow(c, "System hosts", m.Boot.HostsPath, false)
 			// #66：数据目录是本应用独占的，不再与源项目 mHost 共用。
-			ui.Text(c, "This app owns its data directory; the original mHost app keeps using its own.").FontSize(11).TextColor(theme.TextMuted)
+			ui.Text(c, "This app owns its data directory; the original mHost app keeps using its own.").FontSize(fontCaption).TextColor(theme.TextMuted)
 		}
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 			// 失败不把旧计数伪装成最新：计数不可用时不再展示数字。
@@ -1170,7 +1168,7 @@ func (m *AlphaModel) dataView(c *ui.Context) {
 			}
 			ui.Text(c, label).SingleLine().Grow(1)
 			if m.backupCountErr != nil {
-				ui.Text(c, "count unavailable: "+m.backupCountErr.Error()).FontSize(12).TextColor(theme.TextMuted)
+				ui.Text(c, "count unavailable: "+m.backupCountErr.Error()).FontSize(fontSecondary).TextColor(theme.TextMuted)
 			}
 			if ui.Button(c, "Refresh").Disabled(m.backupCountLoading).Clicked() {
 				m.backupCountLoaded = false
