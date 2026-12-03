@@ -178,7 +178,11 @@ func (s *Service) CreateWorkspace(ctx context.Context, sourceID, destinationRoot
 	if _, err := s.store.Scan(source.workspace.Root); err != nil {
 		return app.Workspace{}, s.mapScanError("create workspace", source.workspace.Root, err)
 	}
-	if err := s.store.CopyTree(source.workspace.Root, destination); err != nil {
+	// 只搬本应用认识的条目：备份目录（backups/、apply-backups/）留在原地。
+	// 它们的索引格式与来源应用不一定一致，搬进工作副本会让后续写入解码
+	// 失败（ImportEntries 的注释写着这条规矩，导入路径一直守着，创建
+	// 工作副本这条路径以前用的是 CopyTree，整棵树全搬）。
+	if err := s.store.CopyEntries(source.workspace.Root, destination, ImportEntries); err != nil {
 		kind := app.ErrorInvalidPath
 		if !IsNotExist(err) && !strings.Contains(err.Error(), "not empty") && !strings.Contains(err.Error(), "not a directory") {
 			kind = app.ErrorWrite
