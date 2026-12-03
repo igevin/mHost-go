@@ -738,8 +738,11 @@ func (m *HostsWorkbenchModel) receiptArea(c *ui.Context) {
 		return
 	}
 	theme := c.Theme()
-	ui.Column(c).Gap(4).Padding(8).BorderWidth(1, 0, 0, 0).BorderColor(theme.Border).Children(func() {
+	// 回执是“刚才那次写入的结果”，用卡片与编辑器分区：它是结果反馈，
+	// 不是编辑区的一部分。
+	card(c).Children(func() {
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Icon(c, statusDotIcon).FontSize(10).TextColor(receiptColor(receipt, theme))
 			ui.Text(c, applyReceiptSummary(*receipt)).Bold().Grow(1)
 			if receipt.RollbackRef != nil && ui.Button(c, "Undo This Apply").Disabled(m.busy()).Clicked() {
 				m.Rollback(receipt.RollbackRef.ID)
@@ -751,6 +754,24 @@ func (m *HostsWorkbenchModel) receiptArea(c *ui.Context) {
 			}
 		})
 	})
+}
+
+// receiptColor 给回执一个结果色：失败红、成功绿、其余灰。
+//
+// 摘要文字已经说了结果，颜色只是让人不读字也能分个大概 —— 成功与失败
+// 不能只靠颜色区分，所以文字仍然是主表达。
+func receiptColor(receipt *app.ApplyReceipt, theme *ui.Theme) ui.Color {
+	for _, result := range receipt.Results {
+		if result.Status == app.WriteFailed {
+			return theme.Danger
+		}
+	}
+	for _, result := range receipt.Results {
+		if result.ReadbackVerified {
+			return theme.Success
+		}
+	}
+	return theme.TextMuted
 }
 
 func receiptResultText(result app.ApplyResult) string {

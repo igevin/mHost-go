@@ -144,6 +144,25 @@ func TestAppLevelEntryReachesDataAndAbout(t *testing.T) {
 	}
 }
 
+// TestDNSPlaceholderHasNoAlphaWording DNS 运行时装不进来的构建会渲染
+// 占位页：那里的文案也是产品文案，不能带 Alpha / Phase / Demo。
+func TestDNSPlaceholderHasNoAlphaWording(t *testing.T) {
+	svc, _ := newRealHostsService(t, "127.0.0.1 a.com\n")
+	model := NewAlphaModel(&alphaboot.Result{Service: svc}, nil)
+	model.Async = func(fn func()) { fn() }
+	model.Dispatch = func(fn func()) { fn() }
+	model.SelectedNav = navDNS
+	tester := ui.NewTester(model.View, 1120, 760)
+	tester.Frame()
+	for _, text := range tester.Texts() {
+		for _, word := range []string{"Alpha", "Phase", "Demo"} {
+			if strings.Contains(text, word) {
+				t.Fatalf("the DNS placeholder shows the development wording %q: %q", word, text)
+			}
+		}
+	}
+}
+
 // TestAboutPanelShowsTheVersion 关于面板给出版本与签名说明。
 func TestAboutPanelShowsTheVersion(t *testing.T) {
 	model := newNavShell(t)

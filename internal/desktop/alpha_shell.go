@@ -337,10 +337,13 @@ func (m *AlphaModel) overlapDialog(c *ui.Context) {
 	}
 }
 
-// modeButton 是一个模式按钮：名字 + 状态灯。
+// modeButton 是一个模式按钮：图标 + 名字 + 状态灯。
+//
+// 图标给模式一个可记忆的形状（Hosts 是条目列表、DNS 是地球），状态灯
+// 放大到能一眼看清 —— 9pt 的小点在视网膜屏上几乎看不见。
 func (m *AlphaModel) modeButton(c *ui.Context, index int, label string, light lightState, theme *ui.Theme) {
 	selected := m.selectedMode() == index
-	item := ui.ButtonBase(c).Padding(6, 10).Radius(theme.Radius)
+	item := ui.ButtonBase(c).Padding(6, 12).Radius(theme.Radius)
 	if selected {
 		item.Background(theme.Accent.Alpha(0.16))
 	}
@@ -348,16 +351,31 @@ func (m *AlphaModel) modeButton(c *ui.Context, index int, label string, light li
 		m.SelectedNav = index
 	}
 	item.Children(func() {
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-			if light != lightNone {
-				ui.Icon(c, statusDotIcon).FontSize(9).TextColor(lightColor(light, theme))
+		ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
+			if icon := modeNavIcon(index); icon != nil {
+				ui.Icon(c, icon).FontSize(14).TextColor(theme.TextMuted)
 			}
 			text := ui.Text(c, label).FontSize(13)
 			if selected {
 				text.Bold()
 			}
+			if light != lightNone {
+				ui.Icon(c, statusDotIcon).FontSize(12).TextColor(lightColor(light, theme))
+			}
 		})
 	})
+}
+
+// modeNavIcon 返回模式的导航图标。
+func modeNavIcon(index int) *ui.SVG {
+	switch index {
+	case navHosts:
+		return hostsNavIcon
+	case navDNS:
+		return dnsNavIcon
+	default:
+		return nil
+	}
 }
 
 // hostsLight 是 Hosts 模式的状态灯。
@@ -652,35 +670,39 @@ func (m *AlphaModel) notificationSlot(c *ui.Context) {
 	case SeverityWarning:
 		color = theme.Warning
 	}
-	ui.Column(c).Gap(4).Padding(8, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
-		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, top.Severity.Label()).Bold().FontSize(12).TextColor(color)
-			if scope := notificationScopeLabel(top); scope != "" {
-				ui.Badge(c, scope)
-			}
-			ui.Text(c, top.Message).Grow(1).MinWidth(0)
-			if top.Retryable && top.Retry != nil && ui.Button(c, "Retry").Clicked() {
-				top.Retry()
-			}
-			if top.Detail != "" && ui.Button(c, "Copy Details").Clicked() {
-				mygo.Clipboard.WriteText(top.Detail)
-			}
-			if top.Dismiss != nil && ui.Button(c, "Dismiss").Clicked() {
-				top.Dismiss()
-			}
-		})
-		if top.Detail != "" {
-			ui.Collapsible(c, "Details", &m.noticeDetailsOpen, func() {
-				ui.Text(c, top.Detail).FontSize(11).TextColor(theme.TextMuted)
-			})
-		}
-		if rest := otherNotifications(items, top); len(rest) > 0 {
-			ui.Collapsible(c, fmt.Sprintf("%d more", len(rest)), &m.moreNotificationsOpen, func() {
-				for _, line := range formatNotificationList(rest) {
-					ui.Text(c, line).FontSize(12).TextColor(theme.TextMuted)
+	// 通知是一张浮在内容上方的卡片：左边一条严重度色条 + 文字标签，
+	// 严重度不只靠颜色表达。
+	ui.Column(c).FillWidth().Padding(8, 20, 4, 20).Children(func() {
+		card(c).BorderWidth(0, 0, 0, 3).BorderColor(color).Children(func() {
+			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, top.Severity.Label()).Bold().FontSize(12).TextColor(color)
+				if scope := notificationScopeLabel(top); scope != "" {
+					ui.Badge(c, scope)
+				}
+				ui.Text(c, top.Message).Grow(1).MinWidth(0)
+				if top.Retryable && top.Retry != nil && ui.Button(c, "Retry").Clicked() {
+					top.Retry()
+				}
+				if top.Detail != "" && ui.Button(c, "Copy Details").Clicked() {
+					mygo.Clipboard.WriteText(top.Detail)
+				}
+				if top.Dismiss != nil && ui.Button(c, "Dismiss").Clicked() {
+					top.Dismiss()
 				}
 			})
-		}
+			if top.Detail != "" {
+				ui.Collapsible(c, "Details", &m.noticeDetailsOpen, func() {
+					ui.Text(c, top.Detail).FontSize(11).TextColor(theme.TextMuted)
+				})
+			}
+			if rest := otherNotifications(items, top); len(rest) > 0 {
+				ui.Collapsible(c, fmt.Sprintf("%d more", len(rest)), &m.moreNotificationsOpen, func() {
+					for _, line := range formatNotificationList(rest) {
+						ui.Text(c, line).FontSize(12).TextColor(theme.TextMuted)
+					}
+				})
+			}
+		})
 	})
 }
 
@@ -754,13 +776,13 @@ func receiptSummaryLine(receipt app.WriteReceipt) string {
 	return fmt.Sprintf("Migration receipt · %d written · %d skipped · %d failed", written, skipped, failed)
 }
 
-// comingSoonView 保留给真正未开放的入口（DNS/AdBlock 在 Alpha 全程隐藏）。
+// comingSoonView 是某个模式在此构建不可用时的占位页。
 func (m *AlphaModel) comingSoonView(c *ui.Context, name string) {
 	theme := c.Theme()
 	ui.Column(c).Fill().Center().Gap(8).Padding(32).Children(func() {
 		ui.Text(c, name).FontSize(22).Bold()
-		ui.Text(c, "This page ships in a later Alpha slice.").TextColor(theme.TextMuted)
-		ui.Text(c, "DNS and AdBlock stay hidden in the Hosts-only Alpha.").FontSize(12).TextColor(theme.TextMuted)
+		ui.Text(c, "This mode is not available in this build.").TextColor(theme.TextMuted)
+		ui.Text(c, "Hosts mode works as usual.").FontSize(12).TextColor(theme.TextMuted)
 	})
 }
 
