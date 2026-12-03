@@ -100,10 +100,11 @@ func (h *dnsHarness) waitFor(condition func() bool) {
 func TestDNSStatusCardShowsTheRunningState(t *testing.T) {
 	runtime := newFakeDNSRuntime()
 	runtime.status = dnsruntime.Status{
-		Running:       true,
-		ProxyAlive:    true,
-		SystemServers: []string{"127.0.0.1"},
-		LocalServers:  []string{"127.0.0.1"},
+		Running:         true,
+		ProxyAlive:      true,
+		SystemServers:   []string{"127.0.0.1"},
+		LocalServers:    []string{"127.0.0.1"},
+		UpstreamServers: []string{"9.9.9.9"},
 	}
 	harness := newDNSWorkbenchWithRuntime(runtime)
 	model := harness.model
@@ -146,11 +147,12 @@ func TestDNSStatusCardWarnsWhenTheSystemDNSChanged(t *testing.T) {
 func TestDNSStatusCardMentionsEncryptedDNS(t *testing.T) {
 	runtime := newFakeDNSRuntime()
 	runtime.status = dnsruntime.Status{
-		Running:       true,
-		ProxyAlive:    true,
-		SystemServers: []string{"127.0.0.1"},
-		LocalServers:  []string{"127.0.0.1"},
-		Encrypted:     dnslifecycle.EncryptedDNSState{Enabled: true},
+		Running:         true,
+		ProxyAlive:      true,
+		SystemServers:   []string{"127.0.0.1"},
+		LocalServers:    []string{"127.0.0.1"},
+		UpstreamServers: []string{"9.9.9.9"},
+		Encrypted:       dnslifecycle.EncryptedDNSState{Enabled: true},
 	}
 	harness := newDNSWorkbenchWithRuntime(runtime)
 	model := harness.model
@@ -187,10 +189,11 @@ func TestDNSTurnOnStartsTheRuntime(t *testing.T) {
 func TestDNSTurnOffStopsTheRuntime(t *testing.T) {
 	runtime := newFakeDNSRuntime()
 	runtime.status = dnsruntime.Status{
-		Running:       true,
-		ProxyAlive:    true,
-		SystemServers: []string{"127.0.0.1"},
-		LocalServers:  []string{"127.0.0.1"},
+		Running:         true,
+		ProxyAlive:      true,
+		SystemServers:   []string{"127.0.0.1"},
+		LocalServers:    []string{"127.0.0.1"},
+		UpstreamServers: []string{"9.9.9.9"},
 	}
 	harness := newDNSWorkbenchWithRuntime(runtime)
 	model := harness.model
@@ -287,5 +290,58 @@ func TestDNSTurnOnRestartsTheRunningSession(t *testing.T) {
 	}
 	if !runtime.started {
 		t.Fatal("the session was not restarted")
+	}
+}
+
+// 上游为空时状态卡不能说“运行中”。
+//
+// 上游空 = 规则之外的域名全部 SERVFAIL。用户看到“运行中”会以为整个
+// 网络都正常，直到别的网站打不开才发现问题。
+func TestDNSStatusCardWarnsWhenThereIsNoUpstream(t *testing.T) {
+	runtime := newFakeDNSRuntime()
+	runtime.status = dnsruntime.Status{
+		Running:       true,
+		ProxyAlive:    true,
+		SystemServers: []string{"127.0.0.1"},
+		LocalServers:  []string{"127.0.0.1"},
+		UpstreamError: "no upstream DNS server is available",
+	}
+	harness := newDNSWorkbenchWithRuntime(runtime)
+	model := harness.model
+	model.RefreshStatus()
+	harness.waitFor(func() bool { return model.Verdict.State == dnsstatus.StateNoUpstream })
+
+	tester := ui.NewTester(model.View, 1100, 700)
+	tester.Frame()
+	if tester.HasText("DNS mode is running") {
+		t.Fatalf("the running state must not be shown without an upstream: %q", tester.Texts())
+	}
+	if !tester.HasText("No upstream DNS is available") {
+		t.Fatalf("the missing upstream is not shown: %q", tester.Texts())
+	}
+	if !tester.HasText("no upstream DNS server is available") {
+		t.Fatalf("the upstream error is not shown: %q", tester.Texts())
+	}
+}
+
+// 上游地址要显示出来：用户要能确认转发去了哪里。
+func TestDNSStatusCardShowsTheUpstream(t *testing.T) {
+	runtime := newFakeDNSRuntime()
+	runtime.status = dnsruntime.Status{
+		Running:         true,
+		ProxyAlive:      true,
+		SystemServers:   []string{"127.0.0.1"},
+		LocalServers:    []string{"127.0.0.1"},
+		UpstreamServers: []string{"9.9.9.9", "1.1.1.1"},
+	}
+	harness := newDNSWorkbenchWithRuntime(runtime)
+	model := harness.model
+	model.RefreshStatus()
+	harness.waitFor(func() bool { return model.Verdict.State == dnsstatus.StateRunning })
+
+	tester := ui.NewTester(model.View, 1100, 700)
+	tester.Frame()
+	if !tester.HasText("Upstream DNS: 9.9.9.9, 1.1.1.1") {
+		t.Fatalf("the upstream is not shown: %q", tester.Texts())
 	}
 }

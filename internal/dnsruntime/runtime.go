@@ -84,6 +84,11 @@ type Runtime struct {
 	// manualRecovery 表示上一次恢复失败、需要用户手工把系统 DNS 改回
 	// 去。界面要把它显示出来：那种情况下用户可能已经上不了网。
 	manualRecovery atomic.Bool
+	// upstreamError 记录上游不可用的原因。
+	//
+	// 上游为空时，未命中规则的域名全部 SERVFAIL，用户等于半个断网。
+	// 这个原因必须能被界面看到，不能只躺在日志里。
+	upstreamError atomic.Value
 
 	shutdownOnce sync.Once
 	shutdownErr  error
@@ -157,11 +162,31 @@ func (r *Runtime) Start(ctx context.Context) error {
 
 	// 接管之后系统 DNS 指向 127.0.0.1，那时读到的上游就是自己。先把
 	// 接管前的原始 DNS 交给上游来源，让它兜底。
-	r.captureUpstreamFallback(ctx)
+	//
+	// 读不到原始 DNS 就不能继续：接管前的状态是恢复系统 DNS 的唯一
+	// 依据，也是上游兜底的来源。静默跳过的话，要么接管了却回不去，
+	// 要么上游凭空消失。
+	if err := r.captureUpstreamFallback(ctx); err != nil {
+		_ = r.Stop(ctx)
+		return fmt.Errorf("read the system DNS before taking it over: %w", err)
+	}
 
 	if err := r.RefreshUpstream(ctx); err != nil {
 		_ = r.Stop(ctx)
 		return fmt.Errorf("refresh DNS upstream: %w", err)
+	}
+
+	// 安全闸：没有上游就不接管系统 DNS。
+	//
+	// 上游为空时，命中规则的域名照常解析，但其余所有域名都会得到
+	// SERVFAIL —— 而系统 DNS 已经指向 127.0.0.1，用户等于断网。这个
+	// 状态必须拦在接管之前：探测失败一次不能等于把用户的网络打死。
+	if len(r.UpstreamServers()) == 0 {
+		_ = r.Stop(ctx)
+		return fmt.Errorf(
+			"no upstream DNS server is available: DNS mode cannot take over the system DNS without one, " +
+				"because the domains outside your DNS profiles would stop resolving",
+		)
 	}
 
 	if err := r.manager.Start(ctx); err != nil {
@@ -281,6 +306,14 @@ type Status struct {
 	// ManualRecovery 表示上一次恢复失败，系统 DNS 可能还指着 127.0.0.1，
 	// 需要用户手工改回去。
 	ManualRecovery bool
+	// UpstreamServers 是本地 DNS server 当前使用的上游服务器。
+	//
+	// 上游为空 = 没有地方转发未命中规则的域名：规则里的域名照常解析，
+	// 其他域名全部 SERVFAIL。界面必须把它显示出来，不能只显示
+	// “运行中”。
+	UpstreamServers []string
+	// UpstreamError 是上游不可用的原因（读不到上游、地址非法等）。
+	UpstreamError string
 }
 
 // Running 报告本地 DNS server 是否在跑（DNS 模式是否开着）。
@@ -367,6 +400,10 @@ func (r *Runtime) Status(ctx context.Context) (Status, error) {
 	if encrypted, err := r.EncryptedDNS(ctx); err == nil {
 		status.Encrypted = encrypted
 	}
+	status.UpstreamServers = r.UpstreamServers()
+	if message, ok := r.upstreamError.Load().(string); ok {
+		status.UpstreamError = message
+	}
 	return status, nil
 }
 
@@ -384,19 +421,23 @@ func (r *Runtime) EncryptedDNS(ctx context.Context) (dnslifecycle.EncryptedDNSSt
 //
 // dhcp 表示接管前没有手动 DNS：那种情况下上游要跟着当前网络走，用
 // ipconfig 读 DHCP 下发的地址，而不是用接管前那一版（切网络后就过期了）。
-func (r *Runtime) captureUpstreamFallback(ctx context.Context) {
+func (r *Runtime) captureUpstreamFallback(ctx context.Context) error {
 	setter, ok := r.options.UpstreamSource.(dnsupstream.FallbackSource)
 	if !ok {
-		return
+		return fmt.Errorf("the DNS upstream source cannot take over the original DNS")
 	}
 	original, err := r.options.SystemDNS.Capture(ctx)
 	if err != nil {
-		return
+		return err
 	}
 	setter.SetFallback(original.Servers, original.Kind == dnslifecycle.KindDHCPEmpty)
+	return nil
 }
 
 // setUpstream 把新的上游接给本地 DNS server。
+//
+// 换失败时保留旧上游，但错误要记下来并在状态里报出去：静默失败的话，
+// 引擎会拿着空上游回答所有查询，用户看到的是“所有域名都解析不了”。
 func (r *Runtime) setUpstream(servers []string) {
 	r.mu.Lock()
 	server := r.server
@@ -404,5 +445,32 @@ func (r *Runtime) setUpstream(servers []string) {
 	if server == nil {
 		return
 	}
-	server.SetUpstreamServers(servers)
+	if err := server.SetUpstreamServers(servers); err != nil {
+		r.setUpstreamError(err)
+		r.manager.ReportError(&UpstreamError{Err: err})
+		return
+	}
+	r.setUpstreamError(nil)
 }
+
+// setUpstreamError 记录（或清掉）上游不可用的原因。
+func (r *Runtime) setUpstreamError(err error) {
+	if err == nil {
+		r.upstreamError.Store("")
+		return
+	}
+	r.upstreamError.Store(err.Error())
+}
+
+// UpstreamError 是上游不可用这类问题的类型。
+//
+// 界面靠它区分「proxy 猝死」和「没有上游」：两者的用户动作不一样。
+type UpstreamError struct {
+	Err error
+}
+
+func (e *UpstreamError) Error() string {
+	return "no usable DNS upstream: " + e.Err.Error()
+}
+
+func (e *UpstreamError) Unwrap() error { return e.Err }

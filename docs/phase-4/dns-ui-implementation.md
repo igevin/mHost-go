@@ -163,3 +163,28 @@ DNS 应答有三层缓存，规则变化时每一层都要照顾到：
 本来就是 root 且在运行，应用只写一个 `proxy.flush` 信号文件，proxy 每
 100ms 检查一次，看到就删掉并执行那两条命令。刷新失败只记日志、通过
 `Runtime.Errors()` 上报，不影响规则重载本身，proxy 也不会因此退出。
+
+## 上游可见性与安全闸
+
+DNS 模式是**补充**：命中规则的域名按规则应答，其余域名转发给原来的
+上游 DNS。上游一旦拿不到，规则之外的域名会全部 SERVFAIL —— 用户的
+网络等于半个断网。
+
+因此有两条硬规则：
+
+1. **没有上游就不接管系统 DNS**（`Runtime.Start` 的安全闸）：
+   `manager.Start`（接管）之前先校验上游列表非空，为空就失败并说人话，
+   **不接管**。失败路径不留任何系统副作用（不写恢复记录、不起 proxy）。
+2. **上游异常必须看得见**：
+   - `Server.SetUpstreamServers` 返回错误，不再静默吞掉（旧上游保留，
+     但错误报出来）；
+   - `Runtime.Status` 带上 `UpstreamServers` 与 `UpstreamError`；
+   - 状态判定新增 `no_upstream` 状态：**上游为空时不说“运行中”**，
+     改成「No upstream DNS is available」；
+   - 状态卡显示当前上游地址，异常时另起一行显示原因。
+
+界面上的用户动作也不同：`no_upstream` 给的是 Turn Off / Restore
+System DNS（去查网络设置），不是重开 DNS 模式。
+
+> 上游探测本身不够准的问题（VPN / 热点 / 企业网下读不到 DHCP DNS、
+> Tier 分层、公共兜底）见 #88。

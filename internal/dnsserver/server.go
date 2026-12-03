@@ -89,7 +89,11 @@ func (s *Server) Addr() string {
 //
 // 上游不能是本机地址：系统 DNS 已经被切到 127.0.0.1，再把上游指向本机
 // 就是自己问自己。带端口的地址按原样使用。
-func (s *Server) SetUpstreamServers(servers []string) {
+//
+// 换不成功时**保留原来的上游**（总比没有上游强），但错误必须返回给
+// 调用方：静默吞掉的话，引擎会拿着一个空上游回答所有查询，用户看到
+// 的是“所有域名都解析不了”，而应用什么都不说。
+func (s *Server) SetUpstreamServers(servers []string) error {
 	addresses := make([]string, 0, len(servers))
 	for _, server := range servers {
 		if _, _, err := net.SplitHostPort(server); err != nil {
@@ -99,13 +103,13 @@ func (s *Server) SetUpstreamServers(servers []string) {
 	}
 	upstream, err := NewUDPUpstream(addresses, 0, false)
 	if err != nil {
-		// 上游配不成就保留原来的：总比没有上游强。
-		return
+		return fmt.Errorf("set the DNS upstream: %w", err)
 	}
 	s.mu.Lock()
 	s.upstream = upstream
 	s.mu.Unlock()
 	s.engine.SetUpstream(upstream)
+	return nil
 }
 
 // UpstreamServers 返回当前上游的地址列表。
