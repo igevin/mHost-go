@@ -509,3 +509,65 @@ func TestRuntimeReportsManualRecovery(t *testing.T) {
 		t.Fatal("the manual recovery flag was not set")
 	}
 }
+
+// flushStubProcess 记录系统缓存刷新次数的测试 proxy。
+type flushStubProcess struct {
+	*stubProcess
+	flushes int
+}
+
+func (p *flushStubProcess) FlushSystemCache(context.Context) error {
+	p.flushes++
+	return nil
+}
+
+type flushStubLauncher struct {
+	*stubLauncher
+	process *flushStubProcess
+}
+
+func (l *flushStubLauncher) Start(context.Context) (dnslifecycle.ProxyProcess, error) {
+	l.stubLauncher.starts++
+	l.process = &flushStubProcess{stubProcess: &stubProcess{wait: make(chan error, 1)}}
+	return l.process, nil
+}
+
+func TestRuntimeSetRulesFlushesTheSystemCacheOnAVersionChange(t *testing.T) {
+	// 真机回归：删掉规则后旧域名还能解析几十秒、加回来后因系统负缓存
+	// 仍不通；全新域名却总是立刻生效。应用内的缓存引擎会按规则版本
+	// 作废，但 mDNSResponder 的正/负缓存不会，所以规则变了必须刷系统
+	// 缓存（由 root proxy 执行，不弹授权框）。
+	upstream := &stubUpstreamSource{servers: []string{"1.1.1.1"}}
+	system := &stubSystemDNS{
+		capture: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}},
+		current: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}},
+	}
+	flushing := &flushStubLauncher{stubLauncher: &stubLauncher{}}
+	runtime, err := New(Options{
+		Store:          dnslifecycle.NewFileStore(t.TempDir()),
+		SystemDNS:      system,
+		Launcher:       flushing,
+		UpstreamSource: upstream,
+		LocalAddresses: func() ([]netip.Addr, error) { return nil, nil },
+		ServerListen:   "127.0.0.1:0",
+		Rules:          dnsrule.NewRuleSet("v1", nil),
+	})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Stop(context.Background()) })
+
+	rules := dnsrule.NewRuleSet("v2", nil)
+	runtime.SetRules(rules)
+	if flushing.process.flushes != 1 {
+		t.Fatalf("flushes after a version change = %d, want 1", flushing.process.flushes)
+	}
+	// 版本没变不刷：保存无关内容不该让用户系统缓存白清一次。
+	runtime.SetRules(dnsrule.NewRuleSet("v2", nil))
+	if flushing.process.flushes != 1 {
+		t.Fatalf("flushes without a version change = %d, want 1", flushing.process.flushes)
+	}
+}

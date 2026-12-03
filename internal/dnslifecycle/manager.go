@@ -124,6 +124,28 @@ func (m *Manager) Running() bool {
 	return m.process != nil
 }
 
+// FlushSystemCache 刷新系统 DNS 缓存（通过正在运行的 root proxy）。
+//
+// 规则变化后必须做这件事：应用内的缓存会随规则版本作废，但 macOS 的
+// mDNSResponder 还按 TTL 留着旧应答（包括“这个域名不存在”的否定应答），
+// 系统不来问，应用规则再新也没用。proxy 没在跑时没事可做。
+func (m *Manager) FlushSystemCache(ctx context.Context) error {
+	m.mu.Lock()
+	process := m.process
+	m.mu.Unlock()
+	if process == nil {
+		return nil
+	}
+	flusher, ok := process.(interface {
+		FlushSystemCache(context.Context) error
+	})
+	if !ok {
+		// 测试替身与不支持刷新的实现：没有系统缓存要管。
+		return nil
+	}
+	return flusher.FlushSystemCache(ctx)
+}
+
 // Start 接管系统 DNS：启动提权 proxy，把系统 DNS 切到 loopback。
 func (m *Manager) Start(ctx context.Context) error {
 	return m.start(ctx, false)
@@ -493,6 +515,10 @@ func (m *Manager) restorePendingWithPolicyLocked(ctx context.Context, clear bool
 type ActiveServiceProvider interface {
 	ActiveService(context.Context) (string, error)
 }
+
+// ReportError 把运行期错误报给监听方（界面）。非致命问题走这条路：
+// 例如系统 DNS 缓存刷新失败，不该让规则重载本身失败。
+func (m *Manager) ReportError(err error) { m.report(err) }
 
 func (m *Manager) report(err error) {
 	if err == nil {

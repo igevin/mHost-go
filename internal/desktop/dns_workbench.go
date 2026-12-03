@@ -574,6 +574,11 @@ func (m *DNSWorkbenchModel) ToggleProfileEnabled() {
 			m.Info = fmt.Sprintf("%q is now %s.", detail.Name, enabledLabel(detail.Enabled))
 			m.Phase = DNSPhaseIdle
 			m.finishOperation()
+			// 启停与保存一样改变规则集：立刻重载（并随之刷新系统 DNS
+			// 缓存），不要等文件监视器的轮询间隔。
+			if m.OnProfileSaved != nil {
+				m.OnProfileSaved()
+			}
 		})
 	})
 }

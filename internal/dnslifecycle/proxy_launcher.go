@@ -14,6 +14,7 @@ const (
 	proxyReadyFile    = "proxy.ready"
 	proxyPIDFile      = "proxy.pid"
 	proxyShutdownFile = "proxy.shutdown"
+	proxyFlushFile    = "proxy.flush"
 	proxyLogFile      = "proxy.log"
 )
 
@@ -68,6 +69,7 @@ func proxyCommand(proxyPath, runtimeDir string, proxyContext ProxyContext) strin
 		"-target", "127.0.0.1:1053",
 		"-ready-file", filepath.Join(runtimeDir, proxyReadyFile),
 		"-shutdown-file", filepath.Join(runtimeDir, proxyShutdownFile),
+		"-flush-file", filepath.Join(runtimeDir, proxyFlushFile),
 	}
 	if proxyContext.OwnerPID > 0 && proxyContext.RecoveryFile != "" {
 		// 主人没了就让 proxy 自己恢复系统 DNS：应用被 kill -9、崩溃或登出

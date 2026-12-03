@@ -302,14 +302,29 @@ func (r *Runtime) Rules() *dnsrule.RuleSet {
 // 规则版本变了，引擎会把缓存整块作废 —— 规则优先于缓存。
 func (r *Runtime) SetRules(rules *dnsrule.RuleSet) {
 	r.mu.Lock()
+	previous := r.rules
 	r.rules = rules
 	server := r.server
 	r.mu.Unlock()
 	if server == nil {
-		// server 还没起：规则存着，下次 Start 用它。
+		// server 还没起：规则存着，下次 Start 用它。系统 DNS 没指向
+		// 本应用，也没有系统缓存要刷。
 		return
 	}
 	server.Engine().SetRules(rules)
+	if previous != nil && rules != nil && previous.Version == rules.Version {
+		return
+	}
+	// 应用内的缓存引擎已经按规则版本作废了，但 macOS 的系统 DNS 缓存
+	// （mDNSResponder）还按 TTL 留着旧应答 —— 包括“域名不存在”的否定
+	// 应答。真机现象：删掉规则后旧域名还能解析几十秒，加回来后因为
+	// 系统负缓存仍不通；全新域名没有缓存所以总是立刻生效。
+	// 系统不来问，应用规则再新也没用，所以规则变了就刷系统缓存。
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := r.manager.FlushSystemCache(ctx); err != nil {
+		r.manager.ReportError(fmt.Errorf("flush system DNS cache after a rule change: %w", err))
+	}
 }
 
 // Status 采集运行时的状态。
