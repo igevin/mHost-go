@@ -58,6 +58,67 @@ func cardBackground(theme *ui.Theme) ui.Color {
 	return ui.Hex("#ffffff")
 }
 
+// selectedBackground 是列表/导航选中项的底色：品牌蓝的固定透明度衍生。
+//
+// 选中态背景说明的是“正在看这个”，不是“正在生效”——生效与否有状态灯
+// 和文字表达。
+func selectedBackground(theme *ui.Theme) ui.Color {
+	return theme.Accent.Alpha(0.16)
+}
+
+// 字号阶梯（#113）。
+//
+// 七级阶梯覆盖产品界面的全部文字：新页面从这里挑，不再写字面量。
+// 层级靠阶梯表达，相邻两级只差 1–2pt 是有意的 —— 差距过大界面会显得
+// 吵。
+const (
+	// fontCaption 是辅助说明：路径、时间戳、补充解释。
+	fontCaption = 11
+	// fontSecondary 是次要信息：状态说明、列表次要列。
+	fontSecondary = 12
+	// fontBody 是正文：导航标签、表单文字。
+	fontBody = 13
+	// fontSection 是区块标题：页面内一个小节的抬头。
+	fontSection = 14
+	// fontCardTitle 是卡片/面板标题。
+	fontCardTitle = 16
+	// fontTitle 是对话框标题与状态卡 hero。
+	fontTitle = 18
+	// fontPageTitle 是页面标题。
+	fontPageTitle = 20
+)
+
+// 图标尺寸阶梯（#113）。
+const (
+	// iconMark 是行内状态标记：侧栏生效圆点、未保存菱形、回执色点。
+	iconMark = 10
+	// iconStatus 是导航状态灯。
+	iconStatus = 12
+	// iconLarge 是导航模式图标与状态卡 hero 的状态灯。
+	iconLarge = 14
+)
+
+// statusDot 画一个状态圆点：导航状态灯、状态卡 hero、回执共用。
+func statusDot(c *ui.Context, color ui.Color, size float32) {
+	ui.Icon(c, statusDotIcon).FontSize(size).TextColor(color)
+}
+
+// pageColumn 是辅助页（History / System Hosts / Data）的页面容器：
+// 统一的内边距与区间距。
+func pageColumn(c *ui.Context) ui.Element {
+	return ui.Column(c).Fill().Gap(12).Padding(16, 20)
+}
+
+// pageHeader 是辅助页的标题栏：页面标题 + 右侧动作区。
+func pageHeader(c *ui.Context, title string, actions func()) {
+	ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, title).FontSize(fontPageTitle).Bold().Grow(1)
+		if actions != nil {
+			actions()
+		}
+	})
+}
+
 // card 是一块卡片容器：分区背景 + 圆角 + 细边。状态卡、回执、通知都
 // 用它，别让每个页面各画各的“卡片”。
 func card(c *ui.Context) ui.Element {

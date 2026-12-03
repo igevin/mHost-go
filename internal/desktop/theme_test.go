@@ -1,6 +1,11 @@
 package desktop
 
 import (
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -66,6 +71,88 @@ func TestMhostThemeKeepsControlsDistinctFromCards(t *testing.T) {
 		}
 		if theme.Surface == theme.Background {
 			t.Fatalf("dark=%v: controls blend into the window background", dark)
+		}
+	}
+}
+
+// TestFontLadderIsOrdered 字号阶梯必须单调：阶梯的意义就是层级，大小
+// 关系乱了层级就垮了。
+func TestFontLadderIsOrdered(t *testing.T) {
+	ladder := []struct {
+		name string
+		size float32
+	}{
+		{"fontCaption", fontCaption},
+		{"fontSecondary", fontSecondary},
+		{"fontBody", fontBody},
+		{"fontSection", fontSection},
+		{"fontCardTitle", fontCardTitle},
+		{"fontTitle", fontTitle},
+		{"fontPageTitle", fontPageTitle},
+	}
+	for i := 1; i < len(ladder); i++ {
+		if ladder[i].size <= ladder[i-1].size {
+			t.Fatalf("%s (%v) is not larger than %s (%v)", ladder[i].name, ladder[i].size, ladder[i-1].name, ladder[i-1].size)
+		}
+	}
+}
+
+// TestSelectedBackgroundIsAccentTint 选中底色是品牌蓝的固定透明度
+// 衍生：它必须是 Accent 的衍生色，而不是又一个随手挑的灰。
+func TestSelectedBackgroundIsAccentTint(t *testing.T) {
+	for _, dark := range []bool{false, true} {
+		theme := mhostTheme(dark)
+		got := selectedBackground(theme)
+		if got == ui.Transparent {
+			t.Fatalf("dark=%v: the selected background is transparent", dark)
+		}
+		if got != theme.Accent.Alpha(0.16) {
+			t.Fatalf("dark=%v: the selected background %v is not the accent tint %v", dark, got, theme.Accent.Alpha(0.16))
+		}
+	}
+}
+
+// TestProductViewsUseStyleTokens 产品视图里不允许再出现字号与选中底色
+// 的字面量：token 的意义就是收口，漏一个口子就会慢慢烂回去。
+//
+// 开发 Workbench（model.go、workbench_view.go）不是产品界面，不在约束
+// 范围；token 定义本身（theme.go）当然豁免。
+func TestProductViewsUseStyleTokens(t *testing.T) {
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("cannot locate the package directory")
+	}
+	dir := filepath.Dir(thisFile)
+	productViews := []string{
+		"alpha_shell.go",
+		"dns_workbench_view.go",
+		"hosts_workbench_view.go",
+		"startup_error.go",
+		"notification.go",
+		"notification_pages.go",
+		"navigation.go",
+	}
+	forbidden := []struct {
+		pattern *regexp.Regexp
+		instead string
+	}{
+		{regexp.MustCompile(`FontSize\(\d`), "the font ladder constants (fontCaption … fontPageTitle)"},
+		{regexp.MustCompile(`Accent\.Alpha\(`), "selectedBackground(theme)"},
+	}
+	for _, name := range productViews {
+		source, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		for i, line := range strings.Split(string(source), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "//") {
+				continue
+			}
+			for _, rule := range forbidden {
+				if rule.pattern.MatchString(line) {
+					t.Errorf("%s:%d uses a style literal, use %s instead: %s", name, i+1, rule.instead, strings.TrimSpace(line))
+				}
+			}
 		}
 	}
 }
