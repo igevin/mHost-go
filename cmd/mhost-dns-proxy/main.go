@@ -19,7 +19,11 @@ import (
 //
 // 失败只记日志：这次没刷成最多是旧结果多留一会儿，不能让 proxy 因此
 // 退出（它还扛着 53 端口的转发）。
-func handleFlushSignal(path string) {
+//
+// service 是被接管的网络服务名：刷新要确认接管还在（mDNSResponder 被
+// HUP 之后可能改用 /etc/resolv.conf 的地址，把接管悄悄撤销），不在就
+// 写回去 —— proxy 是 root，写回去不用弹授权框。
+func handleFlushSignal(path string, service string) {
 	if path == "" {
 		return
 	}
@@ -31,7 +35,7 @@ func handleFlushSignal(path string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := dnslifecycle.FlushSystemDNSCache(ctx); err != nil {
+	if err := dnslifecycle.FlushSystemDNSCache(ctx, service); err != nil {
 		fmt.Fprintf(os.Stderr, "flush system DNS cache: %v\n", err)
 	}
 }
@@ -77,6 +81,14 @@ func main() {
 	}()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	// 被接管的网络服务名：刷新缓存时要确认接管还在，必要时写回去。
+	dnsService := ""
+	if *recoveryFile != "" {
+		if original, err := dnsguardian.LoadOriginal(*recoveryFile); err == nil {
+			dnsService = original.Service
+		}
+	}
 
 	// 主人（应用进程）没了就把系统 DNS 恢复回去，然后自己退出。
 	//
@@ -140,7 +152,7 @@ func main() {
 		case <-ticker.C:
 			// 规则变了要刷系统 DNS 缓存：应用是普通用户，清不动
 			// mDNSResponder；proxy 是 root，代跑这两条命令，不用弹授权框。
-			handleFlushSignal(*flushFile)
+			handleFlushSignal(*flushFile, dnsService)
 			if *shutdownFile == "" {
 				continue
 			}
