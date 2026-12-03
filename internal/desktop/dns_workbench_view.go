@@ -57,7 +57,11 @@ func (m *DNSWorkbenchModel) View(c *ui.Context) {
 			}
 			m.importResultsPanel(c)
 		}
-		m.statusCard(c)
+		// 状态卡是页面第一视觉锚点，留出外边距让它成为一张“卡片”，
+		// 而不是一条顶到窗口边缘的横栏。
+		ui.Column(c).FillWidth().Padding(12, 16, 0, 16).Children(func() {
+			m.statusCard(c)
+		})
 
 		if m.Phase == DNSPhaseLoading && len(m.Profiles) == 0 {
 			// 加载中不能显示“没有 profile”：DNS 不是默认页，用户每次
@@ -104,13 +108,18 @@ func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
 	}
 	theme := c.Theme()
 	view := m.dnsStatusView()
-	border := theme.Border
+	panel := card(c)
 	if view.State == dnsstatus.DisplayAttention {
-		border = theme.Warning
+		// 需要注意时边框换成警告色：卡片是页面第一视觉锚点，异常要
+		// 在锚点上就能看见，不能埋在卡里的一行小字里。
+		panel = panel.BorderColor(theme.Warning)
 	}
-	ui.Column(c).Gap(6).Padding(10).BorderWidth(1).BorderColor(border).Children(func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, view.Title).Bold().Grow(1).MinWidth(0)
+	panel.Children(func() {
+		// Hero 行：状态灯 + 大字标题。用户打开 app 第一眼要回答的问题
+		// 只有一个 —— DNS 模式现在是什么状态。
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Icon(c, statusDotIcon).FontSize(14).TextColor(lightColor(dnsLightState(view), theme))
+			ui.Text(c, view.Title).FontSize(18).Bold().Grow(1).MinWidth(0)
 			if view.Progress != "" {
 				ui.Text(c, view.Progress).FontSize(12).TextColor(theme.TextMuted)
 			}
@@ -178,8 +187,8 @@ func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
 // 为什么 —— 这是真机验收发现的第一个问题。
 func (m *DNSWorkbenchModel) unavailableCard(c *ui.Context) {
 	theme := c.Theme()
-	ui.Column(c).Gap(6).Padding(10).BorderWidth(1).BorderColor(theme.Border).Children(func() {
-		ui.Text(c, "DNS mode is unavailable in this build").Bold()
+	card(c).Children(func() {
+		ui.Text(c, "DNS mode is unavailable in this build").FontSize(15).Bold()
 		ui.Text(c, "Turning DNS mode on needs the privileged helper bundled inside the app (Contents/Resources/bin/mhost-dns-proxy). A build started with go run does not have it.").
 			FontSize(12).TextColor(theme.TextMuted)
 		ui.Text(c, "Use the packaged app from a release DMG, or build one with scripts/build-darwin-arm64.sh. Managing DNS profiles works either way.").

@@ -267,10 +267,15 @@ func (a *App) ready() {
 		log.Printf("%s: 设置 Dock 图标失败: %v", appname.Name, err)
 	}
 	a.window = mygo.NewWindow(mygo.WindowOptions{
-		Title:   title,
-		Width:   1120,
-		Height:  760,
-		Content: ui.View(a.Model.View),
+		Title:  title,
+		Width:  1120,
+		Height: 760,
+		// 品牌主题（#110）在窗口根统一设置：深浅色跟随系统外观，每帧
+		// 按当时的 dark 重算，系统切换外观时自动跟上。
+		Content: ui.View(func(c *ui.Context) {
+			c.SetTheme(mhostTheme(c.Theme().Dark))
+			a.Model.View(c)
+		}),
 	})
 	a.window.OnClose(func(event *mygo.CloseEvent) {
 		if a.shouldHideOnClose() {
