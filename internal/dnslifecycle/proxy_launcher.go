@@ -86,7 +86,16 @@ func proxyCommand(proxyPath, runtimeDir string, proxyContext ProxyContext) strin
 	for index := range arguments {
 		arguments[index] = shellQuote(arguments[index])
 	}
-	return "nohup " + strings.Join(arguments, " ") + " >" + shellQuote(filepath.Join(runtimeDir, proxyLogFile)) + " 2>&1 & echo $!"
+	// 不用 nohup：macOS 的 nohup 会无条件 detach 控制终端，而
+	// osascript "do shell script ... with administrator privileges" 的环境
+	// 里没有控制终端，nohup 直接报错退出（真机实测：
+	// "nohup: can't detach from console: No such process"），proxy 根本没
+	// 启动。这里也不需要它：进程没有控制终端，不会收到 SIGHUP；shell
+	// 退出后由 launchd 收养。
+	//
+	// stdin/stdout/stderr 全部重定向：后台进程若继承 do shell script 的
+	// 管道，osascript 会一直等它结束，启动就卡死了。
+	return strings.Join(arguments, " ") + " >" + shellQuote(filepath.Join(runtimeDir, proxyLogFile)) + " 2>&1 </dev/null & echo $!"
 }
 
 // administratorScript 构造提权执行的 AppleScript。
