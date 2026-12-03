@@ -15,17 +15,15 @@ func TestUpstreamSourceFallsBackToCapturedServers(t *testing.T) {
 	}}
 	source := NewUpstreamSourceWithRunner(runner)
 
-	servers, err := source.Servers(context.Background())
-	if err != nil {
-		t.Fatalf("Servers(): %v", err)
-	}
-	if len(servers) != 0 {
-		t.Fatalf("servers = %v, want none", servers)
+	// 读不到任何上游要报错：调用方（安全闸）必须知道「没有上游」，
+	// 不能拿到一个空列表还当没事。
+	if _, err := source.Servers(context.Background()); err == nil {
+		t.Fatal("expected an error when no upstream can be found")
 	}
 
 	// 接管之后系统 DNS 指向 loopback，读不到上游了，要用接管前记下的。
 	source.SetFallback([]string{"1.1.1.1", "8.8.8.8"}, false)
-	servers, err = source.Servers(context.Background())
+	servers, err := source.Servers(context.Background())
 	if err != nil {
 		t.Fatalf("Servers(): %v", err)
 	}
@@ -60,12 +58,8 @@ func TestUpstreamSourceDropsLoopback(t *testing.T) {
 	}}
 	source := NewUpstreamSourceWithRunner(runner)
 
-	servers, err := source.Servers(context.Background())
-	if err != nil {
-		t.Fatalf("Servers(): %v", err)
-	}
-	if len(servers) != 0 {
-		t.Fatalf("servers = %v, want none (loopback is our own proxy)", servers)
+	if _, err := source.Servers(context.Background()); err == nil {
+		t.Fatal("expected an error when only the local resolver is available")
 	}
 }
 

@@ -74,6 +74,8 @@ func dnsRuntime(dataDir string) (*dnsruntime.Runtime, *dnsreload.Controller, []a
 		LocalAddresses: localAddresses,
 		Rules:          rules,
 		EncryptedDNS:   dnslifecycle.NewEncryptedDNSDetector(),
+		// DNS 模式的设置（当前只有「公共兜底」开关）与恢复记录放在一起。
+		SettingsPath: dnsruntime.SettingsPath(runtimeDir),
 	})
 	if err != nil {
 		return nil, nil, nil, err

@@ -88,6 +88,10 @@ type DNSWorkbenchModel struct {
 	Verdict dnsstatus.Verdict
 	// statusErr 是最近一次状态采集的错误（保留上一次的判定）。
 	statusErr error
+	// publicFallback 是「读不到上游时是否用公共 DNS 兜底」的开关。
+	//
+	// 默认关：公共 DNS 会绕过用户自己的 DNS 选择，必须由用户自己打开。
+	publicFallback bool
 
 	drafts            map[string]*dnsDraft
 	operation         uint64

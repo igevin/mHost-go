@@ -26,6 +26,8 @@ type fakeDNSRuntime struct {
 	stopped    bool
 	running    bool
 	errors     chan error
+	// publicFallback 记录公共兜底开关的状态。
+	publicFallback bool
 }
 
 func newFakeDNSRuntime() *fakeDNSRuntime {
@@ -41,8 +43,13 @@ func (f *fakeDNSRuntime) RecoverLeftovers(context.Context) error {
 func (f *fakeDNSRuntime) Status(context.Context) (dnsruntime.Status, error) {
 	return f.status, f.statusErr
 }
-func (f *fakeDNSRuntime) Running() bool        { return f.running }
-func (f *fakeDNSRuntime) Errors() <-chan error { return f.errors }
+func (f *fakeDNSRuntime) Running() bool                { return f.running }
+func (f *fakeDNSRuntime) Errors() <-chan error         { return f.errors }
+func (f *fakeDNSRuntime) PublicUpstreamFallback() bool { return f.publicFallback }
+func (f *fakeDNSRuntime) SetPublicUpstreamFallback(enabled bool) error {
+	f.publicFallback = enabled
+	return nil
+}
 
 // dnsHarness 模拟界面线程：worker 把结果排进队列，由测试线程执行。
 //
@@ -343,5 +350,29 @@ func TestDNSStatusCardShowsTheUpstream(t *testing.T) {
 	tester.Frame()
 	if !tester.HasText("Upstream DNS: 9.9.9.9, 1.1.1.1") {
 		t.Fatalf("the upstream is not shown: %q", tester.Texts())
+	}
+}
+
+// 公共兜底默认关着，用户勾上才生效：公共 DNS 会绕过用户自己的 DNS 选择。
+func TestDNSWorkbenchOffersThePublicFallback(t *testing.T) {
+	runtime := newFakeDNSRuntime()
+	harness := newDNSWorkbenchWithRuntime(runtime)
+	model := harness.model
+	model.RefreshStatus()
+	harness.waitFor(func() bool { return model.Verdict.State == dnsstatus.StateOff })
+
+	tester := ui.NewTester(model.View, 1100, 700)
+	tester.Frame()
+	if !tester.HasText("Use public DNS when no other DNS server is found") {
+		t.Fatalf("the public fallback switch is missing: %q", tester.Texts())
+	}
+	if runtime.publicFallback {
+		t.Fatal("the public fallback must be off by default")
+	}
+
+	model.TogglePublicFallback(true)
+	harness.waitFor(func() bool { return runtime.publicFallback })
+	if !model.publicFallback {
+		t.Fatal("the model did not record the new setting")
 	}
 }

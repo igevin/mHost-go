@@ -75,6 +75,9 @@ type Snapshot struct {
 	//
 	// 空 = 没有上游（DNS 模式没开时是正常的）。
 	UpstreamServers []string
+	// UpstreamTier 说明上游来自哪一层（手动设置 / 系统解析器 / DHCP /
+	// 公共兜底）。
+	UpstreamTier string
 }
 
 // Verdict 是判定结果：状态、说明与可执行的动作。
@@ -182,6 +185,27 @@ func pointsToLocal(system, local []string) bool {
 		}
 	}
 	return len(system) > 0
+}
+
+// DescribeUpstreamTier 把上游来源翻译成一句可读的话。
+//
+// 界面上要说明白转发去了哪里：用户用 AdGuard 或自建 DNS 时，看到
+// “转发到公共 DNS”才会知道自己的解析被绕开了。
+func DescribeUpstreamTier(tier string) string {
+	switch tier {
+	case "manual":
+		return "your DNS settings"
+	case "system":
+		return "the system resolver"
+	case "dhcp":
+		return "the DHCP-provided DNS"
+	case "live":
+		return "the current system settings"
+	case "public":
+		return "the public DNS fallback"
+	default:
+		return ""
+	}
 }
 
 // DescribeServers 把服务器列表渲染成一句可读的说明。
