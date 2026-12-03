@@ -156,3 +156,77 @@ func TestWatchUpstreamSurvivesARefreshFailure(t *testing.T) {
 		t.Fatalf("upstream = %v, want the recovered one", got)
 	}
 }
+
+// 上游要跟着当前网络走（接管前是 DHCP）：切网络后上游必须跟着换。
+//
+// 不刷新就一直是旧地址：查询要么超时，要么打到上一张网的服务器上。
+func TestRuntimeRefreshesTheUpstreamWhenTheNetworkChanges(t *testing.T) {
+	upstream := &stubUpstreamSource{servers: []string{"192.168.1.1"}}
+	system := &stubSystemDNS{
+		capture: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindDHCPEmpty},
+		current: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindDHCPEmpty},
+	}
+	runtime, err := New(Options{
+		Store:            dnslifecycle.NewFileStore(t.TempDir()),
+		SystemDNS:        system,
+		Launcher:         &stubLauncher{},
+		UpstreamSource:   upstream,
+		LocalAddresses:   func() ([]netip.Addr, error) { return nil, nil },
+		ServerListen:     "127.0.0.1:0",
+		UpstreamInterval: 10 * time.Millisecond,
+		Rules:            dnsrule.NewRuleSet("v1", nil),
+	})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Stop(context.Background()) })
+
+	// 换网络：DHCP 下发的地址变了。
+	upstream.set([]string{"10.0.0.1"}, nil)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := runtime.UpstreamServers(); len(got) > 0 && got[0] == "10.0.0.1" {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("upstream = %v, want the new network's one", runtime.UpstreamServers())
+}
+
+// 手动 DNS 是用户的意图：session 内不替他改上游。
+func TestRuntimeKeepsManualDNSWithoutWatching(t *testing.T) {
+	// 接管之后 live 读到的就是 127.0.0.1（我们自己），会被剔掉。
+	upstream := &stubUpstreamSource{servers: []string{"127.0.0.1"}}
+	system := &stubSystemDNS{
+		capture: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"223.5.5.5"}},
+		current: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"223.5.5.5"}},
+	}
+	runtime, err := New(Options{
+		Store:            dnslifecycle.NewFileStore(t.TempDir()),
+		SystemDNS:        system,
+		Launcher:         &stubLauncher{},
+		UpstreamSource:   upstream,
+		LocalAddresses:   func() ([]netip.Addr, error) { return nil, nil },
+		ServerListen:     "127.0.0.1:0",
+		UpstreamInterval: 10 * time.Millisecond,
+		Rules:            dnsrule.NewRuleSet("v1", nil),
+	})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Stop(context.Background()) })
+
+	// 上游来源报了什么，界面就要能看见；手动 DNS 时上游保持接管前那版。
+	upstream.set([]string{"10.0.0.1"}, nil)
+	time.Sleep(50 * time.Millisecond)
+	if got := runtime.UpstreamServers(); len(got) == 0 || got[0] != "223.5.5.5" {
+		t.Fatalf("upstream = %v, want the manual one", got)
+	}
+}

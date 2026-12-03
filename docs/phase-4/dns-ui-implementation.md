@@ -39,6 +39,24 @@ DNS Profile 落在 `profiles/dns/` 不是实现细节，而是前提：`dnsreloa
 
 新建 Profile 从模板起步，模板里写清了这三种写法，用户不必猜。
 
+### 与源项目 mHost 的语义差异（迁移必读）
+
+源项目（Rust 版）的 DNS 规则是**后缀链匹配**：注册 `example.com` 会同时
+匹配 `example.com`、`a.example.com`、`a.b.example.com`（更具体的优先）。
+
+我们版把三种写法分开了，**`example.com` 只匹配域名本身**：
+
+| 想达到的效果 | 源项目写法 | 我们版写法 |
+| --- | --- | --- |
+| 只匹配一个域名 | `example.com` | `example.com` |
+| 匹配该域名及其全部子域 | `example.com` | `.example.com` |
+| 只匹配子域（不含本身） | — | `*.example.com` |
+
+从 mHost 迁过来的用户最容易踩这一条：在源项目里配了 `example.com` 就
+以为整棵子树都管住了，在我们版里 `ads.example.com` 并不受影响。
+**导入旧 Profile 后要检查一遍**：需要管整棵子树的，把域名补成
+`.example.com`（含本身）或 `*.example.com`（不含本身）。
+
 ## 一套语义，三处使用
 
 界面、服务层、运行时用的是**同一套**域名与规则语义：

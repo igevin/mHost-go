@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"time"
 )
 
 // UpstreamTier 说明上游来自哪一层。
@@ -48,6 +49,19 @@ func selectUpstream(candidates []upstreamCandidate) ([]string, UpstreamTier) {
 	}
 	return nil, ""
 }
+
+// 上游探测的整体超时与每层超时。
+//
+// 每条命令各有 15 秒超时，但探测要连着跑好几条命令（live 读一次就
+// 是 route + listallhardwareports + getdnsservers 三条），串起来能到
+// 几分钟。界面开启 DNS 模式时会一直等 —— 必须有总上限。
+//
+// 单层也要有上限：一层卡住不能把后面的层饿死（scutil 与 DHCP 才是
+// 接管之后真正能拿到上游的两层）。
+const (
+	upstreamProbeTimeout = 10 * time.Second
+	upstreamTierTimeout  = 4 * time.Second
+)
 
 // publicUpstreamFallback 是公共 DNS 兜底。
 //
@@ -133,6 +147,10 @@ func (s *UpstreamSource) Tier() UpstreamTier {
 //
 // 接管之后系统 DNS 指向 127.0.0.1，第 1 层读到的是自己，会被剔掉。
 func (s *UpstreamSource) Servers(ctx context.Context) ([]string, error) {
+	// 总上限：整条探测链不能把界面卡住。
+	ctx, cancel := context.WithTimeout(ctx, upstreamProbeTimeout)
+	defer cancel()
+
 	s.mu.Lock()
 	dhcp := s.dhcp
 	fallback := append([]string(nil), s.fallback...)
@@ -143,19 +161,19 @@ func (s *UpstreamSource) Servers(ctx context.Context) ([]string, error) {
 
 	// 实时读到的非 loopback 地址优先：用户在接管期间改了系统设置，
 	// 要跟着用户走。
-	if live, err := s.setup.Servers(ctx); err == nil {
+	if live, err := s.probeTier(ctx, s.setup.Servers); err == nil {
 		candidates = append(candidates, upstreamCandidate{tier: UpstreamTierLive, servers: live})
 	}
 	if len(fallback) > 0 {
 		candidates = append(candidates, upstreamCandidate{tier: UpstreamTierManual, servers: fallback})
 	}
-	if system, err := s.setup.SCUtilServers(ctx); err == nil {
+	if system, err := s.probeTier(ctx, s.setup.SCUtilServers); err == nil {
 		candidates = append(candidates, upstreamCandidate{tier: UpstreamTierSystem, servers: system})
 	}
 	if dhcp {
 		// 接管前是 DHCP：上游跟着当前网络走，切 Wi-Fi、DHCP 续租都能
 		// 拿到新的地址。
-		if servers, err := s.setup.DHCPServers(ctx); err == nil {
+		if servers, err := s.probeTier(ctx, s.setup.DHCPServers); err == nil {
 			candidates = append(candidates, upstreamCandidate{tier: UpstreamTierDHCP, servers: servers})
 		}
 	}
@@ -171,6 +189,21 @@ func (s *UpstreamSource) Servers(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("no upstream DNS server could be found")
 	}
 	return servers, nil
+}
+
+// probeTier 给一层探测单独的时间预算并执行它。
+func (s *UpstreamSource) probeTier(ctx context.Context, probe func(context.Context) ([]string, error)) ([]string, error) {
+	tierCtx, cancel := tierContext(ctx)
+	defer cancel()
+	return probe(tierCtx)
+}
+
+// tierContext 给一层探测单独的时间预算。
+//
+// 一层卡住不能把后面的层饿死：接管之后真正能拿到上游的是 scutil 与
+// DHCP 两层，它们不能被第一层拖死。
+func tierContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, upstreamTierTimeout)
 }
 
 // usableServers 剔掉不能当上游的地址：loopback 与 unspecified。

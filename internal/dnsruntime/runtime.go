@@ -95,6 +95,12 @@ type Runtime struct {
 	settingsPath string
 	// settingsErr 是设置读不出来时的原因（设置文件坏了）。
 	settingsErr string
+	// upstreamFollowsNetwork 表示上游要跟着当前网络走（接管前是 DHCP）。
+	//
+	// 手动 DNS 是用户的意图，session 内不替他改 —— 那就不刷新上游。
+	upstreamFollowsNetwork atomic.Bool
+	// watchCancel 停掉上游监视器。
+	watchCancel context.CancelFunc
 	// upstreamError 记录上游不可用的原因。
 	//
 	// 上游为空时，未命中规则的域名全部 SERVFAIL，用户等于半个断网。
@@ -227,7 +233,43 @@ func (r *Runtime) Start(ctx context.Context) error {
 		_ = r.Stop(ctx)
 		return err
 	}
+	r.startUpstreamWatcher()
 	return nil
+}
+
+// startUpstreamWatcher 启动上游监视器。
+//
+// 上游要跟着当前网络走时（接管前是 DHCP），切 Wi-Fi、DHCP 续租都会换
+// 上游：不刷新就一直是旧地址，查询要么超时要么打到别人的服务器。
+//
+// 手动 DNS 是用户的意图，session 内不替他改 —— 那就不监视。
+//
+// 监视器用独立的 context：开启 DNS 模式的操作 context 会被界面收走
+// （finishOperation 会 cancel 它），用它监视器会立刻死掉。
+func (r *Runtime) startUpstreamWatcher() {
+	if !r.upstreamFollowsNetwork.Load() {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	r.mu.Lock()
+	r.watchCancel = cancel
+	r.mu.Unlock()
+	go func() {
+		if err := r.WatchUpstream(ctx); err != nil {
+			r.manager.ReportError(fmt.Errorf("watch the DNS upstream: %w", err))
+		}
+	}()
+}
+
+// stopUpstreamWatcher 停掉上游监视器。
+func (r *Runtime) stopUpstreamWatcher() {
+	r.mu.Lock()
+	cancel := r.watchCancel
+	r.watchCancel = nil
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // RecoverLeftovers 收拾上一轮留下的残留接管。
@@ -289,6 +331,7 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 // 的提示。
 // Stop 恢复系统 DNS 并关掉本地 DNS server。
 func (r *Runtime) Stop(ctx context.Context) error {
+	r.stopUpstreamWatcher()
 	managerErr := r.manager.Stop(ctx)
 	// 恢复失败（尤其是 ErrManualRecoveryRequired）时要记住：那种情况下
 	// 系统 DNS 可能还指着 127.0.0.1，界面必须把它显示出来。
@@ -534,7 +577,11 @@ func (r *Runtime) captureUpstreamFallback(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	setter.SetFallback(original.Servers, original.Kind == dnslifecycle.KindDHCPEmpty)
+	dhcp := original.Kind == dnslifecycle.KindDHCPEmpty
+	setter.SetFallback(original.Servers, dhcp)
+	// 接管前是 DHCP：上游要跟着当前网络走（切 Wi-Fi、DHCP 续租都会换
+	// 上游），所以要开监视器。手动 DNS 则不跟。
+	r.upstreamFollowsNetwork.Store(dhcp)
 	return nil
 }
 
