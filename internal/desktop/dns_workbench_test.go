@@ -585,3 +585,24 @@ func TestDNSWorkbenchSaveAllNormalizesTheEditor(t *testing.T) {
 		t.Fatalf("editor = %q", model.editorContent())
 	}
 }
+
+func TestDNSWorkbenchToggleEnabledReloadsRulesImmediately(t *testing.T) {
+	// 启停与保存一样改变规则集：必须立刻重载（随之刷新系统 DNS 缓存），
+	// 不能等文件监视器的轮询间隔 —— 用户切换启用状态就是想马上看到效果。
+	model := newTestDNSWorkbench(t)
+	model.Load()
+	model.RequestCreateProfile()
+	model.createName = "Office"
+	model.ConfirmCreateProfile()
+	model.SelectProfile(model.Profiles[0].ID)
+
+	reloads := 0
+	model.OnProfileSaved = func() { reloads++ }
+	model.ToggleProfileEnabled()
+	if model.Problem != nil {
+		t.Fatalf("problem = %+v", model.Problem)
+	}
+	if reloads != 1 {
+		t.Fatalf("rule reloads after a toggle = %d, want 1", reloads)
+	}
+}

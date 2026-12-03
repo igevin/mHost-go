@@ -11,8 +11,30 @@ import (
 	"time"
 
 	"github.com/igevin/mHost-go/internal/dnsguardian"
+	"github.com/igevin/mHost-go/internal/dnslifecycle"
 	"github.com/igevin/mHost-go/internal/dnsproxy"
 )
+
+// handleFlushSignal 看到刷新信号就清掉它并刷新系统 DNS 缓存。
+//
+// 失败只记日志：这次没刷成最多是旧结果多留一会儿，不能让 proxy 因此
+// 退出（它还扛着 53 端口的转发）。
+func handleFlushSignal(path string) {
+	if path == "" {
+		return
+	}
+	if _, err := os.Stat(path); err != nil {
+		return
+	}
+	if err := os.Remove(path); err != nil {
+		fmt.Fprintf(os.Stderr, "remove DNS cache flush signal: %v\n", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := dnslifecycle.FlushSystemDNSCache(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "flush system DNS cache: %v\n", err)
+	}
+}
 
 // writeReadyFile 写就绪文件。
 //
@@ -31,6 +53,7 @@ func main() {
 	target := flag.String("target", "127.0.0.1:1053", "loopback DNS service address")
 	readyFile := flag.String("ready-file", "", "write the proxy pid after listening")
 	shutdownFile := flag.String("shutdown-file", "", "stop when this file exists")
+	flushFile := flag.String("flush-file", "", "flush the system DNS cache when this file exists")
 	ownerPID := flag.Int("owner-pid", 0, "application pid to watch; when it dies the system DNS is restored")
 	ownerInstance := flag.String("owner-instance", "", "application instance id, used to detect a reused pid")
 	ownerPath := flag.String("owner-path", "", "application executable path, used to detect a reused pid")
@@ -115,6 +138,9 @@ func main() {
 		case <-signals:
 			return
 		case <-ticker.C:
+			// 规则变了要刷系统 DNS 缓存：应用是普通用户，清不动
+			// mDNSResponder；proxy 是 root，代跑这两条命令，不用弹授权框。
+			handleFlushSignal(*flushFile)
 			if *shutdownFile == "" {
 				continue
 			}

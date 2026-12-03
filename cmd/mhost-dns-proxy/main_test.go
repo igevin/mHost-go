@@ -45,3 +45,19 @@ func TestWriteReadyFileReplacesExistingFile(t *testing.T) {
 		t.Fatalf("ready file content = %q", string(data))
 	}
 }
+
+func TestHandleFlushSignalConsumesTheSignalFile(t *testing.T) {
+	// 应用写信号文件，proxy 看到就刷新系统 DNS 缓存并清掉信号 ——
+	// 不然每 100ms 都会重复刷一次。
+	path := filepath.Join(t.TempDir(), "proxy.flush")
+	if err := os.WriteFile(path, []byte("flush\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	handleFlushSignal(path)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("the flush signal was not consumed: %v", err)
+	}
+	// 没有信号文件时是 no-op。
+	handleFlushSignal(path)
+	handleFlushSignal("")
+}

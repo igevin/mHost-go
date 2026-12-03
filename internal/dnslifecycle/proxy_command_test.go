@@ -23,6 +23,7 @@ func TestProxyCommandStartsWithoutNohup(t *testing.T) {
 	}
 	for _, want := range []string{
 		"'-listen' '127.0.0.1:53'",
+		"'-flush-file' '" + filepath.Join("/tmp/mhost-dns", proxyFlushFile) + "'",
 		"'-target' '127.0.0.1:1053'",
 		">'" + filepath.Join("/tmp/mhost-dns", proxyLogFile) + "'",
 	} {

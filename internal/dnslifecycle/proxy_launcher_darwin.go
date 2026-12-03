@@ -33,7 +33,7 @@ func (l *OSProxyLauncher) Start(ctx context.Context) (ProxyProcess, error) {
 	if info.IsDir() || info.Mode()&0o111 == 0 {
 		return nil, fmt.Errorf("DNS proxy %q is not an executable file", l.proxyPath)
 	}
-	for _, name := range []string{proxyReadyFile, proxyShutdownFile} {
+	for _, name := range []string{proxyReadyFile, proxyShutdownFile, proxyFlushFile} {
 		if err := removeIfExists(l.path(name)); err != nil {
 			return nil, fmt.Errorf("clear stale proxy %s: %w", name, err)
 		}
@@ -167,6 +167,18 @@ func (p *OSProxyProcess) Stop(ctx context.Context) error {
 	return nil
 }
 
+// FlushSystemCache 让 root proxy 刷新 macOS 的系统 DNS 缓存。
+//
+// 应用只是写一个信号文件：真正的 dscacheutil / killall 由 proxy 以 root
+// 执行，**不需要再弹授权框**。普通用户跑 killall -HUP mDNSResponder 会
+// 失败，而系统缓存不清掉的话，规则改了用户也要等 TTL 到期才看得到。
+func (p *OSProxyProcess) FlushSystemCache(context.Context) error {
+	if err := writePrivateFile(p.launcher.path(proxyFlushFile), []byte("flush\n")); err != nil {
+		return fmt.Errorf("write DNS cache flush signal: %w", err)
+	}
+	return nil
+}
+
 func (p *OSProxyProcess) signal(ctx context.Context, signal string) error {
 	command := fmt.Sprintf("/bin/kill -%s %d", signal, p.pid)
 	privilegedCtx, cancel := context.WithTimeout(ctx, privilegedTimeout)
@@ -193,7 +205,7 @@ func (l *OSProxyLauncher) logTail() string {
 }
 
 func (l *OSProxyLauncher) cleanup() {
-	for _, name := range []string{proxyReadyFile, proxyPIDFile, proxyShutdownFile} {
+	for _, name := range []string{proxyReadyFile, proxyPIDFile, proxyShutdownFile, proxyFlushFile} {
 		_ = os.Remove(l.path(name))
 	}
 }
