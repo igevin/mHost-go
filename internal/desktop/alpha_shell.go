@@ -113,6 +113,15 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 		dns.Picker = picker
 		if boot.DNSRuntime != nil {
 			dns.Runtime = boot.DNSRuntime
+		} else {
+			// 运行时不可用：把原因带到状态卡上，别让用户对着一页
+			// Profile 管理找开关。
+			for _, issue := range boot.Issues {
+				if issue.Code == "dns_runtime_unavailable" {
+					dns.UnavailableReason = issue.Detail
+					break
+				}
+			}
 		}
 		if boot.DNSRules != nil {
 			// 保存 Profile 后立刻重载规则：不用等文件监视器发现变化。

@@ -14,6 +14,7 @@ import (
 	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/app/alphaboot"
 	"github.com/igevin/mHost-go/internal/app/appname"
+	"github.com/igevin/mHost-go/internal/app/dnssvc"
 	"github.com/igevin/mHost-go/internal/app/hostssvc"
 	"github.com/igevin/mHost-go/internal/storage"
 )
@@ -993,5 +994,31 @@ func TestAlphaQuitDialogRendersOnAuxPages(t *testing.T) {
 		if !tester.HasText(want) {
 			t.Fatalf("text %q missing on aux page: %q", want, tester.Texts())
 		}
+	}
+}
+
+func TestAlphaShell_DNSUnavailableReasonReachesTheStatusCard(t *testing.T) {
+	// 真机验收发现的第一个问题：运行时不可用时（提权 helper 没打进包）
+	// 状态卡整个不渲染，用户找不到开关、也不知道为什么。原因必须传到
+	// DNS 页，由不可用卡片显示出来。
+	svc, _ := newRealHostsService(t)
+	boot := &alphaboot.Result{
+		Service: svc,
+		DNS:     dnssvc.New(t.TempDir(), storage.NewOSVolume()),
+		Issues: []app.StorageIssue{{
+			Code: "dns_runtime_unavailable", Severity: app.SeverityWarning,
+			Message: "DNS mode is unavailable in this build",
+			Detail:  "the DNS helper (mhost-dns-proxy) is missing from the application bundle",
+		}},
+	}
+	model := NewAlphaModel(boot, nil)
+	if model.DNS == nil {
+		t.Fatal("the DNS page is missing")
+	}
+	if model.DNS.Runtime != nil {
+		t.Fatal("the runtime should be nil in this build")
+	}
+	if !strings.Contains(model.DNS.UnavailableReason, "mhost-dns-proxy") {
+		t.Fatalf("UnavailableReason = %q, want the helper detail", model.DNS.UnavailableReason)
 	}
 }
