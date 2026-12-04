@@ -59,8 +59,9 @@ func (m *DNSWorkbenchModel) View(c *ui.Context) {
 		}
 		// 状态卡是页面第一视觉锚点，留出外边距让它成为一张“卡片”，
 		// 而不是一条顶到窗口边缘的横栏。
-		ui.Column(c).FillWidth().Padding(12, 16, 0, 16).Children(func() {
+		ui.Column(c).FillWidth().Padding(12, 16, 0, 16).Gap(10).Children(func() {
 			m.statusCard(c)
+			m.adBlockCard(c)
 		})
 
 		if m.Phase == DNSPhaseLoading && len(m.Profiles) == 0 {
@@ -175,6 +176,32 @@ func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
 			// 才给一个重试入口。
 			if view.ShowRetry && ui.Button(c, "Try Again").Disabled(m.busy()).Clicked() {
 				m.RefreshStatus()
+			}
+		})
+	})
+}
+
+// adBlockCard 是 DNS 页上的广告屏蔽入口（#134）。
+//
+// 广告屏蔽依赖 DNS 模式，入口放在 DNS 页的状态卡下面：用户看 DNS 状态时
+// 一眼能看到广告屏蔽开着没有、有没有在拦，并能直接点进去。藏在二级导航的
+// 小字按钮里等于没有。
+func (m *DNSWorkbenchModel) adBlockCard(c *ui.Context) {
+	if m.AdBlock == nil {
+		return
+	}
+	theme := c.Theme()
+	m.AdBlock.Load()
+	card(c).Children(func() {
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			statusDot(c, lightColor(m.AdBlock.lightState(), theme), iconLarge)
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, "Ad Blocking").FontSize(fontCardTitle).Bold()
+				ui.Text(c, m.AdBlock.StatusLine()).FontSize(fontSecondary).
+					TextColor(theme.TextMuted).Grow(1).MinWidth(0)
+			})
+			if ui.Button(c, "Manage Ad Blocking").Clicked() && m.OnOpenAdBlocking != nil {
+				m.OnOpenAdBlocking()
 			}
 		})
 	})
