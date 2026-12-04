@@ -2,6 +2,7 @@ package dnsruntime
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/igevin/mHost-go/internal/adblock"
 	"github.com/igevin/mHost-go/internal/dnslifecycle"
 	"github.com/igevin/mHost-go/internal/dnsrule"
+	"github.com/igevin/mHost-go/internal/dnsupstream"
 )
 
 // 广告屏蔽接进运行时：引擎在 Start 时交给本地 DNS server，运行中换引擎
@@ -78,8 +80,10 @@ func blockingEngine(t *testing.T, domains ...string) *adblock.Engine {
 func newAdBlockRuntime(t *testing.T, engine *adblock.Engine) *Runtime {
 	t.Helper()
 	system := &stubSystemDNS{
-		capture: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}},
-		current: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}},
+		// DHCP：接管前没有手动 DNS —— 上游要跟着当前网络走，监视器才会
+		// 启动（手动 DNS 是用户的意图，会话内不替用户改）。
+		capture: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindDHCPEmpty},
+		current: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindDHCPEmpty},
 	}
 	runtime, err := New(Options{
 		Store:          dnslifecycle.NewFileStore(t.TempDir()),
@@ -141,5 +145,104 @@ func TestRuntimeSetAdBlockBeforeStartIsUsedByStart(t *testing.T) {
 
 	if got := queryA(t, runtime.ServerAddr(), "ads.example.com"); len(got) != 1 || got[0] != netip.MustParseAddr("0.0.0.0") {
 		t.Fatalf("addresses = %v, want 0.0.0.0", got)
+	}
+}
+
+// newRuntimeForUpstream 用指定的上游来源建一个运行时（不起会话）。
+func newRuntimeForUpstream(t *testing.T, upstream dnsupstream.Source) *Runtime {
+	t.Helper()
+	return newRuntimeForUpstreamWithInterval(t, upstream, 0)
+}
+
+func newRuntimeForUpstreamWithInterval(t *testing.T, upstream dnsupstream.Source, interval time.Duration) *Runtime {
+	t.Helper()
+	system := &stubSystemDNS{
+		// DHCP：接管前没有手动 DNS —— 上游要跟着当前网络走，监视器才会
+		// 启动（手动 DNS 是用户的意图，会话内不替用户改）。
+		capture: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindDHCPEmpty},
+		current: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindDHCPEmpty},
+	}
+	runtime, err := New(Options{
+		Store:            dnslifecycle.NewFileStore(t.TempDir()),
+		SystemDNS:        system,
+		Launcher:         &stubLauncher{},
+		UpstreamSource:   upstream,
+		LocalAddresses:   func() ([]netip.Addr, error) { return nil, nil },
+		Rules:            dnsrule.NewRuleSet("v1", nil),
+		ServerListen:     "127.0.0.1:0",
+		UpstreamInterval: interval,
+	})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	return runtime
+}
+
+// TestRuntimeKeepsQuietWhenARefreshFailsButUpstreamStillWorks 真机反馈
+// （#133）：接管之后上游探测可能读不到（系统 DNS 是我们自己、DHCP 选项读
+// 不到），但解析器手里的上游还在用 —— 这时不能报警。
+func TestRuntimeKeepsQuietWhenARefreshFailsButUpstreamStillWorks(t *testing.T) {
+	upstream := &stubUpstreamSource{servers: []string{"1.1.1.1"}}
+	runtime := newRuntimeForUpstream(t, upstream)
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Stop(context.Background()) })
+	// 让来源开始报错（模拟接管后各层都读不到）。
+	upstream.set([]string{"1.1.1.1"}, errors.New("no upstream DNS server could be found"))
+
+	if err := runtime.RefreshUpstream(context.Background()); err == nil {
+		t.Fatal("the refresh itself must still report the failure to its caller")
+	}
+	status, err := runtime.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status(): %v", err)
+	}
+	if status.UpstreamError != "" {
+		t.Fatalf("upstream error = %q, want none while the upstream in hand still works", status.UpstreamError)
+	}
+	if len(status.UpstreamServers) == 0 {
+		t.Fatalf("upstream servers = %v, want the previous ones kept", status.UpstreamServers)
+	}
+	select {
+	case err := <-runtime.Errors():
+		t.Fatalf("a runtime error was reported while the upstream still works: %v", err)
+	default:
+	}
+}
+
+// TestRuntimeWatcherKeepsQuietWhenUpstreamStillWorks 监视器每 5 秒刷新一次：
+// 探测失败而上游还在用时，它不能一直往错误通道里塞东西（真机反馈 #133）。
+func TestRuntimeWatcherKeepsQuietWhenUpstreamStillWorks(t *testing.T) {
+	upstream := &stubUpstreamSource{servers: []string{"1.1.1.1"}}
+	runtime := newRuntimeForUpstreamWithInterval(t, upstream, 20*time.Millisecond)
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Stop(context.Background()) })
+	upstream.set([]string{"1.1.1.1"}, errors.New("no upstream DNS server could be found"))
+
+	select {
+	case err := <-runtime.Errors():
+		t.Fatalf("the watcher reported %v while the upstream still works", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// TestRuntimeReportsWhenNoUpstreamIsLeft 兜底不能削弱报警：解析器手里一个
+// 上游都没有时，刷新失败仍然要记录原因。
+func TestRuntimeReportsWhenNoUpstreamIsLeft(t *testing.T) {
+	upstream := &stubUpstreamSource{err: errors.New("no upstream DNS server could be found")}
+	runtime := newRuntimeForUpstream(t, upstream)
+
+	if err := runtime.RefreshUpstream(context.Background()); err == nil {
+		t.Fatal("the refresh must fail")
+	}
+	status, err := runtime.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status(): %v", err)
+	}
+	if status.UpstreamError == "" {
+		t.Fatal("the reason must be recorded when no upstream is left")
 	}
 }

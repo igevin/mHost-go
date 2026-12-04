@@ -86,6 +86,16 @@ type UpstreamSource struct {
 	mu       sync.Mutex
 	fallback []string
 	dhcp     bool
+	// lastGood 是本会话上一次成功读到的上游，以及它来自哪一层。
+	//
+	// 接管之后系统 DNS 指向我们自己，`scutil` 报的也是我们，DHCP 探测还
+	// 可能读不到（没有租约、接口名对不上）—— 每一层都空，但上一次读到的
+	// 上游还在用，解析一切正常。这时继续用它，而不是每 5 秒报一次「no
+	// upstream DNS server could be found」（真机反馈 #133）。
+	//
+	// 兜底不影响安全闸：一次都没读到过上游时 lastGood 为空，仍然报错。
+	lastGood     []string
+	lastGoodTier UpstreamTier
 	// public 报告用户是否同意用公共 DNS 兜底。
 	public bool
 	// tier 是上一次选中的上游层级，界面要显示它。
@@ -182,9 +192,21 @@ func (s *UpstreamSource) Servers(ctx context.Context) ([]string, error) {
 	}
 
 	servers, tier := selectUpstream(candidates)
+
 	s.mu.Lock()
-	s.tier = tier
+	if len(servers) > 0 {
+		s.lastGood = append([]string(nil), servers...)
+		s.lastGoodTier = tier
+		s.tier = tier
+	} else if len(s.lastGood) > 0 {
+		// 各层都读不到：继续用上一次读到的上游，层级也沿用它那一层 ——
+		// 界面显示的「上游来自哪里」必须说的是实际在用的那一层。
+		servers = append([]string(nil), s.lastGood...)
+		tier = s.lastGoodTier
+		s.tier = tier
+	}
 	s.mu.Unlock()
+
 	if len(servers) == 0 {
 		return nil, fmt.Errorf("no upstream DNS server could be found")
 	}

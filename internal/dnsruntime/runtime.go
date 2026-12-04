@@ -409,9 +409,16 @@ func (r *Runtime) ServerAddr() string {
 // RefreshUpstream 重新读取系统 DNS 并刷新上游。
 func (r *Runtime) RefreshUpstream(ctx context.Context) error {
 	if err := r.resolver.Refresh(ctx); err != nil {
-		// 刷新失败时保留旧上游（还能用），但原因要记下来：界面要能
-		// 说出「上次刷新上游失败」。
-		r.setUpstreamError(err)
+		// 刷新失败时保留旧上游（还能用）。**手里还有上游就不记成错误**：
+		// 接管之后系统 DNS 指向我们自己、DHCP 选项也可能读不到，探测失败
+		// 是常态，而解析一切正常 —— 这时报警只会让用户以为出了问题
+		// （真机反馈 #133）。
+		//
+		// 真正一个上游都不剩时才记下来：那时未命中规则的域名全部解析
+		// 不了，用户必须知道原因。
+		if len(r.resolver.Servers()) == 0 {
+			r.setUpstreamError(err)
+		}
 		return err
 	}
 	r.refreshUpstreamTier()
@@ -452,7 +459,10 @@ func (r *Runtime) WatchUpstream(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		r.manager.ReportError(fmt.Errorf("refresh the DNS upstream: %w", err))
+		// 同上：手里还有上游就不报警。
+		if len(r.resolver.Servers()) == 0 {
+			r.manager.ReportError(fmt.Errorf("refresh the DNS upstream: %w", err))
+		}
 		select {
 		case <-ctx.Done():
 			return nil
