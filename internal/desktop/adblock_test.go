@@ -512,6 +512,36 @@ func TestAdBlockZeroIntervalTurnsAutomaticRefreshOff(t *testing.T) {
 	if !model.State.AutoRefreshEnabled || model.State.RefreshIntervalHours != defaultAutoRefreshHours {
 		t.Fatalf("state = %+v, want it back to %d hours", model.State, defaultAutoRefreshHours)
 	}
+	// 输入框要跟着实际生效的值走：不能还显示 0。
+	if model.IntervalInput != "24" {
+		t.Fatalf("input = %q, want it to show the interval in effect", model.IntervalInput)
+	}
+}
+
+// TestAdBlockApplyDoesNotTurnAutomaticRefreshBackOn Apply 只改间隔，不能把
+// 用户关掉的自动刷新悄悄打开（AI Review）。
+func TestAdBlockApplyDoesNotTurnAutomaticRefreshBackOn(t *testing.T) {
+	model, _ := newAdBlockModel(t, true)
+	model.SetAutoRefreshEnabled(false)
+	if model.State.AutoRefreshEnabled {
+		t.Fatalf("state = %+v, want automatic refresh off", model.State)
+	}
+
+	model.IntervalInput = "12"
+	model.CommitInterval()
+	if model.Problem != nil {
+		t.Fatalf("problem = %+v", model.Problem)
+	}
+	if model.State.AutoRefreshEnabled {
+		t.Fatalf("state = %+v, want the switch to stay off", model.State)
+	}
+	if model.State.RefreshIntervalHours != 12 {
+		t.Fatalf("state = %+v, want the interval applied", model.State)
+	}
+	// 界面上要说清楚：间隔改了，但自动刷新还关着。
+	if !strings.Contains(model.Info, "off") {
+		t.Fatalf("info = %q, want it to say automatic refresh is still off", model.Info)
+	}
 }
 
 // —— 壳层接线：DNS 的二级入口 ——

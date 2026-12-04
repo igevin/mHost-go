@@ -134,6 +134,11 @@ func (m *AdBlockModel) SetAutoRefreshEnabled(enabled bool) {
 		hours = defaultAutoRefreshHours
 	}
 	m.SetAutoRefresh(enabled, hours)
+	if m.Problem == nil {
+		// 输入框跟着实际生效的值走：恢复成 24 小时之后不能还显示 0
+		// （AI Review：勾选 + 「0 hours」与实际生效的 24 小时矛盾）。
+		m.IntervalInput = fmt.Sprintf("%d", m.State.RefreshIntervalHours)
+	}
 }
 
 // autoRefreshOn 报告界面上「自动刷新」复选框该显示成什么。

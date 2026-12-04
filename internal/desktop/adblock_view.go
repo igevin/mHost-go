@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -226,7 +227,11 @@ func (m *AdBlockModel) CommitInterval() {
 		}
 		return
 	}
-	// 间隔 0 就是不自动刷新：这时开关也要关掉，否则复选框勾着、实际不
-	// 刷新，用户会以为它在自动跑。
-	m.SetAutoRefresh(hours > 0, hours)
+	// 间隔与开关是两件事：Apply 只改间隔，不会把用户关掉的自动刷新重新
+	// 打开（AI Review）；间隔 0 例外 —— 0 就是不自动刷新。
+	m.SetAutoRefresh(m.State.AutoRefreshEnabled && hours > 0, hours)
+	if m.Problem == nil && hours > 0 && !m.State.AutoRefreshEnabled {
+		// 说清楚：间隔改了，但自动刷新还关着。
+		m.Info = fmt.Sprintf("Automatic refresh is off. Turn it on to refresh every %d hours.", hours)
+	}
 }
