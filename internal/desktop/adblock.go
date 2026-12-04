@@ -1,0 +1,492 @@
+package desktop
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync/atomic"
+
+	"github.com/igevin/mHost-go/internal/adblock"
+	app "github.com/igevin/mHost-go/internal/app"
+	"github.com/igevin/mHost-go/internal/app/adblocksvc"
+)
+
+// 广告屏蔽页面（#109）。
+//
+// 这一层只做两件事：把服务的状态翻译成用户能懂的话，把用户的操作交给
+// 服务。规则、缓存、抓取都在 internal/adblock 与 internal/app/adblocksvc
+// 里，页面不碰。
+//
+// 词汇：界面上说「广告来源」「白名单」「已拦截 N 次」，不说 blocklist、
+// 快照、trie、引擎、缓存 —— 用户不需要知道这些，而且它们会让人以为
+// 界面在说别的东西。
+
+// AdBlockModel 是广告屏蔽页面。
+type AdBlockModel struct {
+	// Service 是广告屏蔽服务。为 nil 表示这台机器上读不出状态，页面必须
+	// 显示原因而不是把开关藏起来（与 DNS 模式不可用同一规矩）。
+	Service *adblocksvc.Service
+	// UnavailableReason 是 Service 为 nil 时的技术原因。
+	UnavailableReason string
+	// DNSRunning 报告 DNS 模式是否在跑。
+	//
+	// 广告屏蔽依赖 DNS 模式：DNS 模式没开时规则不会生效。nil 视为没开。
+	DNSRunning func() bool
+	// Async 在后台跑（刷新要联网，不能卡住界面）。
+	Async func(func())
+	// Dispatch 回到界面线程。
+	Dispatch func(func())
+
+	Problem *app.UIError
+	Info    string
+	// BusyLabel 是进行中的操作说明（空表示没有）。
+	BusyLabel string
+
+	// 表单。
+	NewName        string
+	NewURL         string
+	NewResponse    adblock.Response
+	NewFormat      adblock.Format
+	WhitelistInput string
+	// IntervalInput 是自动刷新间隔的输入框（文本）。
+	//
+	// 它是**草稿**：`Load()` 每帧都会被调用，不能拿状态去覆盖用户正在
+	// 输入的内容（AI Review：否则输入的 "6" 下一帧就被旧值冲掉，Apply
+	// 永远读到旧值）。只在首次加载与成功提交之后才同步。
+	IntervalInput string
+	// intervalInitialized 表示输入框已经从状态同步过一次。
+	intervalInitialized bool
+
+	// closed 表示页面已经关闭：之后不再发起刷新，也不再把后台结果写回
+	// 模型（窗口已经销毁了）。
+	closed atomic.Bool
+	// refreshCtx 是刷新用的上下文，Close 时取消。
+	refreshCtx    context.Context
+	refreshCancel context.CancelFunc
+
+	// State / Rules / Stats / Issues 是最近一次从服务读回来的快照。
+	State  adblock.State
+	Rules  adblock.View
+	Stats  adblock.Stats
+	Issues []adblock.Issue
+}
+
+// NewAdBlockModel 构造页面。
+func NewAdBlockModel(service *adblocksvc.Service) *AdBlockModel {
+	refreshCtx, refreshCancel := context.WithCancel(context.Background())
+	return &AdBlockModel{
+		Service:       service,
+		Async:         func(fn func()) { go fn() },
+		Dispatch:      func(fn func()) { fn() },
+		NewResponse:   adblock.ResponseZeroAddress,
+		NewFormat:     adblock.FormatHosts,
+		refreshCtx:    refreshCtx,
+		refreshCancel: refreshCancel,
+	}
+}
+
+// Close 停掉进行中的刷新，并让之后的后台结果不再写回模型。
+//
+// 不做这两件事的话，用户在刷新途中退出应用，后台 goroutine 会继续联网
+// 抓取（最长 30 秒），再把结果 dispatch 回已经销毁的窗口（AI Review）。
+func (m *AdBlockModel) Close() {
+	m.closed.Store(true)
+	if m.refreshCancel != nil {
+		m.refreshCancel()
+	}
+}
+
+// Load 从服务读回快照。
+func (m *AdBlockModel) Load() {
+	if m.Service == nil {
+		m.State = adblock.State{}
+		m.Rules = adblock.View{}
+		m.Stats = adblock.Stats{}
+		m.Issues = nil
+		return
+	}
+	m.State = m.Service.State()
+	m.Rules = m.Service.View()
+	m.Stats = m.Service.Stats()
+	m.Issues = m.Service.Issues()
+	if !m.intervalInitialized {
+		m.IntervalInput = fmt.Sprintf("%d", m.State.RefreshIntervalHours)
+		m.intervalInitialized = true
+	}
+}
+
+// dnsRunning 报告 DNS 模式是否在跑。
+func (m *AdBlockModel) dnsRunning() bool {
+	return m.DNSRunning != nil && m.DNSRunning()
+}
+
+// StatusLine 是状态卡上的一句话。
+func (m *AdBlockModel) StatusLine() string {
+	if m.Service == nil {
+		return "Ad blocking is unavailable"
+	}
+	return adBlockStatusLine(m.State, m.Rules, m.dnsRunning())
+}
+
+// DependencyNotice 是「广告屏蔽依赖 DNS 模式」那句说明。
+func (m *AdBlockModel) DependencyNotice() string {
+	return adBlockDependencyNotice(m.dnsRunning())
+}
+
+// SetEnabled 开或关广告屏蔽。
+func (m *AdBlockModel) SetEnabled(enabled bool) {
+	m.mutate("Ad blocking could not be changed", func() error { return m.Service.SetEnabled(enabled) })
+}
+
+// SetAutoRefresh 设置自动刷新开关与间隔（小时）。
+func (m *AdBlockModel) SetAutoRefresh(enabled bool, intervalHours int) {
+	m.mutate("The automatic refresh could not be changed", func() error {
+		return m.Service.SetAutoRefresh(enabled, intervalHours)
+	})
+}
+
+// SetAutoRefreshEnabled 只切自动刷新的开关。
+//
+// 间隔是 0 的时候打开开关什么也不会发生（间隔 0 就是不自动刷新），所以
+// 打开时把间隔恢复成 24 小时；否则复选框勾着、实际不刷新，用户会以为
+// 它在自动跑（AI Review）。
+func (m *AdBlockModel) SetAutoRefreshEnabled(enabled bool) {
+	previous := m.State.RefreshIntervalHours
+	hours := previous
+	if enabled && hours == 0 {
+		hours = defaultAutoRefreshHours
+	}
+	m.SetAutoRefresh(enabled, hours)
+	// 只在生效的间隔真的变了时才回写输入框：否则用户改了一半的草稿
+	// （输入 6 还没点 Apply）会被一次勾选冲掉（AI Review）。
+	if m.Problem == nil && m.State.RefreshIntervalHours != previous {
+		m.IntervalInput = fmt.Sprintf("%d", m.State.RefreshIntervalHours)
+	}
+}
+
+// autoRefreshOn 报告界面上「自动刷新」复选框该显示成什么。
+func (m *AdBlockModel) autoRefreshOn() bool {
+	return m.State.AutoRefreshEnabled && m.State.RefreshIntervalHours > 0
+}
+
+// AddSource 按表单添加一个来源。成功后清空表单，失败时留着让用户改。
+func (m *AdBlockModel) AddSource() {
+	if m.Service == nil {
+		return
+	}
+	_, err := m.Service.AddSource(adblocksvc.SourceInput{
+		Name:     m.NewName,
+		URL:      m.NewURL,
+		Response: m.NewResponse,
+		Format:   m.NewFormat,
+	})
+	m.finish("The source could not be added", err)
+	if err == nil {
+		m.NewName = ""
+		m.NewURL = ""
+	}
+}
+
+// SetSourceEnabled 启用或停用一个来源。
+func (m *AdBlockModel) SetSourceEnabled(sourceID string, enabled bool) {
+	m.mutate("The source could not be changed", func() error {
+		return m.Service.SetSourceEnabled(sourceID, enabled)
+	})
+}
+
+// RemoveSource 删除一个来源。
+func (m *AdBlockModel) RemoveSource(sourceID string) {
+	m.mutate("The source could not be removed", func() error { return m.Service.RemoveSource(sourceID) })
+}
+
+// AddWhitelist 把输入框里的域名加进白名单。
+func (m *AdBlockModel) AddWhitelist() {
+	if m.Service == nil {
+		return
+	}
+	err := m.Service.AddWhitelist(m.WhitelistInput)
+	m.finish("The whitelist could not be changed", err)
+	if err == nil {
+		m.WhitelistInput = ""
+	}
+}
+
+// RemoveWhitelist 把一个域名从白名单里去掉。
+func (m *AdBlockModel) RemoveWhitelist(domain string) {
+	m.mutate("The whitelist could not be changed", func() error { return m.Service.RemoveWhitelist(domain) })
+}
+
+// RefreshSource 刷新一个来源。联网操作放后台，界面显示进度。
+func (m *AdBlockModel) RefreshSource(sourceID string) {
+	if m.Service == nil || m.closed.Load() {
+		return
+	}
+	m.beginRefresh("Refreshing the source…")
+	m.Async(func() {
+		err := m.Service.Refresh(m.refreshCtx, sourceID)
+		m.dispatch(func() {
+			m.finish("The source could not be refreshed", err)
+			m.endRefresh()
+		})
+	})
+}
+
+// RefreshAll 刷新所有启用的来源。
+func (m *AdBlockModel) RefreshAll() {
+	if m.Service == nil || m.closed.Load() {
+		return
+	}
+	m.beginRefresh("Refreshing the sources…")
+	m.Async(func() {
+		results := m.Service.RefreshAll(m.refreshCtx)
+		var failures []string
+		for _, result := range results {
+			if result.Err != nil {
+				failures = append(failures, result.Err.Error())
+			}
+		}
+		m.dispatch(func() {
+			if len(failures) > 0 {
+				m.finish("Some sources could not be refreshed", fmt.Errorf("%s", strings.Join(failures, "\n")))
+			} else {
+				m.finish("", nil)
+			}
+			m.endRefresh()
+		})
+	})
+}
+
+// mutate 执行一次会改配置的操作。
+func (m *AdBlockModel) mutate(headline string, operation func() error) {
+	if m.Service == nil {
+		return
+	}
+	m.finish(headline, operation())
+}
+
+// finish 记下结果并刷新快照。
+func (m *AdBlockModel) finish(headline string, err error) {
+	if err != nil {
+		m.Problem = adBlockProblem(headline, err)
+		m.Info = ""
+	} else {
+		m.Problem = nil
+		// 成功就清掉上一次的提示：否则「自动刷新还关着」那句话会在用户
+		// 随后打开开关之后继续留在通知位里，说着与事实相反的话。
+		m.Info = ""
+	}
+	m.Load()
+}
+
+// beginRefresh / endRefresh 管理进度说明。
+func (m *AdBlockModel) beginRefresh(label string) {
+	m.BusyLabel = label
+	m.Problem = nil
+}
+
+func (m *AdBlockModel) endRefresh() {
+	m.BusyLabel = ""
+}
+
+func (m *AdBlockModel) dispatch(fn func()) {
+	if m.closed.Load() {
+		return
+	}
+	if m.Dispatch != nil {
+		m.Dispatch(fn)
+		return
+	}
+	fn()
+}
+
+// adBlockProblem 把服务的错误翻译成界面问题。
+//
+// 原因直接写进 Message：校验类错误（「地址没有协议」「域名里有通配符」）
+// 的原因就是用户要看的，藏进可展开的 Detail 里等于没告诉他。Detail 保留
+// 完整文本。
+func adBlockProblem(headline string, err error) *app.UIError {
+	if err == nil {
+		return nil
+	}
+	reason := err.Error()
+	if index := strings.IndexByte(reason, '\n'); index >= 0 {
+		reason = reason[:index]
+	}
+	return &app.UIError{
+		Kind:    app.ErrorWrite,
+		Message: headline + ": " + reason,
+		Detail:  err.Error(),
+		Cause:   err,
+	}
+}
+
+// Notifications 暴露页面当前的通知，交给壳层统一展示（#92）。
+//
+// 抓取失败、解析出 0 条规则这类问题走统一通知位，页面不另起横幅。
+func (m *AdBlockModel) Notifications() []Notification {
+	var items []Notification
+	if m.Service == nil {
+		items = append(items, Notification{
+			ID:       "adblock.unavailable",
+			Scope:    "Ad Blocking",
+			Severity: SeverityError,
+			Message:  "Ad blocking is unavailable",
+			Detail:   m.UnavailableReason,
+		})
+		return items
+	}
+	if m.Problem != nil {
+		items = append(items, Notification{
+			ID:       "adblock.problem",
+			Key:      problemKey(m.Problem),
+			Scope:    "Ad Blocking",
+			Severity: severityForProblem(m.Problem),
+			Message:  m.Problem.Message,
+			Detail:   m.Problem.Detail,
+			Dismiss:  func() { m.Problem = nil },
+		})
+	}
+	if m.Info != "" {
+		items = append(items, Notification{
+			ID:       "adblock.info",
+			Scope:    "Ad Blocking",
+			Severity: SeverityNotice,
+			Message:  m.Info,
+			Dismiss:  func() { m.Info = "" },
+		})
+	}
+	for index, issue := range m.Issues {
+		items = append(items, Notification{
+			ID:       fmt.Sprintf("adblock.issue.%d", index),
+			Key:      issue.Code + "\n" + issue.Message,
+			Scope:    "Ad Blocking",
+			Severity: adBlockIssueSeverity(issue.Severity),
+			Message:  issue.Message,
+			Detail:   issue.Detail,
+		})
+	}
+	return items
+}
+
+func adBlockIssueSeverity(severity adblock.Severity) Severity {
+	if severity == adblock.SeverityError {
+		return SeverityError
+	}
+	return SeverityWarning
+}
+
+// —— 纯函数：把状态翻译成用户能懂的话 ——
+
+// defaultAutoRefreshHours 是打开自动刷新开关却发现间隔为 0 时用的间隔。
+const defaultAutoRefreshHours = 24
+
+// adBlockStatusLine 是状态卡上的一句话。
+//
+// 「开着」不等于「在拦」：DNS 模式没开时规则不会生效；一个来源都没有
+// 规则时也没有东西可拦。这两种情况都要说清楚，不能只显示「已开启」。
+func adBlockStatusLine(state adblock.State, view adblock.View, dnsRunning bool) string {
+	if !state.Enabled {
+		return "Off"
+	}
+	if !dnsRunning {
+		return "On, but DNS mode is off, so nothing is being blocked"
+	}
+	rules := view.ZeroAddress + view.NXDomain
+	if rules == 0 {
+		return "On, but no rules are loaded"
+	}
+	// 只数启用的来源：暂停的来源一条都不拦，说「from 3 sources」会骗人
+	// （AI Review）。
+	active := 0
+	for _, source := range state.Sources {
+		if source.Enabled {
+			active++
+		}
+	}
+	noun := "sources"
+	if active == 1 {
+		noun = "source"
+	}
+	return fmt.Sprintf("On · %s rules from %d %s", formatCount(rules), active, noun)
+}
+
+// adBlockDependencyNotice 说明广告屏蔽依赖 DNS 模式。
+//
+// 这句话必须一直在：用户开了广告屏蔽却没开 DNS 模式时，界面上要直接写
+// 明白，而不是让他以为广告已经被挡住了。
+func adBlockDependencyNotice(dnsRunning bool) string {
+	if dnsRunning {
+		return "Ad blocking only works while DNS mode is on."
+	}
+	return "Ad blocking only works while DNS mode is on. Turn DNS mode on for it to take effect."
+}
+
+// adBlockSourceLine 是一个来源的一行说明。
+func adBlockSourceLine(source adblock.Source) string {
+	parts := []string{source.Name}
+	if !source.Enabled {
+		parts = append(parts, "Paused")
+		return strings.Join(parts, " · ")
+	}
+	if source.LastError != nil && *source.LastError != "" {
+		parts = append(parts, "Last refresh failed: "+*source.LastError)
+		return strings.Join(parts, " · ")
+	}
+	if source.LastFetchedAt == nil {
+		parts = append(parts, "not fetched yet")
+		return strings.Join(parts, " · ")
+	}
+	parts = append(parts, formatCount(source.RuleCount)+" rules")
+	parts = append(parts, "updated "+source.LastFetchedAt.Local().Format("2006-01-02 15:04"))
+	return strings.Join(parts, " · ")
+}
+
+// adBlockStatsLine 是拦截统计的一行说明。
+func adBlockStatsLine(stats adblock.Stats) string {
+	return fmt.Sprintf(
+		"Blocked %s · Blocked with no such domain %s · Allowed by the whitelist %s · Looked up and allowed %s",
+		formatCount(int(stats.HitsZeroAddress)),
+		formatCount(int(stats.HitsNXDomain)),
+		formatCount(int(stats.HitsWhitelist)),
+		formatCount(int(stats.Misses)),
+	)
+}
+
+// adBlockResponseLabel 是应答方式的用户说法。
+func adBlockResponseLabel(response adblock.Response) string {
+	switch response {
+	case adblock.ResponseNXDomain:
+		return "Report no such domain"
+	default:
+		return "Answer with an empty address"
+	}
+}
+
+// adBlockFormatLabel 是列表格式的用户说法。
+func adBlockFormatLabel(format adblock.Format) string {
+	switch format {
+	case adblock.FormatDomains:
+		return "One domain per line"
+	default:
+		return "Hosts file"
+	}
+}
+
+// formatCount 给数字加千分位。
+func formatCount(value int) string {
+	digits := fmt.Sprintf("%d", value)
+	if value < 0 {
+		digits = digits[1:]
+	}
+	var builder strings.Builder
+	for index, digit := range digits {
+		if index > 0 && (len(digits)-index)%3 == 0 {
+			builder.WriteByte(',')
+		}
+		builder.WriteRune(digit)
+	}
+	if value < 0 {
+		return "-" + builder.String()
+	}
+	return builder.String()
+}

@@ -22,6 +22,9 @@ const (
 	navHistory
 	navSystemHosts
 	navData
+	// navAdBlock 是 DNS 模式的二级入口（#109）：广告屏蔽依赖 DNS 模式，
+	// 不是和 Hosts / DNS 并列的第三种模式。
+	navAdBlock
 )
 
 // lightState 是导航状态灯的状态。
