@@ -48,7 +48,13 @@ type AdBlockModel struct {
 	NewFormat      adblock.Format
 	WhitelistInput string
 	// IntervalInput 是自动刷新间隔的输入框（文本）。
+	//
+	// 它是**草稿**：`Load()` 每帧都会被调用，不能拿状态去覆盖用户正在
+	// 输入的内容（AI Review：否则输入的 "6" 下一帧就被旧值冲掉，Apply
+	// 永远读到旧值）。只在首次加载与成功提交之后才同步。
 	IntervalInput string
+	// intervalInitialized 表示输入框已经从状态同步过一次。
+	intervalInitialized bool
 
 	// State / Rules / Stats / Issues 是最近一次从服务读回来的快照。
 	State  adblock.State
@@ -81,8 +87,10 @@ func (m *AdBlockModel) Load() {
 	m.Rules = m.Service.View()
 	m.Stats = m.Service.Stats()
 	m.Issues = m.Service.Issues()
-	// 间隔输入框跟着状态走：服务里的值才是真的。
-	m.IntervalInput = fmt.Sprintf("%d", m.State.RefreshIntervalHours)
+	if !m.intervalInitialized {
+		m.IntervalInput = fmt.Sprintf("%d", m.State.RefreshIntervalHours)
+		m.intervalInitialized = true
+	}
 }
 
 // dnsRunning 报告 DNS 模式是否在跑。
@@ -113,6 +121,24 @@ func (m *AdBlockModel) SetAutoRefresh(enabled bool, intervalHours int) {
 	m.mutate("The automatic refresh could not be changed", func() error {
 		return m.Service.SetAutoRefresh(enabled, intervalHours)
 	})
+}
+
+// SetAutoRefreshEnabled 只切自动刷新的开关。
+//
+// 间隔是 0 的时候打开开关什么也不会发生（间隔 0 就是不自动刷新），所以
+// 打开时把间隔恢复成 24 小时；否则复选框勾着、实际不刷新，用户会以为
+// 它在自动跑（AI Review）。
+func (m *AdBlockModel) SetAutoRefreshEnabled(enabled bool) {
+	hours := m.State.RefreshIntervalHours
+	if enabled && hours == 0 {
+		hours = defaultAutoRefreshHours
+	}
+	m.SetAutoRefresh(enabled, hours)
+}
+
+// autoRefreshOn 报告界面上「自动刷新」复选框该显示成什么。
+func (m *AdBlockModel) autoRefreshOn() bool {
+	return m.State.AutoRefreshEnabled && m.State.RefreshIntervalHours > 0
 }
 
 // AddSource 按表单添加一个来源。成功后清空表单，失败时留着让用户改。
@@ -317,6 +343,9 @@ func adBlockIssueSeverity(severity adblock.Severity) Severity {
 
 // —— 纯函数：把状态翻译成用户能懂的话 ——
 
+// defaultAutoRefreshHours 是打开自动刷新开关却发现间隔为 0 时用的间隔。
+const defaultAutoRefreshHours = 24
+
 // adBlockStatusLine 是状态卡上的一句话。
 //
 // 「开着」不等于「在拦」：DNS 模式没开时规则不会生效；一个来源都没有
@@ -332,7 +361,19 @@ func adBlockStatusLine(state adblock.State, view adblock.View, dnsRunning bool) 
 	if rules == 0 {
 		return "On, but no rules are loaded"
 	}
-	return fmt.Sprintf("On · %s rules from %d sources", formatCount(rules), len(state.Sources))
+	// 只数启用的来源：暂停的来源一条都不拦，说「from 3 sources」会骗人
+	// （AI Review）。
+	active := 0
+	for _, source := range state.Sources {
+		if source.Enabled {
+			active++
+		}
+	}
+	noun := "sources"
+	if active == 1 {
+		noun = "source"
+	}
+	return fmt.Sprintf("On · %s rules from %d %s", formatCount(rules), active, noun)
 }
 
 // adBlockDependencyNotice 说明广告屏蔽依赖 DNS 模式。

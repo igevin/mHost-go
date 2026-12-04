@@ -121,6 +121,11 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 	// 广告屏蔽：服务起不来时也要有页面，页面上说明原因 —— 入口藏起来
 	// 用户就找不到开关，也不知道为什么。
 	model.AdBlock = NewAdBlockModel(boot.AdBlock)
+	// 后台任务与回到界面线程的通道必须和壳层一致：否则刷新跑完后会在
+	// 后台线程直接写模型，界面线程同时在读 —— 真实的数据竞争
+	// （AI Review）。
+	model.AdBlock.Async = model.Async
+	model.AdBlock.Dispatch = model.Dispatch
 	model.AdBlock.DNSRunning = func() bool {
 		return model.DNS != nil && model.DNS.Runtime != nil && model.DNS.Runtime.Running()
 	}
@@ -1304,6 +1309,9 @@ func (m *AlphaModel) SetDispatch(fn func(func())) {
 	m.Hosts.SetDispatch(fn)
 	if m.DNS != nil {
 		m.DNS.SetDispatch(fn)
+	}
+	if m.AdBlock != nil {
+		m.AdBlock.Dispatch = fn
 	}
 }
 

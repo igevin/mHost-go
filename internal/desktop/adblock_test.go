@@ -281,17 +281,25 @@ func TestAdBlockStatusLine(t *testing.T) {
 		},
 		{
 			name:       "on without rules",
-			state:      adblock.State{Enabled: true, Sources: []adblock.Source{{}, {}}},
+			state:      adblock.State{Enabled: true, Sources: []adblock.Source{{Enabled: true}, {Enabled: true}}},
 			view:       adblock.View{Enabled: true},
 			dnsRunning: true,
 			want:       "On, but no rules are loaded",
 		},
 		{
 			name:       "on",
-			state:      adblock.State{Enabled: true, Sources: []adblock.Source{{}, {}}},
+			state:      adblock.State{Enabled: true, Sources: []adblock.Source{{Enabled: true}, {Enabled: true}}},
 			view:       adblock.View{Enabled: true, ZeroAddress: 1200, NXDomain: 300},
 			dnsRunning: true,
 			want:       "On · 1,500 rules from 2 sources",
+		},
+		{
+			// 暂停的来源一条都不拦：说「from 2 sources」会骗人。
+			name:       "paused sources are not counted",
+			state:      adblock.State{Enabled: true, Sources: []adblock.Source{{Enabled: true}, {Enabled: false}}},
+			view:       adblock.View{Enabled: true, ZeroAddress: 1500},
+			dnsRunning: true,
+			want:       "On · 1,500 rules from 1 source",
 		},
 	}
 	for _, testCase := range cases {
@@ -445,6 +453,67 @@ func TestAdBlockModelKeepsWorkingWithoutADNSRuntime(t *testing.T) {
 
 var _ = context.Background // 保留 context 依赖（刷新操作用）
 
+// TestAdBlockIntervalInputIsADraft 间隔输入框是草稿：渲染每帧都会调
+// Load()，不能拿状态去覆盖用户正在输入的内容（AI Review：否则输入的 "6"
+// 下一帧就被旧值冲掉，Apply 永远读到旧值）。
+func TestAdBlockIntervalInputIsADraft(t *testing.T) {
+	model, _ := newAdBlockModel(t, true)
+	if model.IntervalInput != "24" {
+		t.Fatalf("input = %q, want it initialized from the state", model.IntervalInput)
+	}
+
+	model.IntervalInput = "6"
+	model.Load()
+	model.Load()
+	if model.IntervalInput != "6" {
+		t.Fatalf("input = %q, want the draft kept across frames", model.IntervalInput)
+	}
+
+	model.CommitInterval()
+	if model.Problem != nil {
+		t.Fatalf("problem = %+v", model.Problem)
+	}
+	if model.State.RefreshIntervalHours != 6 {
+		t.Fatalf("state = %+v, want 6 hours", model.State)
+	}
+}
+
+func TestAdBlockCommitIntervalRejectsNonNumbers(t *testing.T) {
+	model, _ := newAdBlockModel(t, true)
+	model.IntervalInput = "every day"
+	model.CommitInterval()
+	if model.Problem == nil || !strings.Contains(model.Problem.Message, "not a number") {
+		t.Fatalf("problem = %+v", model.Problem)
+	}
+	if model.State.RefreshIntervalHours != 24 {
+		t.Fatalf("state = %+v, want it unchanged", model.State)
+	}
+}
+
+// TestAdBlockZeroIntervalTurnsAutomaticRefreshOff 间隔 0 就是不自动刷新：
+// 这时复选框不能还勾着，否则用户以为它在自动跑（AI Review）。
+func TestAdBlockZeroIntervalTurnsAutomaticRefreshOff(t *testing.T) {
+	model, _ := newAdBlockModel(t, true)
+	if !model.autoRefreshOn() {
+		t.Fatalf("state = %+v, want automatic refresh on by default", model.State)
+	}
+
+	model.IntervalInput = "0"
+	model.CommitInterval()
+	if model.State.AutoRefreshEnabled || model.State.RefreshIntervalHours != 0 {
+		t.Fatalf("state = %+v, want automatic refresh off", model.State)
+	}
+	if model.autoRefreshOn() {
+		t.Fatal("the checkbox must not stay ticked with an interval of 0")
+	}
+
+	// 间隔是 0 的时候打开开关：恢复成 24 小时，否则勾了也没用。
+	model.SetAutoRefreshEnabled(true)
+	if !model.State.AutoRefreshEnabled || model.State.RefreshIntervalHours != defaultAutoRefreshHours {
+		t.Fatalf("state = %+v, want it back to %d hours", model.State, defaultAutoRefreshHours)
+	}
+}
+
 // —— 壳层接线：DNS 的二级入口 ——
 
 func TestAdBlockingIsASecondaryEntryOfDNSMode(t *testing.T) {
@@ -492,6 +561,32 @@ func TestShellNotificationsIncludeAdBlockingOnlyOnItsPage(t *testing.T) {
 		if item.Scope != "Ad Blocking" {
 			t.Fatalf("notification = %+v, want the page scope", item)
 		}
+	}
+}
+
+// TestShellWiresAdBlockThreads 回到界面线程的通道必须和壳层一致：否则
+// 刷新跑完后会在后台线程直接写模型，界面线程同时在读 —— 真实的数据竞争
+// （AI Review）。
+//
+// Async 不单独断言：页面自带的默认实现（go fn()）与壳层的默认实现等价，
+// 真正不能省的是 Dispatch —— 后台任务写模型之前必须回到界面线程。
+func TestShellWiresAdBlockThreads(t *testing.T) {
+	service, err := adblocksvc.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	t.Cleanup(service.Close)
+	hostsService, _ := newRealHostsService(t)
+	model := NewAlphaModel(&alphaboot.Result{Service: hostsService, AdBlock: service}, nil)
+
+	if model.AdBlock.Dispatch == nil {
+		t.Fatal("the ad block page must have a dispatch channel")
+	}
+	dispatched := 0
+	model.SetDispatch(func(fn func()) { dispatched++; fn() })
+	model.AdBlock.Dispatch(func() {})
+	if dispatched != 1 {
+		t.Fatalf("dispatched = %d, want SetDispatch to reach the ad block page", dispatched)
 	}
 }
 

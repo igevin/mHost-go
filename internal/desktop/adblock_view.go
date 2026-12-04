@@ -63,10 +63,10 @@ func (m *AdBlockModel) statusCard(c *ui.Context) {
 				FontSize(fontCaption).TextColor(theme.TextMuted)
 		})
 
-		auto := m.State.AutoRefreshEnabled
+		auto := m.autoRefreshOn()
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			if ui.Checkbox(c, &auto, "Refresh the sources automatically").Clicked() {
-				m.SetAutoRefresh(auto, m.State.RefreshIntervalHours)
+				m.SetAutoRefreshEnabled(auto)
 			}
 			ui.Text(c, "every").FontSize(fontSecondary).TextColor(theme.TextMuted)
 			ui.TextInput(c, &m.IntervalInput).Placeholder("hours").Width(72)
@@ -226,5 +226,7 @@ func (m *AdBlockModel) CommitInterval() {
 		}
 		return
 	}
-	m.SetAutoRefresh(m.State.AutoRefreshEnabled, hours)
+	// 间隔 0 就是不自动刷新：这时开关也要关掉，否则复选框勾着、实际不
+	// 刷新，用户会以为它在自动跑。
+	m.SetAutoRefresh(hours > 0, hours)
 }
