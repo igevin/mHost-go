@@ -544,6 +544,76 @@ func TestAdBlockApplyDoesNotTurnAutomaticRefreshBackOn(t *testing.T) {
 	}
 }
 
+// TestAdBlockModelCloseStopsPendingRefreshes 页面关闭后：不再发起刷新，
+// 后台结果也不再写回模型（窗口已经销毁了）。不做这两件事的话，用户在
+// 刷新途中退出，后台 goroutine 会继续抓取（最长 30 秒）再 dispatch 回销毁
+// 的窗口（AI Review）。
+func TestAdBlockModelCloseStopsPendingRefreshes(t *testing.T) {
+	model, _ := newAdBlockModel(t, true)
+	model.NewName = "list"
+	model.NewURL = "http://127.0.0.1:1/hosts"
+	model.AddSource()
+	id := model.State.Sources[0].ID
+
+	updates := make(chan func(), 4)
+	model.Async = func(fn func()) { go fn() }
+	model.Dispatch = func(fn func()) { updates <- fn }
+	model.RefreshAll()
+	model.Close()
+
+	// 关闭之后不再接受新的刷新：进度说明不该再冒出来。
+	model.BusyLabel = ""
+	model.RefreshSource(id)
+	model.RefreshAll()
+	if model.BusyLabel != "" {
+		t.Fatalf("busy label = %q, want no new refresh after Close", model.BusyLabel)
+	}
+
+	select {
+	case <-updates:
+		t.Fatal("a closed page must not hand results back to the window")
+	case <-time.After(time.Second):
+	}
+	if model.Problem != nil {
+		t.Fatalf("problem = %+v, want nothing applied after Close", model.Problem)
+	}
+	if model.State.Sources[0].LastError != nil {
+		t.Fatalf("source = %+v, want no result applied after Close", model.State.Sources[0])
+	}
+}
+
+// TestAdBlockSuccessClearsTheStaleInfo 成功之后不能留着上一次的提示：
+// 「自动刷新还关着」那句话会在用户随后打开开关之后继续留在通知位里，
+// 说着与事实相反的话（AI Review）。
+func TestAdBlockSuccessClearsTheStaleInfo(t *testing.T) {
+	model, _ := newAdBlockModel(t, true)
+	model.SetAutoRefreshEnabled(false)
+	model.IntervalInput = "12"
+	model.CommitInterval()
+	if !strings.Contains(model.Info, "off") {
+		t.Fatalf("info = %q, want the hint about automatic refresh being off", model.Info)
+	}
+
+	model.SetAutoRefreshEnabled(true)
+	if model.Info != "" {
+		t.Fatalf("info = %q, want it cleared once automatic refresh is on", model.Info)
+	}
+}
+
+// TestAdBlockToggleKeepsAnUnappliedIntervalDraft 勾选/取消自动刷新不能冲掉
+// 用户还没点 Apply 的间隔草稿（AI Review）。
+func TestAdBlockToggleKeepsAnUnappliedIntervalDraft(t *testing.T) {
+	model, _ := newAdBlockModel(t, true)
+	model.IntervalInput = "6"
+	model.SetAutoRefreshEnabled(false)
+	if model.IntervalInput != "6" {
+		t.Fatalf("input = %q, want the draft kept", model.IntervalInput)
+	}
+	if model.State.RefreshIntervalHours != 24 {
+		t.Fatalf("state = %+v, want the draft not applied", model.State)
+	}
+}
+
 // —— 壳层接线：DNS 的二级入口 ——
 
 func TestAdBlockingIsASecondaryEntryOfDNSMode(t *testing.T) {

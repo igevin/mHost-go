@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"github.com/igevin/mHost-go/internal/adblock"
 	app "github.com/igevin/mHost-go/internal/app"
@@ -56,6 +57,13 @@ type AdBlockModel struct {
 	// intervalInitialized 表示输入框已经从状态同步过一次。
 	intervalInitialized bool
 
+	// closed 表示页面已经关闭：之后不再发起刷新，也不再把后台结果写回
+	// 模型（窗口已经销毁了）。
+	closed atomic.Bool
+	// refreshCtx 是刷新用的上下文，Close 时取消。
+	refreshCtx    context.Context
+	refreshCancel context.CancelFunc
+
 	// State / Rules / Stats / Issues 是最近一次从服务读回来的快照。
 	State  adblock.State
 	Rules  adblock.View
@@ -65,12 +73,26 @@ type AdBlockModel struct {
 
 // NewAdBlockModel 构造页面。
 func NewAdBlockModel(service *adblocksvc.Service) *AdBlockModel {
+	refreshCtx, refreshCancel := context.WithCancel(context.Background())
 	return &AdBlockModel{
-		Service:     service,
-		Async:       func(fn func()) { go fn() },
-		Dispatch:    func(fn func()) { fn() },
-		NewResponse: adblock.ResponseZeroAddress,
-		NewFormat:   adblock.FormatHosts,
+		Service:       service,
+		Async:         func(fn func()) { go fn() },
+		Dispatch:      func(fn func()) { fn() },
+		NewResponse:   adblock.ResponseZeroAddress,
+		NewFormat:     adblock.FormatHosts,
+		refreshCtx:    refreshCtx,
+		refreshCancel: refreshCancel,
+	}
+}
+
+// Close 停掉进行中的刷新，并让之后的后台结果不再写回模型。
+//
+// 不做这两件事的话，用户在刷新途中退出应用，后台 goroutine 会继续联网
+// 抓取（最长 30 秒），再把结果 dispatch 回已经销毁的窗口（AI Review）。
+func (m *AdBlockModel) Close() {
+	m.closed.Store(true)
+	if m.refreshCancel != nil {
+		m.refreshCancel()
 	}
 }
 
@@ -129,14 +151,15 @@ func (m *AdBlockModel) SetAutoRefresh(enabled bool, intervalHours int) {
 // 打开时把间隔恢复成 24 小时；否则复选框勾着、实际不刷新，用户会以为
 // 它在自动跑（AI Review）。
 func (m *AdBlockModel) SetAutoRefreshEnabled(enabled bool) {
-	hours := m.State.RefreshIntervalHours
+	previous := m.State.RefreshIntervalHours
+	hours := previous
 	if enabled && hours == 0 {
 		hours = defaultAutoRefreshHours
 	}
 	m.SetAutoRefresh(enabled, hours)
-	if m.Problem == nil {
-		// 输入框跟着实际生效的值走：恢复成 24 小时之后不能还显示 0
-		// （AI Review：勾选 + 「0 hours」与实际生效的 24 小时矛盾）。
+	// 只在生效的间隔真的变了时才回写输入框：否则用户改了一半的草稿
+	// （输入 6 还没点 Apply）会被一次勾选冲掉（AI Review）。
+	if m.Problem == nil && m.State.RefreshIntervalHours != previous {
 		m.IntervalInput = fmt.Sprintf("%d", m.State.RefreshIntervalHours)
 	}
 }
@@ -195,12 +218,12 @@ func (m *AdBlockModel) RemoveWhitelist(domain string) {
 
 // RefreshSource 刷新一个来源。联网操作放后台，界面显示进度。
 func (m *AdBlockModel) RefreshSource(sourceID string) {
-	if m.Service == nil {
+	if m.Service == nil || m.closed.Load() {
 		return
 	}
 	m.beginRefresh("Refreshing the source…")
 	m.Async(func() {
-		err := m.Service.Refresh(context.Background(), sourceID)
+		err := m.Service.Refresh(m.refreshCtx, sourceID)
 		m.dispatch(func() {
 			m.finish("The source could not be refreshed", err)
 			m.endRefresh()
@@ -210,12 +233,12 @@ func (m *AdBlockModel) RefreshSource(sourceID string) {
 
 // RefreshAll 刷新所有启用的来源。
 func (m *AdBlockModel) RefreshAll() {
-	if m.Service == nil {
+	if m.Service == nil || m.closed.Load() {
 		return
 	}
 	m.beginRefresh("Refreshing the sources…")
 	m.Async(func() {
-		results := m.Service.RefreshAll(context.Background())
+		results := m.Service.RefreshAll(m.refreshCtx)
 		var failures []string
 		for _, result := range results {
 			if result.Err != nil {
@@ -248,6 +271,9 @@ func (m *AdBlockModel) finish(headline string, err error) {
 		m.Info = ""
 	} else {
 		m.Problem = nil
+		// 成功就清掉上一次的提示：否则「自动刷新还关着」那句话会在用户
+		// 随后打开开关之后继续留在通知位里，说着与事实相反的话。
+		m.Info = ""
 	}
 	m.Load()
 }
@@ -263,6 +289,9 @@ func (m *AdBlockModel) endRefresh() {
 }
 
 func (m *AdBlockModel) dispatch(fn func()) {
+	if m.closed.Load() {
+		return
+	}
 	if m.Dispatch != nil {
 		m.Dispatch(fn)
 		return

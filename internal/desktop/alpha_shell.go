@@ -1302,6 +1302,10 @@ func (m *AlphaModel) Close() error {
 	if m.Boot != nil && m.Boot.AdBlock != nil {
 		m.Boot.AdBlock.Close()
 	}
+	// 页面自己也关：取消进行中的刷新，并让后台结果不再写回已销毁的窗口。
+	if m.AdBlock != nil {
+		m.AdBlock.Close()
+	}
 	return m.Hosts.Close()
 }
 func (m *AlphaModel) SetDispatch(fn func(func())) {
