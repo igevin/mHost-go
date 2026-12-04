@@ -83,6 +83,11 @@ type DNSWorkbenchModel struct {
 	OnProfileSaved func()
 	// OnProblem 把问题交给壳层（跨页可见的横幅）。
 	OnProblem func(*app.UIError)
+	// AdBlock 是广告屏蔽页面：DNS 页上要显示它的状态并给出入口
+	// （#134：只放在二级导航的小字按钮里，用户找不到）。
+	AdBlock *AdBlockModel
+	// OnOpenAdBlocking 打开广告屏蔽页面。
+	OnOpenAdBlocking func()
 	// recovering 表示启动恢复还在跑：这时不能开启新的 DNS 会话 ——
 	// 恢复会把刚接管的系统 DNS 撤掉，界面却显示运行中。
 	recovering atomic.Bool

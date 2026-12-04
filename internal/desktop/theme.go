@@ -96,6 +96,8 @@ const (
 	iconStatus = 12
 	// iconLarge 是导航模式图标与状态卡 hero 的状态灯。
 	iconLarge = 14
+	// iconSmall 是二级入口的状态灯。
+	iconSmall = 10
 )
 
 // statusDot 画一个状态圆点：导航状态灯、状态卡 hero、回执共用。

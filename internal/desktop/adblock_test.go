@@ -10,6 +10,8 @@ import (
 	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/app/adblocksvc"
 	"github.com/igevin/mHost-go/internal/app/alphaboot"
+	"github.com/igevin/mHost-go/internal/app/dnssvc"
+	"github.com/igevin/mHost-go/internal/storage"
 )
 
 // 广告屏蔽页面（#109 PR-B）。
@@ -718,5 +720,97 @@ func TestNewAlphaModelWiresAdBlockAndItsReason(t *testing.T) {
 	}
 	if entries := modeSecondaryEntries(navDNS); len(entries) != 1 {
 		t.Fatalf("the entry must stay visible when ad blocking is unavailable: %+v", entries)
+	}
+}
+
+// —— 入口可发现性（#134）——
+
+func TestAdBlockLightState(t *testing.T) {
+	cases := []struct {
+		name       string
+		service    bool
+		enabled    bool
+		rules      int
+		dnsRunning bool
+		want       lightState
+	}{
+		{name: "unavailable", service: false, want: lightMuted},
+		{name: "off", service: true, enabled: false, want: lightMuted},
+		{name: "on but DNS mode is off", service: true, enabled: true, rules: 10, want: lightWarning},
+		{name: "on without rules", service: true, enabled: true, rules: 0, dnsRunning: true, want: lightWarning},
+		{name: "blocking", service: true, enabled: true, rules: 10, dnsRunning: true, want: lightHealthy},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			model := NewAdBlockModel(nil)
+			if testCase.service {
+				service, err := adblocksvc.New(t.TempDir())
+				if err != nil {
+					t.Fatalf("new service: %v", err)
+				}
+				t.Cleanup(service.Close)
+				model = NewAdBlockModel(service)
+				model.DNSRunning = func() bool { return testCase.dnsRunning }
+				if testCase.enabled {
+					model.SetEnabled(true)
+				}
+				model.Rules = adblock.View{Enabled: testCase.enabled, ZeroAddress: testCase.rules}
+			}
+			if got := model.lightState(); got != testCase.want {
+				t.Fatalf("light = %v, want %v", got, testCase.want)
+			}
+		})
+	}
+}
+
+func TestAdBlockingSecondaryEntryHasAStatusLight(t *testing.T) {
+	service, err := adblocksvc.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	t.Cleanup(service.Close)
+	model := &AlphaModel{AdBlock: NewAdBlockModel(service), Boot: &alphaboot.Result{}}
+
+	light, ok := model.secondaryEntryLight(navAdBlock)
+	if !ok {
+		t.Fatal("the Ad Blocking entry must carry a status light")
+	}
+	if light != model.AdBlock.lightState() {
+		t.Fatalf("light = %v, want it to follow the page state", light)
+	}
+	if _, ok := model.secondaryEntryLight(navHistory); ok {
+		t.Fatal("History must not get a light")
+	}
+}
+
+// TestDNSModelOffersTheAdBlockingEntry DNS 页上要有广告屏蔽的状态与入口：
+// 藏在二级导航的小字按钮里，用户找不到（真机反馈 #134）。
+func TestDNSModelOffersTheAdBlockingEntry(t *testing.T) {
+	service, err := adblocksvc.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	t.Cleanup(service.Close)
+	hostsService, _ := newRealHostsService(t)
+	dnsService := dnssvc.New(t.TempDir(), storage.NewOSVolume())
+	model := NewAlphaModel(&alphaboot.Result{
+		Service: hostsService,
+		DNS:     dnsService,
+		AdBlock: service,
+	}, nil)
+
+	if model.DNS == nil {
+		t.Fatal("the DNS page is missing")
+	}
+	if model.DNS.AdBlock == nil || model.DNS.AdBlock != model.AdBlock {
+		t.Fatalf("the DNS page must know the ad blocking page: %+v", model.DNS.AdBlock)
+	}
+	if model.DNS.OnOpenAdBlocking == nil {
+		t.Fatal("the DNS page must be able to open Ad Blocking")
+	}
+	model.SelectedNav = navDNS
+	model.DNS.OnOpenAdBlocking()
+	if model.SelectedNav != navAdBlock {
+		t.Fatalf("selected nav = %d, want the Ad Blocking page", model.SelectedNav)
 	}
 }

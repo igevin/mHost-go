@@ -132,6 +132,7 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 	if boot.AdBlock == nil {
 		model.AdBlock.UnavailableReason = adBlockUnavailableReason(boot.Issues)
 	}
+
 	if boot.DNS != nil {
 		dns := NewDNSWorkbenchModel(boot.DNS)
 		dns.Admin = boot.DNS
@@ -167,6 +168,12 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 			model.problem = problem
 		}
 		model.DNS = dns
+	}
+	// DNS 页上要有广告屏蔽的状态与入口（#134）：必须等 DNS 页面建好之后
+	// 再接。
+	if model.DNS != nil {
+		model.DNS.AdBlock = model.AdBlock
+		model.DNS.OnOpenAdBlocking = func() { model.SelectedNav = navAdBlock }
 	}
 	return model
 }
@@ -452,6 +459,17 @@ func modeSecondaryEntries(mode int) []secondaryEntry {
 	}
 }
 
+// secondaryEntryLight 返回二级入口的状态灯；没有灯的入口返回 false。
+//
+// Ad Blocking 带灯：它是一个功能，不是一个附属视图 —— 只靠文字用户不会
+// 注意到它开着没有（#134）。
+func (m *AlphaModel) secondaryEntryLight(index int) (lightState, bool) {
+	if index == navAdBlock && m.AdBlock != nil {
+		return m.AdBlock.lightState(), true
+	}
+	return lightNone, false
+}
+
 // secondaryNav 渲染当前模式的二级入口。
 func (m *AlphaModel) secondaryNav(c *ui.Context) {
 	entries := modeSecondaryEntries(m.selectedMode())
@@ -469,6 +487,9 @@ func (m *AlphaModel) secondaryNav(c *ui.Context) {
 				m.SelectedNav = entry.index
 			}
 			item.Children(func() {
+				if light, ok := m.secondaryEntryLight(entry.index); ok {
+					statusDot(c, lightColor(light, c.Theme()), iconSmall)
+				}
 				text := ui.Text(c, entry.label).FontSize(fontSecondary)
 				if selected {
 					text.Bold()
