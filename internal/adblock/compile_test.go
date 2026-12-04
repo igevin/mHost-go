@@ -352,6 +352,30 @@ func TestCompileRulesReportsASourceWithoutURL(t *testing.T) {
 	if len(issues) != 1 || issues[0].Code != "source_without_url" {
 		t.Fatalf("issues = %+v", issues)
 	}
+	// 文案不能说「blocks nothing」：带缓存的来源其实还在拦。
+	if strings.Contains(issues[0].Message, "blocks nothing") {
+		t.Fatalf("the message claims the source blocks nothing, but its cached rules apply: %+v", issues[0])
+	}
+	if !strings.Contains(issues[0].Message, "never be refreshed") {
+		t.Fatalf("message = %q, want it to say the source cannot be refreshed", issues[0].Message)
+	}
+}
+
+// TestCompileRulesReportsAnEmptyURLOnADisabledSource 停用的来源缺 URL 也要
+// 报：这是配置问题，与启用与否无关 —— 否则用户打开它的时候才发现它永远
+// 抓不到东西。
+func TestCompileRulesReportsAnEmptyURLOnADisabledSource(t *testing.T) {
+	store := NewStore(t.TempDir())
+	state := stateWithSources(t, Source{ID: "11111111-1111-4111-8111-111111111111", Name: "off", Enabled: false})
+	state.Sources[0].URL = ""
+
+	rules, issues := CompileRules(store, state)
+	if len(rules.ZeroAddress) != 0 || len(rules.NXDomain) != 0 {
+		t.Fatalf("rules = %+v", rules)
+	}
+	if len(issues) != 1 || issues[0].Code != "source_without_url" {
+		t.Fatalf("issues = %+v, want one source_without_url", issues)
+	}
 }
 
 // TestLoadAndCompileRulesDoNotDuplicateIssues 同一个问题不会被报两次：

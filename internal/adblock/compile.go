@@ -46,16 +46,18 @@ func CompileRules(store *Store, state State) (Rules, []Issue) {
 	rules := Rules{}
 
 	for _, source := range state.Sources {
-		if !source.Enabled {
-			continue
-		}
+		// 没有 URL 是配置问题，与启用与否无关：停用的来源也要报，否则用户
+		// 打开它的时候才发现它永远抓不到东西。
 		if strings.TrimSpace(source.URL) == "" {
 			issues = append(issues, Issue{
 				Code:     "source_without_url",
 				Severity: SeverityWarning,
-				Message:  fmt.Sprintf("source %q has no URL; it can never be fetched and blocks nothing", source.Name),
-				Detail:   "edit the source and give it a blocklist URL, or remove it",
+				Message:  fmt.Sprintf("source %q has no URL, so it can never be refreshed", source.Name),
+				Detail:   "its cached rules (if any) still apply; edit the source to give it a blocklist URL, or remove it",
 			})
+		}
+		if !source.Enabled {
+			continue
 		}
 		if !isUUID(source.ID) {
 			// 结构性问题由 Load 报（`invalid_source_id`）。这里只管行为：不读
