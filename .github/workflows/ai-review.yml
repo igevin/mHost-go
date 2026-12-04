@@ -40,6 +40,21 @@
 #   4. diff 超限的「核心目录」改为 Go 项目的路径集合。
 #   5. 横幅措辞与实际行为严格对应：审查范围与是否截断是两个独立维度，不再
 #      互相覆盖。
+#
+# 触发前提（平台策略，改动前必读）：
+#   GitHub 自 2026-12-02 起在 **public 仓库**默认封禁 pull_request_target
+#   事件（默认 Actions 事件策略，见 GitHub 文档 "Securely using
+#   pull_request_target"）。本工作流要能跑，仓库必须显式配置一条允许该事件
+#   的仓库级 Actions 策略（enforcement=active，事件白名单含
+#   pull_request_target）。
+#
+#   策略失效时的现场：run 结论是 startup_failure、**零个 job**、日志里一行
+#   报错都没有——GitHub 在事件评估阶段就把这次运行掐掉了。PR 上看不到审查
+#   意见，也没有说明原因，很容易被当成「AI 审查没发现问题」。
+#
+#   守卫工作流 .github/workflows/ai-review-guard.yml 盯这条链：判定逻辑在
+#   scripts/check-ai-review-trigger.sh（带单测，CI 里跑），被封时直接报红并
+#   给出修复方法。
 
 name: AI Code Review
 

@@ -67,6 +67,12 @@ jobs:
       - name: Test the release publishing script
         run: bash scripts/publish-release_test.sh
 
+      # AI 审查触发守卫的测试：守卫要在 pull_request_target 被平台策略拦下
+      # 时显式报错，而不是静默放过——被封时的现场是零个 job、零日志，最容
+      # 易被当成「审查没发现问题」。
+      - name: Test the AI review trigger guard
+        run: bash scripts/check-ai-review-trigger_test.sh
+
       # shell 脚本的可移植性：macOS 自带的 bash 3.2 与 Linux 的 bash 5 对
       # 「变量引用后紧跟多字节字符」的解析不同，这类问题在 Linux 上跑不出来，
       # 只有 macOS runner 上才炸（发 v0.1.1-alpha 时在发布说明那步炸过一次）。
