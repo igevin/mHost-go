@@ -104,6 +104,12 @@ type Runtime struct {
 	manualRecovery atomic.Bool
 	// upstreamTier 记录当前上游来自哪一层。
 	upstreamTier atomic.Value
+	// upstreamNote 记录「上游没能重新读到、沿用之前那份」的说明。
+	//
+	// 这不是错误：接管之后探测读不到是常态（系统 DNS 指向我们自己）。
+	// 但完全不说也不行 —— 手里那份可能已经随网络切换失效，用户只看到
+	// 「解析不了」却没有任何原因。
+	upstreamNote atomic.Value
 	// settingsPath 是设置文件路径（为空表示不落盘）。
 	settingsPath string
 	// settingsErr 是设置读不出来时的原因（设置文件坏了）。
@@ -260,9 +266,10 @@ func (r *Runtime) Start(ctx context.Context) error {
 		r.setUpstreamError(reason)
 		r.manager.ReportError(&UpstreamError{Err: reason})
 	} else if refreshErr != nil {
-		// 上游还在（之前读到过），只是这次刷新失败：记下来，别让一次
-		// 瞬时故障把会话掀了。
-		r.manager.ReportError(fmt.Errorf("refresh the DNS upstream: %w", refreshErr))
+		// 上游还在（之前读到过），只是这次刷新失败：不报警（一次瞬时故障
+		// 不该把会话掀了），但状态里要留一条说明。
+		r.refreshUpstreamTier()
+		r.setUpstreamNote(r.retainedUpstreamNote())
 	}
 
 	if err := r.manager.Start(ctx); err != nil {
@@ -368,6 +375,8 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 // Stop 恢复系统 DNS 并关掉本地 DNS server。
 func (r *Runtime) Stop(ctx context.Context) error {
 	r.stopUpstreamWatcher()
+	// 上游的说明属于这一轮会话：关掉之后不该还挂着一行警告。
+	r.setUpstreamNote("")
 	managerErr := r.manager.Stop(ctx)
 	// 恢复失败（尤其是 ErrManualRecoveryRequired）时要记住：那种情况下
 	// 系统 DNS 可能还指着 127.0.0.1，界面必须把它显示出来。
@@ -416,13 +425,45 @@ func (r *Runtime) RefreshUpstream(ctx context.Context) error {
 		//
 		// 真正一个上游都不剩时才记下来：那时未命中规则的域名全部解析
 		// 不了，用户必须知道原因。
+		r.refreshUpstreamTier()
 		if len(r.resolver.Servers()) == 0 {
+			r.setUpstreamNote("")
 			r.setUpstreamError(err)
+			return err
 		}
+		// 手里还有上游：来源说「沿用的是同一张网上次读到的」就是接管后的
+		// 常态，状态卡的来源行已经写明了，不留警告；来源一个可沿用的都
+		// 没有（换了网络、公共兜底被关掉……）才说明「可能已过期」。
+		r.setUpstreamNote(r.retainedUpstreamNote())
 		return err
 	}
 	r.refreshUpstreamTier()
+	r.setUpstreamNote("")
 	return nil
+}
+
+// retainedUpstreamNote 说明「上游没能重新读到」这件事。
+//
+// 来源报告 last_known（同一张网、沿用上次读到的）时返回空串：那是接管
+// 之后的常态，写成警告只会让用户以为出了问题。
+func (r *Runtime) retainedUpstreamNote() string {
+	if r.upstreamTierValue() == string(dnslifecycle.UpstreamTierLastKnown) {
+		return ""
+	}
+	return "The upstream DNS could not be re-read; still using the one read earlier, which may be out of date."
+}
+
+// upstreamTierValue 读当前记录的上游层级。
+func (r *Runtime) upstreamTierValue() string {
+	if tier, ok := r.upstreamTier.Load().(string); ok {
+		return tier
+	}
+	return ""
+}
+
+// setUpstreamNote 记录（或清掉）上游的补充说明。
+func (r *Runtime) setUpstreamNote(note string) {
+	r.upstreamNote.Store(note)
 }
 
 // refreshUpstreamTier 记下上游来自哪一层。
@@ -450,23 +491,24 @@ func (r *Runtime) UpstreamServers() []string {
 // 一次刷新失败不能让监视器就此退出：切网络时上游会短暂消失（读不到
 // DHCP DNS），监视器死了就再也不会更新，用户会一直卡在旧上游上。
 // 失败要报出来，然后继续轮询。
+//
+// 刷新走 RefreshUpstream：记错误还是留说明只有一处逻辑，监视器与手动
+// 刷新不会各说各话。
 func (r *Runtime) WatchUpstream(ctx context.Context) error {
+	ticker := time.NewTicker(r.options.UpstreamInterval)
+	defer ticker.Stop()
 	for {
-		err := r.resolver.Watch(ctx, r.options.UpstreamInterval)
-		if err == nil {
-			return nil
-		}
-		if ctx.Err() != nil {
-			return nil
-		}
-		// 同上：手里还有上游就不报警。
-		if len(r.resolver.Servers()) == 0 {
-			r.manager.ReportError(fmt.Errorf("refresh the DNS upstream: %w", err))
-		}
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(r.options.UpstreamInterval):
+		case <-ticker.C:
+		}
+		if err := r.RefreshUpstream(ctx); err != nil {
+			// 手里一个上游都不剩才是真故障：那时未命中规则的域名全部解析
+			// 不了。手里还有上游时 RefreshUpstream 已经在状态里留了说明。
+			if len(r.resolver.Servers()) == 0 && ctx.Err() == nil {
+				r.manager.ReportError(fmt.Errorf("refresh the DNS upstream: %w", err))
+			}
 		}
 	}
 }
@@ -502,8 +544,12 @@ type Status struct {
 	// UpstreamError 是上游不可用的原因（读不到上游、地址非法等）。
 	UpstreamError string
 	// UpstreamTier 说明上游来自哪一层（手动设置 / 系统解析器 / DHCP /
-	// 公共兜底）。排查「转发去了哪里」时比一个地址列表有用。
+	// 公共兜底 / 上一次读到的）。排查「转发去了哪里」时比一个地址列表
+	// 有用。
 	UpstreamTier string
+	// UpstreamNote 是上游的补充说明：没能重新读到、沿用之前那份时用它
+	// 解释原因。空串表示没有需要说明的。
+	UpstreamNote string
 }
 
 // Running 报告本地 DNS server 是否在跑（DNS 模式是否开着）。
@@ -609,6 +655,9 @@ func (r *Runtime) Status(ctx context.Context) (Status, error) {
 	}
 	if tier, ok := r.upstreamTier.Load().(string); ok {
 		status.UpstreamTier = tier
+	}
+	if note, ok := r.upstreamNote.Load().(string); ok {
+		status.UpstreamNote = note
 	}
 	return status, nil
 }

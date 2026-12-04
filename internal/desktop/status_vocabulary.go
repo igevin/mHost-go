@@ -133,6 +133,11 @@ func (m *DNSWorkbenchModel) dnsStatusView() dnsStatusView {
 	if m.Status.UpstreamError != "" {
 		view.Warnings = append(view.Warnings, m.Status.UpstreamError)
 	}
+	// 上游没能重新读到、沿用的那份可能已过期：独立一行警告，用户才看得
+	// 到「解析不了」的原因。
+	if m.Status.UpstreamNote != "" {
+		view.Warnings = append(view.Warnings, m.Status.UpstreamNote)
+	}
 	if m.statusErr != nil {
 		view.Stale = true
 		view.StaleText = m.statusErr.Error()

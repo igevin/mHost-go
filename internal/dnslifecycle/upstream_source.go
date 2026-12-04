@@ -26,6 +26,11 @@ const (
 	UpstreamTierDHCP UpstreamTier = "dhcp"
 	// UpstreamTierPublic 是公共 DNS 兜底（用户显式同意才启用）。
 	UpstreamTierPublic UpstreamTier = "public"
+	// UpstreamTierLastKnown 是「各层都读不到，沿用上一次读到的上游」。
+	//
+	// 单独算一层：界面不能把它显示成 live / manual / dhcp —— 那会让人
+	// 以为上游是刚刚读到的，而它可能是几分钟甚至几小时前读的。
+	UpstreamTierLastKnown UpstreamTier = "last_known"
 )
 
 // upstreamCandidate 是一层候选上游。
@@ -93,9 +98,15 @@ type UpstreamSource struct {
 	// 上游还在用，解析一切正常。这时继续用它，而不是每 5 秒报一次「no
 	// upstream DNS server could be found」（真机反馈 #133）。
 	//
-	// 兜底不影响安全闸：一次都没读到过上游时 lastGood 为空，仍然报错。
-	lastGood     []string
-	lastGoodTier UpstreamTier
+	// 兜底不影响安全闸：一次都没读到过上游时 lastGood 为空，仍然报错；
+	// 换了网络服务（切到另一张网）也不沿用 —— 上一张网的上游在新的网络
+	// 上很可能已经不通，界面却会显示一切正常。
+	//
+	// lastGoodService 是读到它时的活动网络服务，用来判断「还是不是同一
+	// 张网」。
+	lastGood        []string
+	lastGoodTier    UpstreamTier
+	lastGoodService string
 	// public 报告用户是否同意用公共 DNS 兜底。
 	public bool
 	// tier 是上一次选中的上游层级，界面要显示它。
@@ -117,18 +128,27 @@ func NewUpstreamSourceWithRunner(runner CommandRunner) *UpstreamSource {
 // dhcp 表示接管前没有手动 DNS（DNS 由 DHCP 下发）：这种时候上游要跟着
 // 当前网络走，用 ipconfig 读 DHCP 下发的地址；手动 DNS 则跟着系统设置走，
 // 切网络也不变。
+//
+// 每次接管前都会调用：上一次会话读到的上游到这里就作废了 —— 新会话必须
+// 重新读，否则「没有上游就不接管」的安全闸会拿上一张网的数据骗自己。
 func (s *UpstreamSource) SetFallback(servers []string, dhcp bool) {
 	copied := append([]string(nil), servers...)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.fallback = copied
 	s.dhcp = dhcp
+	s.lastGood = nil
+	s.lastGoodTier = ""
+	s.lastGoodService = ""
 }
 
 // SetPublicFallback 决定要不要用公共 DNS 兜底。
 //
 // 默认不用：公共 DNS 会绕过用户自己的 DNS 选择。只有用户显式同意，
 // 且本地一个上游都读不到时才轮到它。
+//
+// 公共兜底**不会被记住**（见 Servers）：用户关掉开关之后，不能还把查询
+// 送到 8.8.8.8 / 1.1.1.1。
 func (s *UpstreamSource) SetPublicFallback(enabled bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -169,10 +189,18 @@ func (s *UpstreamSource) Servers(ctx context.Context) ([]string, error) {
 
 	candidates := make([]upstreamCandidate, 0, 5)
 
+	// 活动网络服务只读一次：live 层要用它，沿用 lastGood 时也要拿它判断
+	// 「还是不是同一张网」。读不到就当未知（不因此少一层探测）。
+	service := s.activeService(ctx)
+
 	// 实时读到的非 loopback 地址优先：用户在接管期间改了系统设置，
 	// 要跟着用户走。
-	if live, err := s.probeTier(ctx, s.setup.Servers); err == nil {
-		candidates = append(candidates, upstreamCandidate{tier: UpstreamTierLive, servers: live})
+	if service != "" {
+		if live, err := s.probeTier(ctx, func(tierCtx context.Context) ([]string, error) {
+			return s.setup.readServers(tierCtx, service)
+		}); err == nil {
+			candidates = append(candidates, upstreamCandidate{tier: UpstreamTierLive, servers: live})
+		}
 	}
 	if len(fallback) > 0 {
 		candidates = append(candidates, upstreamCandidate{tier: UpstreamTierManual, servers: fallback})
@@ -194,16 +222,25 @@ func (s *UpstreamSource) Servers(ctx context.Context) ([]string, error) {
 	servers, tier := selectUpstream(candidates)
 
 	s.mu.Lock()
-	if len(servers) > 0 {
+	switch {
+	case len(servers) > 0 && tier != UpstreamTierPublic:
 		s.lastGood = append([]string(nil), servers...)
 		s.lastGoodTier = tier
+		s.lastGoodService = service
 		s.tier = tier
-	} else if len(s.lastGood) > 0 {
-		// 各层都读不到：继续用上一次读到的上游，层级也沿用它那一层 ——
-		// 界面显示的「上游来自哪里」必须说的是实际在用的那一层。
+	case len(servers) > 0:
+		// 公共兜底：只在用户此刻同意时用，绝不记住 —— 关掉开关之后不能
+		// 还把查询送到公共 DNS。
+		s.tier = tier
+	case len(s.lastGood) > 0 && sameNetwork(service, s.lastGoodService):
+		// 各层都读不到、而且还是同一张网：继续用上一次读到的上游。层级报
+		// last_known —— 界面要说的是「这是之前读到的」，不是某一层。
 		servers = append([]string(nil), s.lastGood...)
-		tier = s.lastGoodTier
-		s.tier = tier
+		s.tier = UpstreamTierLastKnown
+	default:
+		// 一次都没读到过，或者已经换了网络：如实报「没有上游」。解析器会
+		// 保留手里那份，运行时在状态里说明「没能重新读到」。
+		s.tier = ""
 	}
 	s.mu.Unlock()
 
@@ -211,6 +248,28 @@ func (s *UpstreamSource) Servers(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("no upstream DNS server could be found")
 	}
 	return servers, nil
+}
+
+// activeService 读当前活动网络服务名；读不到返回空串（未知）。
+func (s *UpstreamSource) activeService(ctx context.Context) string {
+	tierCtx, cancel := tierContext(ctx)
+	defer cancel()
+	service, err := s.setup.activeService(tierCtx)
+	if err != nil {
+		return ""
+	}
+	return service
+}
+
+// sameNetwork 判断两次读到的活动网络服务是不是同一张网。
+//
+// 有一边未知就无法证明换了网：这时按「没换」处理，否则读不到活动服务
+// （没有默认路由之类）时会把正常会话误报成没有上游。
+func sameNetwork(current, recorded string) bool {
+	if current == "" || recorded == "" {
+		return true
+	}
+	return current == recorded
 }
 
 // probeTier 给一层探测单独的时间预算并执行它。

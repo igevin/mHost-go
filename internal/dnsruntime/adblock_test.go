@@ -229,6 +229,164 @@ func TestRuntimeWatcherKeepsQuietWhenUpstreamStillWorks(t *testing.T) {
 	}
 }
 
+// tieredUpstreamSource 是能报告上游层级的来源替身。
+type tieredUpstreamSource struct {
+	stubUpstreamSource
+	tier dnslifecycle.UpstreamTier
+}
+
+func (s *tieredUpstreamSource) Tier() dnslifecycle.UpstreamTier { return s.tier }
+
+// TestRuntimeKeepsQuietWhenTheUpstreamIsTheLastKnownOne 沿用同一张网络上
+// 上一次读到的上游，是接管之后的常态（系统 DNS 指向我们自己）：这时既不
+// 记错误、也不留警告（#136 Review 🟡：不能把常态显示成警告）。
+func TestRuntimeKeepsQuietWhenTheUpstreamIsTheLastKnownOne(t *testing.T) {
+	upstream := &tieredUpstreamSource{tier: dnslifecycle.UpstreamTierLastKnown}
+	upstream.set([]string{"1.1.1.1"}, nil)
+	runtime := newRuntimeForUpstream(t, upstream)
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Stop(context.Background()) })
+	upstream.set([]string{"1.1.1.1"}, errors.New("no upstream DNS server could be found"))
+
+	if err := runtime.RefreshUpstream(context.Background()); err == nil {
+		t.Fatal("the refresh itself must still report the failure to its caller")
+	}
+	status, err := runtime.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status(): %v", err)
+	}
+	if status.UpstreamError != "" || status.UpstreamNote != "" {
+		t.Fatalf("error = %q, note = %q, want both empty", status.UpstreamError, status.UpstreamNote)
+	}
+	if status.UpstreamTier != string(dnslifecycle.UpstreamTierLastKnown) {
+		t.Fatalf("tier = %q, want last_known", status.UpstreamTier)
+	}
+}
+
+// TestRuntimeWarnsWhenTheUpstreamCouldNotBeReRead 来源一个可沿用的上游都
+// 没有（切了网络、公共兜底被关掉……）时，手里留着的那份可能已经失效：状态
+// 里要留一条说明，但不能当成错误弹出来（#136 Review 🟡）。
+func TestRuntimeWarnsWhenTheUpstreamCouldNotBeReRead(t *testing.T) {
+	upstream := &tieredUpstreamSource{}
+	upstream.set([]string{"1.1.1.1"}, nil)
+	runtime := newRuntimeForUpstream(t, upstream)
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Stop(context.Background()) })
+	upstream.set([]string{"1.1.1.1"}, errors.New("no upstream DNS server could be found"))
+
+	if err := runtime.RefreshUpstream(context.Background()); err == nil {
+		t.Fatal("the refresh must fail")
+	}
+	status, err := runtime.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status(): %v", err)
+	}
+	if status.UpstreamError != "" {
+		t.Fatalf("upstream error = %q, want none: 这不是错误，是一条说明", status.UpstreamError)
+	}
+	if status.UpstreamNote == "" {
+		t.Fatal("the status must explain that the upstream could not be re-read")
+	}
+	select {
+	case err := <-runtime.Errors():
+		t.Fatalf("a runtime error was reported: %v", err)
+	default:
+	}
+}
+
+// TestRuntimeClearsTheNoteAfterASuccessfulRefresh 读到上游之后，说明要清掉：
+// 留着过期的提示和完全不说一样误导人。
+func TestRuntimeClearsTheNoteAfterASuccessfulRefresh(t *testing.T) {
+	upstream := &tieredUpstreamSource{}
+	upstream.set([]string{"1.1.1.1"}, nil)
+	runtime := newRuntimeForUpstream(t, upstream)
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Stop(context.Background()) })
+
+	upstream.set([]string{"1.1.1.1"}, errors.New("no upstream DNS server could be found"))
+	if err := runtime.RefreshUpstream(context.Background()); err == nil {
+		t.Fatal("the refresh must fail")
+	}
+	upstream.set([]string{"1.1.1.1"}, nil)
+	if err := runtime.RefreshUpstream(context.Background()); err != nil {
+		t.Fatalf("RefreshUpstream(): %v", err)
+	}
+	status, err := runtime.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status(): %v", err)
+	}
+	if status.UpstreamNote != "" {
+		t.Fatalf("note = %q, want it cleared after a successful refresh", status.UpstreamNote)
+	}
+}
+
+// TestRuntimeWatcherNotesAnUpstreamThatCouldNotBeReRead 监视器也要留说明：
+// 手里那份上游可能已经失效，状态里不能说「一切正常」。
+func TestRuntimeWatcherNotesAnUpstreamThatCouldNotBeReRead(t *testing.T) {
+	upstream := &tieredUpstreamSource{}
+	upstream.set([]string{"1.1.1.1"}, nil)
+	runtime := newRuntimeForUpstreamWithInterval(t, upstream, 20*time.Millisecond)
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Stop(context.Background()) })
+	upstream.set([]string{"1.1.1.1"}, errors.New("no upstream DNS server could be found"))
+
+	deadline := time.After(2 * time.Second)
+	for {
+		status, err := runtime.Status(context.Background())
+		if err != nil {
+			t.Fatalf("Status(): %v", err)
+		}
+		if status.UpstreamNote != "" {
+			break
+		}
+		select {
+		case err := <-runtime.Errors():
+			t.Fatalf("a runtime error was reported: %v", err)
+		case <-deadline:
+			t.Fatal("the watcher never explained that the upstream could not be re-read")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	select {
+	case err := <-runtime.Errors():
+		t.Fatalf("a runtime error was reported: %v", err)
+	default:
+	}
+}
+
+// TestRuntimeClearsTheNoteWhenTheSessionStops 关掉 DNS 模式之后，上游的说明
+// 不该还挂在状态卡上。
+func TestRuntimeClearsTheNoteWhenTheSessionStops(t *testing.T) {
+	upstream := &tieredUpstreamSource{}
+	upstream.set([]string{"1.1.1.1"}, nil)
+	runtime := newRuntimeForUpstream(t, upstream)
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	upstream.set([]string{"1.1.1.1"}, errors.New("no upstream DNS server could be found"))
+	if err := runtime.RefreshUpstream(context.Background()); err == nil {
+		t.Fatal("the refresh must fail")
+	}
+	if err := runtime.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop(): %v", err)
+	}
+	status, err := runtime.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status(): %v", err)
+	}
+	if status.UpstreamNote != "" {
+		t.Fatalf("note = %q, want it cleared when the session stops", status.UpstreamNote)
+	}
+}
+
 // TestRuntimeReportsWhenNoUpstreamIsLeft 兜底不能削弱报警：解析器手里一个
 // 上游都没有时，刷新失败仍然要记录原因。
 func TestRuntimeReportsWhenNoUpstreamIsLeft(t *testing.T) {
