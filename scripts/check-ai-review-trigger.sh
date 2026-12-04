@@ -35,10 +35,27 @@ event="${AI_REVIEW_EVENT:-pull_request_target}"
 
 # 接口调用失败 ≠ 审查没问题，而是「查不到真相」。这种情况必须显式失败，
 # 不能当成通过——否则守卫自己就成了静默失效的那一环。
+#
+# stderr 单独收：gh 的告警（token 权限提示之类）走 stderr，并进 stdout 会把
+# JSON 污染成非法格式，jq 解析失败时报的是 jq 的错，现场完全对不上。
+err_file=$(mktemp "${TMPDIR:-/tmp}/check-ai-review-trigger.XXXXXX")
+cleanup() { rm -f "${err_file}"; }
+trap cleanup EXIT
+
 runs=""
-if ! runs=$(gh api "repos/${repo}/actions/workflows/${workflow}/runs?event=${event}&per_page=5" 2>&1); then
+if ! runs=$(gh api "repos/${repo}/actions/workflows/${workflow}/runs?event=${event}&per_page=5" 2>"${err_file}"); then
   printf 'check-ai-review-trigger: 读取 %s 的运行记录失败：%s
-' "${workflow}" "${runs}" >&2
+' \
+    "${workflow}" "$(cat "${err_file}")" >&2
+  exit 2
+fi
+
+# 响应形状先验一遍：不是预期的运行记录格式时同样显式失败，不能当成「没有
+# 运行记录」放过去——那是把「查不到」当成「没问题」。
+if ! printf '%s' "${runs}" | jq -e '.workflow_runs | type == "array"' >/dev/null 2>&1; then
+  printf 'check-ai-review-trigger: %s 的运行记录响应不是预期格式，无法判定：%s
+' \
+    "${workflow}" "$(printf '%s' "${runs}" | head -c 200)" >&2
   exit 2
 fi
 
@@ -52,11 +69,12 @@ fi
 conclusion=$(printf '%s' "${runs}" | jq -r '.workflow_runs[0].conclusion // "unknown"')
 run_id=$(printf '%s' "${runs}" | jq -r '.workflow_runs[0].id // "unknown"')
 run_url=$(printf '%s' "${runs}" | jq -r '.workflow_runs[0].html_url // ""')
+created_at=$(printf '%s' "${runs}" | jq -r '.workflow_runs[0].created_at // ""')
 
 if [ "${conclusion}" = "startup_failure" ]; then
-  printf 'check-ai-review-trigger: %s 最近一次 %s 运行（#%s）结论是 startup_failure——审查触发没有生效。
+  printf 'check-ai-review-trigger: %s 最近一次 %s 运行（#%s，%s）结论是 startup_failure——审查触发没有生效。
 ' \
-    "${workflow}" "${event}" "${run_id}" >&2
+    "${workflow}" "${event}" "${run_id}" "${created_at}" >&2
   if [ -n "${run_url}" ]; then
     printf '  运行记录：%s
 ' "${run_url}" >&2
@@ -65,28 +83,26 @@ if [ "${conclusion}" = "startup_failure" ]; then
 ' >&2
   printf '    1) GitHub 的默认 Actions 事件策略在 public 仓库封禁了 %s。
 ' "${event}" >&2
-  printf '       修复：仓库级 Actions 策略显式放行该事件——
+  printf '       修复：仓库级 Actions 策略显式放行该事件——Settings → Actions →
 ' >&2
-  printf '       Settings → Actions → Policies → workflow execution protection，事件白名单含 %s；
+  printf '       Policies → workflow execution protection，把 %s 加进事件白名单。
 ' "${event}" >&2
-  printf '       或用 API 建一条允许该事件的策略：
-' >&2
-  printf '         gh api --method POST repos/%s/actions/policies \
+  printf '       API：已有策略就 PATCH repos/%s/actions/policies/<policy_id>，
 ' "${repo}" >&2
-  printf '           --input - <<'JSON'
+  printf '       没有策略就 POST repos/%s/actions/policies。
+' "${repo}" >&2
+  printf '       注意 allowed_events 是「白名单」，不是「只许这一个事件」：只写
 ' >&2
-  printf '         {"name":"Allow %s","target":"actions","enforcement":"active",
+  printf '       %s 会把 push / pull_request / workflow_dispatch 一起封掉，
 ' "${event}" >&2
-  printf '          "rules":[{"type":"restrict_action_events","parameters":{"allowed_events":["%s"]}}]}
-' "${event}" >&2
-  printf '         JSON
+  printf '       CI 与打包会跟着挂。白名单要保留仓库用到的全部事件。
 ' >&2
   printf '    2) 工作流定义本身有语法错误：检查 .github/workflows/%s。
 ' "${workflow}" >&2
   exit 1
 fi
 
-printf 'ok   %s 最近一次 %s 运行（#%s）结论是 %s，事件已被放行
+printf 'ok   %s 最近一次 %s 运行（#%s，%s）结论是 %s，事件已被放行
 ' \
-  "${workflow}" "${event}" "${run_id}" "${conclusion}"
+  "${workflow}" "${event}" "${run_id}" "${created_at}" "${conclusion}"
 exit 0
