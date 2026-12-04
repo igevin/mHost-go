@@ -2,6 +2,7 @@ package adblock
 
 import (
 	"fmt"
+	"strings"
 )
 
 // CompileRules 按状态与来源缓存编译出引擎要的三套规则。
@@ -41,6 +42,14 @@ func CompileRules(store *Store, state State) (Rules, []Issue) {
 	for _, source := range state.Sources {
 		if !source.Enabled {
 			continue
+		}
+		if strings.TrimSpace(source.URL) == "" {
+			issues = append(issues, Issue{
+				Code:     "source_without_url",
+				Severity: SeverityWarning,
+				Message:  fmt.Sprintf("source %q has no URL; it can never be fetched and blocks nothing", source.Name),
+				Detail:   "edit the source and give it a blocklist URL, or remove it",
+			})
 		}
 		if !isUUID(source.ID) {
 			issues = append(issues, Issue{
