@@ -186,8 +186,9 @@ RFC 1123 校验（字符集、标签结构、标签 ≤ 63、整体 ≤ 253、�
 - 来源 URL 为空在加载时不报，只有刷新时才失败；
 - 白名单非法条目在 `Load` 与 `CompileRules` 各报一次；现在只由
   `CompileRules` / `Sync` 报（它才是决定引擎行为的那一次）；
-- 原子写的临时文件在崩溃后没人清：新增 `Store.SweepTemporaries`，启动时
-  调用，只删 `.` 开头且含 `.tmp-` 的文件；
+- 原子写的临时文件在崩溃后没人清：新增 `Store.SweepTemporaries`，**待 #109
+  接线时在启动路径调用**（现在还没有调用方），只删本包自己的临时文件
+  （`.adblock.json.tmp-*` 与 `.<来源 id>.txt.tmp-*`）；
 - `Refresher` / `CompileRules` 的并发约定写进注释：**不加锁，调用方负责
   串行化对同一个 State 的读写**。
 

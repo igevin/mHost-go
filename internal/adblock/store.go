@@ -64,9 +64,10 @@ func (s *Store) StatePath() string {
 //   - 文件读不出来（权限等）：返回错误。调用方要能看到「配置读不了」，
 //     而不是拿到一份默认状态然后把用户的配置覆盖掉。
 //
-// 读进来的状态还会被检查一遍：非 UUID 的来源 id、不认识的枚举值、非法
-// 的白名单条目都会作为问题报出来（条目本身原样保留 —— 读的时候不该丢
-// 用户配置）。
+// 读进来的状态还会被检查一遍：非 UUID 的来源 id、不认识的枚举值、负数、
+// 空 URL 都会作为问题报出来（条目本身原样保留 —— 读的时候不该丢用户
+// 配置）。白名单的非法条目**不在这里报**，由 CompileRules / Sync 报（它
+// 才是决定引擎行为的那一次），避免界面显示重复的警告。
 func (s *Store) Load() (State, []Issue, error) {
 	data, err := os.ReadFile(s.StatePath())
 	if err != nil {
@@ -222,29 +223,46 @@ func normalizeLoadedState(state *State) []Issue {
 	return issues
 }
 
-// SweepTemporaries 清掉原子写留下的临时文件，返回删掉的文件数。
+// SweepTemporaries 清掉本包原子写留下的临时文件，返回删掉的文件数。
 //
-// 进程在 rename 之前被杀掉，临时文件（`.{文件名}.tmp-*`）就留在存储目录或
-// 缓存目录里，永远没人删。启动时扫一遍。
+// 进程在 rename 之前被杀掉，临时文件就留在存储目录或缓存目录里，永远没人
+// 删。启动时扫一遍（接线在 #109）。
 //
-// **只删自己的临时文件**：名字必须以 `.` 开头且包含 `.tmp-`。损坏备份
-// （`adblock.json.corrupt-*`）、缓存文件、用户自己的文件都不动。目录不存在
-// 不算错。
+// **只删本包自己的临时文件**，而且判定是按「我们自己的命名」精确匹配的：
+//
+//	状态目录：.adblock.json.tmp-*
+//	缓存目录：.<来源 id>.txt.tmp-*
+//
+// 不能用「隐藏文件 + 含 `.tmp-`」这种宽判定：`internal/storage` 的原子写
+// 临时文件叫 `.tmp-<hex>`（volume.go），两个组件如果落在同一个目录，宽判定
+// 会把**别人正在写**的临时文件删掉，那次写入就会失败（用户看到的是一条
+// 莫名其妙的保存错误）。损坏备份（`adblock.json.corrupt-*`）、缓存文件、
+// 用户自己的文件同样都不动。目录不存在不算错。
+//
+// 另一个前提：清扫在**启动时**做，而本应用同一时刻只有一个实例在写自己的
+// 状态（DNS 模式有互斥检测），所以不会删到另一个实例刚建的临时文件。
 func (s *Store) SweepTemporaries() (int, error) {
 	removed := 0
-	for _, directory := range []string{s.directory, filepath.Join(s.directory, CacheDirName)} {
-		entries, err := os.ReadDir(directory)
+	targets := []struct {
+		directory string
+		matches   func(name string) bool
+	}{
+		{directory: s.directory, matches: isStateTemporaryName},
+		{directory: filepath.Join(s.directory, CacheDirName), matches: isCacheTemporaryName},
+	}
+	for _, target := range targets {
+		entries, err := os.ReadDir(target.directory)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
-			return removed, fmt.Errorf("read %s: %w", directory, err)
+			return removed, fmt.Errorf("read %s: %w", target.directory, err)
 		}
 		for _, entry := range entries {
-			if entry.IsDir() || !isTemporaryName(entry.Name()) {
+			if entry.IsDir() || !target.matches(entry.Name()) {
 				continue
 			}
-			path := filepath.Join(directory, entry.Name())
+			path := filepath.Join(target.directory, entry.Name())
 			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return removed, fmt.Errorf("delete the leftover temporary file %s: %w", entry.Name(), err)
 			}
@@ -254,9 +272,21 @@ func (s *Store) SweepTemporaries() (int, error) {
 	return removed, nil
 }
 
-// isTemporaryName 判断一个文件名是不是原子写留下的临时文件。
-func isTemporaryName(name string) bool {
-	return strings.HasPrefix(name, ".") && strings.Contains(name, ".tmp-")
+// isStateTemporaryName 判断是不是本包写状态文件时的临时文件：
+// `.adblock.json.tmp-<随机>`。
+func isStateTemporaryName(name string) bool {
+	return strings.HasPrefix(name, "."+StateFileName+".tmp-")
+}
+
+// isCacheTemporaryName 判断是不是本包写缓存文件时的临时文件：
+// `.<来源 id>.txt.tmp-<随机>`。
+func isCacheTemporaryName(name string) bool {
+	prefix, _, found := strings.Cut(name, ".tmp-")
+	if !found || !strings.HasPrefix(prefix, ".") || !strings.HasSuffix(prefix, CacheFileExtension) {
+		return false
+	}
+	// `.txt` 前面必须是来源 id（UUID），不能是别的组件的 `.tmp-xxx.txt`。
+	return isUUID(strings.TrimSuffix(strings.TrimPrefix(prefix, "."), CacheFileExtension))
 }
 
 // keepCorruptFileAside 把坏文件改名保留，返回备份路径。

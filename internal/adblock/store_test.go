@@ -853,3 +853,56 @@ func TestSweepTemporariesWithoutDirectories(t *testing.T) {
 		t.Fatalf("removed = %d, want 0", removed)
 	}
 }
+
+// TestSweepTemporariesLeavesOtherComponentsAlone 清扫必须只删本包自己的
+// 临时文件：别的组件的临时文件（internal/storage 的 `.tmp-<hex>`）、损坏
+// 备份、缓存、用户文件都不能动。
+//
+// 宽判定（「隐藏文件 + 含 .tmp-」）会把别人**正在写**的临时文件删掉，那次
+// 写入就会失败。
+func TestSweepTemporariesLeavesOtherComponentsAlone(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+	if err := store.Save(Default()); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if err := store.WriteCache(testSourceID, []byte("0.0.0.0 ads.example.com")); err != nil {
+		t.Fatalf("write cache: %v", err)
+	}
+
+	foreign := []string{
+		filepath.Join(dir, ".tmp-9f2c1a"),                                                // internal/storage 的原子写临时文件
+		filepath.Join(dir, ".tmp-9f2c1a.txt"),                                            // 别的组件的 .txt 临时文件（不是 UUID 干）
+		filepath.Join(dir, "."+StateFileName+".tmp-abc"),                                 // 本包的：应该删
+		filepath.Join(dir, CacheDirName, "."+testSourceID+CacheFileExtension+".tmp-abc"), // 本包的：应该删
+		filepath.Join(dir, StateFileName+".corrupt-20260101000000000000"),
+		filepath.Join(dir, "notes.md"),
+	}
+	for _, path := range foreign {
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatalf("seed %s: %v", path, err)
+		}
+	}
+
+	removed, err := store.SweepTemporaries()
+	if err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if removed != 2 {
+		t.Fatalf("removed = %d, want only the two adblock temporaries", removed)
+	}
+	for _, path := range foreign {
+		_, err := os.Stat(path)
+		ours := strings.HasPrefix(filepath.Base(path), "."+StateFileName+".tmp-") ||
+			strings.Contains(path, CacheDirName+string(filepath.Separator)+"."+testSourceID)
+		if ours {
+			if !os.IsNotExist(err) {
+				t.Fatalf("%s should have been swept (err=%v)", path, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s must survive the sweep: %v", path, err)
+		}
+	}
+}
