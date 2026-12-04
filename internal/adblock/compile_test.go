@@ -11,11 +11,20 @@ import (
 // 的规则」是不是一回事。
 
 // stateWithSources 建一个带来源的状态。
+//
+// 没写 URL 的来源补一个默认地址：URL 为空本身是一条要被报出来的问题
+// （见 TestCompileRulesReportsASourceWithoutURL），这里别让无关的告警盖住
+// 每个用例真正要测的东西。
 func stateWithSources(t *testing.T, sources ...Source) State {
 	t.Helper()
 	state := Default()
 	state.Enabled = true
-	state.Sources = append(state.Sources, sources...)
+	for _, source := range sources {
+		if source.URL == "" {
+			source.URL = "https://example.com/list.txt"
+		}
+		state.Sources = append(state.Sources, source)
+	}
 	return state
 }
 
@@ -320,6 +329,26 @@ func TestCompileRulesWithoutAStore(t *testing.T) {
 		t.Fatalf("rules = %+v", rules)
 	}
 	if len(issues) != 1 || issues[0].Code != "no_store" || issues[0].Severity != SeverityError {
+		t.Fatalf("issues = %+v", issues)
+	}
+}
+
+// TestCompileRulesReportsASourceWithoutURL 编译时也要报空 URL（界面可能只
+// 拿到 Sync 的结果，不一定拿到 Load 的）。
+func TestCompileRulesReportsASourceWithoutURL(t *testing.T) {
+	store := NewStore(t.TempDir())
+	id := "11111111-1111-4111-8111-111111111111"
+	if err := store.WriteCache(id, []byte("0.0.0.0 ads.example.com")); err != nil {
+		t.Fatalf("write cache: %v", err)
+	}
+	state := stateWithSources(t, Source{ID: id, Name: "no url", Enabled: true, Response: ResponseZeroAddress})
+	state.Sources[0].URL = ""
+
+	rules, issues := CompileRules(store, state)
+	if len(rules.ZeroAddress) != 1 {
+		t.Fatalf("rules = %+v: an empty URL must not stop the cached rules from loading", rules)
+	}
+	if len(issues) != 1 || issues[0].Code != "source_without_url" {
 		t.Fatalf("issues = %+v", issues)
 	}
 }

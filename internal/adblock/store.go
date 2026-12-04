@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -132,8 +133,46 @@ func decodeState(data []byte) (State, error) {
 // 格式只是拦得不一样，猜成放行就等于广告屏蔽悄悄失效了。
 func normalizeLoadedState(state *State) []Issue {
 	var issues []Issue
+
+	// 负数夹到 0 并报出来。源项目的 refresh_interval_hours 是 u32、
+	// rule_count 是 usize，负数在那里是解析错误（整份文件按损坏处理）；
+	// 这里选择「坏值可见、又不丢整份配置」：夹到 0 之后存回去也不会写出
+	// 负数，界面照样能看到一条警告。
+	if state.RefreshIntervalHours < 0 {
+		issues = append(issues, Issue{
+			Code:     "negative_refresh_interval",
+			Severity: SeverityWarning,
+			Message: fmt.Sprintf(
+				"the refresh interval is %d hours, which cannot be negative; it was reset to 0 (automatic refresh off)",
+				state.RefreshIntervalHours,
+			),
+			Detail: "set the interval on the Ad Blocking page",
+		})
+		state.RefreshIntervalHours = 0
+	}
+
 	for index := range state.Sources {
 		source := &state.Sources[index]
+		if source.RuleCount < 0 {
+			issues = append(issues, Issue{
+				Code:     "negative_rule_count",
+				Severity: SeverityWarning,
+				Message: fmt.Sprintf(
+					"source %q reports %d rules, which cannot be negative; it was reset to 0",
+					source.Name, source.RuleCount,
+				),
+				Detail: "refresh the source to recount its rules",
+			})
+			source.RuleCount = 0
+		}
+		if strings.TrimSpace(source.URL) == "" {
+			issues = append(issues, Issue{
+				Code:     "source_without_url",
+				Severity: SeverityWarning,
+				Message:  fmt.Sprintf("source %q has no URL; it can never be fetched and blocks nothing", source.Name),
+				Detail:   "edit the source and give it a blocklist URL, or remove it",
+			})
+		}
 		if !isUUID(source.ID) {
 			issues = append(issues, Issue{
 				Code:     "invalid_source_id",

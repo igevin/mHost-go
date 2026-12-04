@@ -595,3 +595,140 @@ func corruptBackups(t *testing.T, dir string) []string {
 	}
 	return paths
 }
+
+// TestLoadRejectsANullSourceEntry 来源列表里出现 `null` 或非对象：整份文件
+// 按损坏处理（与源项目的 serde 一致），而不是解成一个零值来源。
+func TestLoadRejectsANullSourceEntry(t *testing.T) {
+	tests := []struct {
+		name     string
+		document string
+	}{
+		{
+			name: "null source",
+			document: `{"enabled": true, "sources": [null], "whitelist": [],
+			             "auto_refresh_enabled": true, "refresh_interval_hours": 24}`,
+		},
+		{
+			name: "source is a string",
+			document: `{"enabled": true, "sources": ["ads"], "whitelist": [],
+			             "auto_refresh_enabled": true, "refresh_interval_hours": 24}`,
+		},
+		{
+			name: "source is a number",
+			document: `{"enabled": true, "sources": [42], "whitelist": [],
+			             "auto_refresh_enabled": true, "refresh_interval_hours": 24}`,
+		},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			dir := t.TempDir()
+			store := NewStore(dir)
+			if err := os.WriteFile(store.StatePath(), []byte(testCase.document), 0o600); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			state, issues, err := store.Load()
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			if len(issues) != 1 || issues[0].Code != "corrupt_state" {
+				t.Fatalf("issues = %+v, want one corrupt_state issue", issues)
+			}
+			if len(state.Sources) != 0 || state.Enabled {
+				t.Fatalf("state = %+v, want the default", state)
+			}
+			if len(corruptBackups(t, dir)) != 1 {
+				t.Fatal("the corrupt file must be kept aside")
+			}
+		})
+	}
+}
+
+// TestUnmarshalRejectsNull 状态与来源的 UnmarshalJSON 都拒绝非对象：直接
+// json.Unmarshal 一个 `null` 不能静默得到零值。
+func TestUnmarshalRejectsNull(t *testing.T) {
+	var state State
+	if err := json.Unmarshal([]byte("null"), &state); err == nil {
+		t.Fatalf("unmarshalling null into a state must fail, got %+v", state)
+	}
+	var source Source
+	if err := json.Unmarshal([]byte("null"), &source); err == nil {
+		t.Fatalf("unmarshalling null into a source must fail, got %+v", source)
+	}
+	if err := json.Unmarshal([]byte("[]"), &state); err == nil {
+		t.Fatalf("unmarshalling an array into a state must fail, got %+v", state)
+	}
+}
+
+// TestLoadReportsNegativeNumbers 负数的刷新间隔与规则数：源项目的 u32 /
+// usize 会判为损坏；这里夹到 0 并报出来（坏值可见、又不丢整份配置）。
+func TestLoadReportsNegativeNumbers(t *testing.T) {
+	store := NewStore(t.TempDir())
+	document := `{
+  "enabled": true,
+  "sources": [
+    {"source_id": "` + testSourceID + `", "name": "n", "url": "https://example.com",
+     "enabled": true, "response": "zero_address", "format": "hosts", "rule_count": -1}
+  ],
+  "whitelist": [],
+  "auto_refresh_enabled": true,
+  "refresh_interval_hours": -5
+}`
+	if err := os.WriteFile(store.StatePath(), []byte(document), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	state, issues, err := store.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if state.RefreshIntervalHours != 0 {
+		t.Fatalf("refresh interval = %d, want it clamped to 0", state.RefreshIntervalHours)
+	}
+	if state.Sources[0].RuleCount != 0 {
+		t.Fatalf("rule count = %d, want it clamped to 0", state.Sources[0].RuleCount)
+	}
+	if len(issues) != 2 {
+		t.Fatalf("issues = %+v, want one per negative number", issues)
+	}
+	for _, issue := range issues {
+		if issue.Severity != SeverityWarning {
+			t.Fatalf("issue = %+v, want warning", issue)
+		}
+	}
+	// 夹到 0 之后存回去不会写出负数。
+	if err := store.Save(state); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	data, err := os.ReadFile(store.StatePath())
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if strings.Contains(string(data), "-5") || strings.Contains(string(data), "-1") {
+		t.Fatalf("a negative number survived the round trip: %s", data)
+	}
+}
+
+// TestLoadReportsASourceWithoutAURL URL 为空的来源永远抓不到东西：加载时
+// 就要报出来，不能等到用户点刷新才失败。
+func TestLoadReportsASourceWithoutAURL(t *testing.T) {
+	store := NewStore(t.TempDir())
+	document := `{
+  "enabled": true,
+  "sources": [
+    {"source_id": "` + testSourceID + `", "name": "no url", "url": "",
+     "enabled": true, "response": "zero_address", "format": "hosts", "rule_count": 0}
+  ],
+  "whitelist": [],
+  "auto_refresh_enabled": true,
+  "refresh_interval_hours": 24
+}`
+	if err := os.WriteFile(store.StatePath(), []byte(document), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	_, issues, err := store.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(issues) != 1 || issues[0].Code != "source_without_url" || issues[0].Severity != SeverityWarning {
+		t.Fatalf("issues = %+v, want one source_without_url warning", issues)
+	}
+}

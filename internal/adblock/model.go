@@ -164,7 +164,14 @@ var sourceKnownKeys = map[string]bool{
 }
 
 // UnmarshalJSON 读入状态，并把不认识的字段原样留下。
+//
+// 非对象（`null`、数组、字符串、数字）直接报错：源项目的 serde 对这些输入
+// 是解析错误，整份文件按损坏处理。Go 这边如果放过去，会静默得到一个零值
+// 状态 —— 它既不是 `Default()`，也不是用户写的东西。
 func (s *State) UnmarshalJSON(data []byte) error {
+	if err := requireJSONObject(data); err != nil {
+		return err
+	}
 	type alias State
 	var decoded alias
 	if err := json.Unmarshal(data, &decoded); err != nil {
@@ -198,7 +205,13 @@ func (s State) MarshalJSON() ([]byte, error) {
 }
 
 // UnmarshalJSON 读入来源，并把不认识的字段原样留下。
+//
+// 非对象同样报错：`{"sources": [null]}` 在源项目里是解析错误（整份文件按
+// 损坏处理），这里不能解成一个零值来源。
 func (s *Source) UnmarshalJSON(data []byte) error {
+	if err := requireJSONObject(data); err != nil {
+		return err
+	}
 	type alias Source
 	var decoded alias
 	if err := json.Unmarshal(data, &decoded); err != nil {
@@ -237,6 +250,15 @@ func utcOrNil(value *time.Time) *time.Time {
 	}
 	utc := value.UTC()
 	return &utc
+}
+
+// requireJSONObject 要求输入是一个 JSON 对象。
+func requireJSONObject(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return fmt.Errorf("expected a JSON object, got %s", truncateForMessage(trimmed))
+	}
+	return nil
 }
 
 // unknownFields 把 data 里不属于 known 的字段挑出来。
