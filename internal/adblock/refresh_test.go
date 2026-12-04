@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -471,5 +472,107 @@ func TestRefreshUsesTheInjectedClock(t *testing.T) {
 	}
 	if !state.Sources[0].LastFetchedAt.Equal(fixed) {
 		t.Fatalf("last fetched at = %v, want %v", state.Sources[0].LastFetchedAt, fixed)
+	}
+}
+
+// TestRefreshUsesTheETagAndKeepsTheRulesOn304 自动刷新真正跑起来之后，每次
+// 到期都把整份列表（可达数十 MiB）重下一遍是浪费：ETag 存了却不用等于给
+// 用户「已经支持增量更新」的错觉（AI Review #130）。
+func TestRefreshUsesTheETagAndKeepsTheRulesOn304(t *testing.T) {
+	var conditional atomic.Int64
+	var bodies atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"v1"` {
+			conditional.Add(1)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		bodies.Add(1)
+		w.Header().Set("ETag", `"v1"`)
+		_, _ = w.Write([]byte("0.0.0.0 ads.example.com\n0.0.0.0 tracker.example.com\n"))
+	}))
+	defer server.Close()
+
+	store, state := newRefreshFixture(t, FormatHosts)
+	state.Sources[0].URL = server.URL
+	refresher := NewRefresher(store, NewFetcher())
+
+	if err := refresher.Refresh(context.Background(), state, testSourceID); err != nil {
+		t.Fatalf("first refresh: %v", err)
+	}
+	cacheBefore, _, err := store.ReadCache(testSourceID)
+	if err != nil {
+		t.Fatalf("read cache: %v", err)
+	}
+	fetchedBefore := *state.Sources[0].LastFetchedAt
+	// 第二次必须发条件请求；把上一次的时间往前拨一点，好在 304 之后看出
+	// 它被更新了。
+	state.Sources[0].LastFetchedAt = &fetchedBefore
+	earlier := fetchedBefore.Add(-time.Hour)
+	state.Sources[0].LastFetchedAt = &earlier
+	state.Sources[0].LastError = &[]string{"stale warning"}[0]
+
+	if err := refresher.Refresh(context.Background(), state, testSourceID); err != nil {
+		t.Fatalf("second refresh (304): %v", err)
+	}
+
+	if conditional.Load() != 1 || bodies.Load() != 1 {
+		t.Fatalf("conditional = %d, bodies = %d, want one of each", conditional.Load(), bodies.Load())
+	}
+	cacheAfter, ok, err := store.ReadCache(testSourceID)
+	if err != nil || !ok {
+		t.Fatalf("cache after: ok=%v err=%v", ok, err)
+	}
+	if cacheAfter != cacheBefore {
+		t.Fatalf("cache = %q, want it untouched on 304", cacheAfter)
+	}
+	source := state.Sources[0]
+	if source.RuleCount != 2 {
+		t.Fatalf("rule count = %d, want it kept", source.RuleCount)
+	}
+	if source.LastError != nil {
+		t.Fatalf("last error = %v, want a 304 to clear it", *source.LastError)
+	}
+	if source.LastRefreshFailedAt != nil {
+		t.Fatalf("last refresh failed at = %v, want nil", *source.LastRefreshFailedAt)
+	}
+	if source.LastFetchedAt == nil || !source.LastFetchedAt.After(earlier) {
+		t.Fatalf("last fetched at = %v, want it updated by the successful check", source.LastFetchedAt)
+	}
+}
+
+// TestRefreshSkipsTheConditionalRequestWithoutACache 缓存不在了就必须完整
+// 抓一遍：304 没有 body，条件请求会让规则凭空消失。
+func TestRefreshSkipsTheConditionalRequestWithoutACache(t *testing.T) {
+	var conditional atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") != "" {
+			conditional.Add(1)
+		}
+		w.Header().Set("ETag", `"v2"`)
+		_, _ = w.Write([]byte("0.0.0.0 ads.example.com\n"))
+	}))
+	defer server.Close()
+
+	store, state := newRefreshFixture(t, FormatHosts)
+	state.Sources[0].URL = server.URL
+	// 记录里有 ETag（上次成功抓取留下的），但缓存被人删了。
+	etag := `"v1"`
+	state.Sources[0].ETag = &etag
+	state.Sources[0].RuleCount = 2
+
+	refresher := NewRefresher(store, NewFetcher())
+	if err := refresher.Refresh(context.Background(), state, testSourceID); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if conditional.Load() != 0 {
+		t.Fatalf("conditional requests = %d, want none without a cache", conditional.Load())
+	}
+	if state.Sources[0].RuleCount != 1 {
+		t.Fatalf("rule count = %d, want the fresh list", state.Sources[0].RuleCount)
+	}
+	cache, ok, err := store.ReadCache(testSourceID)
+	if err != nil || !ok || cache != "0.0.0.0 ads.example.com" {
+		t.Fatalf("cache = %q ok=%v err=%v", cache, ok, err)
 	}
 }

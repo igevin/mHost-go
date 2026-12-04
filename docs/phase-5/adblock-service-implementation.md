@@ -177,6 +177,11 @@
 | 丢弃抓取结果时不清旧的成功记录 | `TestRefreshDiscardsRulesWhenTheSourceChangedDuringTheFetch` 失败 |
 | 删缓存失败仍然继续改状态 | `TestUpdateSourceKeepsTheSourceWhenTheOldCacheCannotBeRemoved` 失败 |
 | 改回「先落盘、后删缓存」 | 上面两条都失败 |
+| 不发条件请求 | `TestRefreshUsesTheETagAndKeepsTheRulesOn304` 失败 |
+| 304 当失败 | 同上 |
+| 没有缓存也发条件请求 | `TestRefreshSkipsTheConditionalRequestWithoutACache` 失败 |
+| 304 时把空 body 当内容 | 同上（0 条规则 → 失败） |
+| `Close()` 不关广告屏蔽 | `TestAlphaModelCloseStopsTheAdBlockBackgroundWork` 失败 |
 
 「`Close` 不取消自动刷新」这一条**测不出来**：`closed` 门禁已经让抓取直接
 报错，循环还在转但不会再发请求。行为上是对的（两道停止互为兜底），只是
@@ -191,6 +196,24 @@
 2. `TestAutoRefreshTicksAndStops` 原来等「服务器被访问过」就断言规则数，
    而命中计数在处理请求的第一行就加了 —— 偶发失败。改成等规则真的装进
    引擎。
+
+### 条件请求（AI Review 第三轮）
+
+自动刷新是这一层真正跑起来的；ETag 存了却不用，每次到期都把整份列表
+（可达数十 MiB）重下一遍，还给用户「已支持增量更新」的错觉。
+
+`Fetcher.FetchConditional(ctx, url, etag)` 带 `If-None-Match`；服务器答 304
+时 `FetchResult.NotModified` 为 true、body 为空。`Refresher` 只在**有 ETag
+且缓存还在**时发条件请求 —— 缓存不在了必须完整抓一遍，304 没有 body，
+条件请求会让规则凭空消失。
+
+304 算成功：缓存与规则数照旧，`last_fetched_at` 更新到这次检查的时间，
+失败记录清掉。
+
+### 退出路径（AI Review 第三轮）
+
+`AlphaModel.Close()` 调 `Boot.AdBlock.Close()`。不接的话退出过程中后台刷新
+可能正在抓取并往 `adblock.json` / `adblock-cache/` 写文件。
 
 ### 导入要连缓存一起搬（AI Review 第一轮）
 

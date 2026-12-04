@@ -77,10 +77,12 @@ func NewFetcherWithOptions(options FetcherOptions) *Fetcher {
 
 // FetchResult 是一次成功抓取的结果。
 type FetchResult struct {
-	// Body 是响应体（已确认是合法 UTF-8）。
+	// Body 是响应体（已确认是合法 UTF-8）。NotModified 时为空。
 	Body []byte
 	// ETag 是响应里的 ETag（没有则为空）。
 	ETag string
+	// NotModified 表示服务器答了 304：内容没变，Body 为空。
+	NotModified bool
 }
 
 // Fetch 抓取一个 blocklist，只返回内容。
@@ -97,6 +99,15 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) ([]byte, error) {
 // 校验顺序：URL 合法性 → 发请求 → 状态码 → 大小上限 → UTF-8。越靠前的
 // 校验越便宜，越早挡住越省事。
 func (f *Fetcher) FetchWithMetadata(ctx context.Context, rawURL string) (FetchResult, error) {
+	return f.FetchConditional(ctx, rawURL, "")
+}
+
+// FetchConditional 带 If-None-Match 抓取：服务器答 304 时 NotModified 为
+// true、Body 为空，调用方保留原有内容即可。
+//
+// etag 为空就是普通抓取。自动刷新每次到期都把整份列表重下一遍是浪费
+// （可达数十 MiB），ETag 存了不用还会给用户「已支持增量更新」的错觉。
+func (f *Fetcher) FetchConditional(ctx context.Context, rawURL string, etag string) (FetchResult, error) {
 	if err := validateSourceURL(rawURL); err != nil {
 		return FetchResult{}, err
 	}
@@ -108,6 +119,9 @@ func (f *Fetcher) FetchWithMetadata(ctx context.Context, rawURL string) (FetchRe
 		return FetchResult{}, fmt.Errorf("build the request for %s: %w", rawURL, err)
 	}
 	request.Header.Set("User-Agent", f.userAgent)
+	if etag != "" {
+		request.Header.Set("If-None-Match", etag)
+	}
 
 	response, err := f.client.Do(request)
 	if err != nil {
@@ -118,6 +132,10 @@ func (f *Fetcher) FetchWithMetadata(ctx context.Context, rawURL string) (FetchRe
 		_ = response.Body.Close()
 	}()
 
+	if response.StatusCode == http.StatusNotModified {
+		// 304 没有 body：不要往下走去读它。
+		return FetchResult{NotModified: true, ETag: response.Header.Get("ETag")}, nil
+	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		return FetchResult{}, fmt.Errorf("fetch %s failed: HTTP %d", rawURL, response.StatusCode)
 	}

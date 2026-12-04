@@ -1245,6 +1245,11 @@ func (m *AlphaModel) Close() error {
 	if m.DNS != nil {
 		_ = m.DNS.Close()
 	}
+	// 广告屏蔽的后台刷新也要停：否则退出过程中它可能正在抓取并往
+	// adblock.json / adblock-cache/ 写文件。
+	if m.Boot != nil && m.Boot.AdBlock != nil {
+		m.Boot.AdBlock.Close()
+	}
 	return m.Hosts.Close()
 }
 func (m *AlphaModel) SetDispatch(fn func(func())) {
