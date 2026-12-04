@@ -1,0 +1,197 @@
+package adblock
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+// 规则数上限。源项目的口径（issue #207）：
+//
+//	默认每个来源 50 万条；来源可以单独放宽（rules_limit_override），但
+//	绝对上限是 200 万条。
+//
+// **超限整份拒绝，绝不截断**：截断出来的列表看着能用，其实少拦了一大片，
+// 而且用户不知道。宁可让这个来源保持上一次的内容、界面上说清「规则太多」，
+// 也不能悄悄给一份残缺的规则。
+const (
+	// DefaultMaxRulesPerSource 是每个来源的默认规则数上限。
+	DefaultMaxRulesPerSource = 500_000
+	// AbsoluteMaxRulesPerSource 是绝对上限，来源自己的 override 也不能突破。
+	AbsoluteMaxRulesPerSource = 2_000_000
+)
+
+// RefresherOptions 是刷新器的可调参数。零值字段用默认值。
+type RefresherOptions struct {
+	// MaxRules 是每个来源的默认规则数上限；零值用 DefaultMaxRulesPerSource。
+	MaxRules int
+	// AbsoluteMaxRules 是绝对上限；零值用 AbsoluteMaxRulesPerSource。
+	AbsoluteMaxRules int
+	// Now 是时钟（测试里可以换）；nil 用 time.Now。
+	Now func() time.Time
+}
+
+// Refresher 刷新来源：抓取 → 解析 → 校验 → 写缓存 → 更新来源记录。
+//
+// 它**只**改两样东西：缓存文件（adblock-cache/{id}.txt）和调用方传进来的
+// State 里的那条来源记录。adblock.json 由调用方决定什么时候写 —— 界面改
+// 配置与后台刷新不该互相覆盖。
+type Refresher struct {
+	store   *Store
+	fetcher *Fetcher
+	options RefresherOptions
+}
+
+// NewRefresher 用默认参数创建刷新器。
+func NewRefresher(store *Store, fetcher *Fetcher) *Refresher {
+	return NewRefresherWithOptions(store, fetcher, RefresherOptions{})
+}
+
+// NewRefresherWithOptions 用指定参数创建刷新器。
+func NewRefresherWithOptions(store *Store, fetcher *Fetcher, options RefresherOptions) *Refresher {
+	if options.MaxRules <= 0 {
+		options.MaxRules = DefaultMaxRulesPerSource
+	}
+	if options.AbsoluteMaxRules <= 0 {
+		options.AbsoluteMaxRules = AbsoluteMaxRulesPerSource
+	}
+	if options.Now == nil {
+		options.Now = time.Now
+	}
+	return &Refresher{store: store, fetcher: fetcher, options: options}
+}
+
+// RefreshResult 是一次刷新的结果（RefreshAll 用）。
+type RefreshResult struct {
+	SourceID string
+	Err      error
+}
+
+// Refresh 刷新一个来源。
+//
+// 成功时：缓存写成规范化的 hosts 文本，来源记录更新
+// （last_fetched_at / rule_count / etag / last_error / 耗时）。
+//
+// 失败时：**缓存保持原样**（上一次的规则继续生效），来源记录只写
+// last_error、失败时间与耗时 —— last_fetched_at 和 rule_count 反映的是
+// 「上一次成功」，失败不该改它们。
+//
+// 失败原因分三类，界面上都要能看见：
+//
+//   - 抓不到（网络、HTTP 状态码、超时、大小超限、不是 UTF-8）；
+//   - 解析不出规则（格式选错、上游返回空内容）—— 「0 条规则」不是成功，
+//     否则广告屏蔽会悄悄停摆；
+//   - 规则数超限（整份拒绝，不截断）。
+func (r *Refresher) Refresh(ctx context.Context, state *State, sourceID string) error {
+	source := state.FindSource(sourceID)
+	if source == nil {
+		return fmt.Errorf("ad block source not found: %s", sourceID)
+	}
+	started := time.Now()
+	err := r.refresh(ctx, source)
+	duration := time.Since(started).Milliseconds()
+
+	source.LastRefreshDurationMS = &duration
+	if err != nil {
+		message := err.Error()
+		failedAt := r.options.Now().UTC()
+		source.LastError = &message
+		source.LastRefreshFailedAt = &failedAt
+		return err
+	}
+	return nil
+}
+
+// refresh 是 Refresh 的主体：成功路径更新记录，失败路径不动缓存。
+func (r *Refresher) refresh(ctx context.Context, source *Source) error {
+	// 缓存路径由来源 id 拼出来，id 来自磁盘 —— 先确认它是 UUID（#117）。
+	if _, err := r.store.CachePath(source.ID); err != nil {
+		return err
+	}
+	if source.Format != FormatHosts && source.Format != FormatDomains {
+		return fmt.Errorf("source %q has an unknown blocklist format %q; re-add it with a supported format", source.Name, source.Format)
+	}
+
+	fetched, err := r.fetcher.FetchWithMetadata(ctx, source.URL)
+	if err != nil {
+		return err
+	}
+
+	parsed, err := ParseBlocklist(string(fetched.Body), source.Format)
+	if err != nil {
+		return err
+	}
+	if err := r.checkRuleLimit(source, len(parsed.Domains)); err != nil {
+		return err
+	}
+	// 一条规则都解析不出来就是失败：上游返回空内容、格式选错都会走到这里。
+	// 把空结果写进缓存，等于让广告屏蔽悄悄停摆。
+	if len(parsed.Domains) == 0 {
+		if parsed.ErrorCount > 0 {
+			return fmt.Errorf(
+				"parsed 0 rules but %d lines failed to parse — check the source format setting (hosts vs domains)",
+				parsed.ErrorCount,
+			)
+		}
+		return fmt.Errorf("the source returned no rules (0 rules parsed); the previous rules are still in use")
+	}
+
+	if err := r.store.WriteCache(source.ID, []byte(RenderCache(parsed.Domains))); err != nil {
+		return err
+	}
+
+	// 成功：更新记录。规则是生效的，解析警告也写进 last_error（它只是
+	// 提醒，不是失败，所以 last_fetched_at 照常更新）。
+	warning := ParseWarning(parsed)
+	source.LastError = nil
+	if warning != "" {
+		source.LastError = &warning
+	}
+	fetchedAt := r.options.Now().UTC()
+	source.LastFetchedAt = &fetchedAt
+	source.RuleCount = len(parsed.Domains)
+	source.ETag = nil
+	if fetched.ETag != "" {
+		etag := fetched.ETag
+		source.ETag = &etag
+	}
+	source.LastRefreshFailedAt = nil
+	return nil
+}
+
+// checkRuleLimit 校验规则数：来源自己的 override 优先，但不能突破绝对
+// 上限。
+func (r *Refresher) checkRuleLimit(source *Source, ruleCount int) error {
+	limit := r.options.MaxRules
+	if source.RulesLimitOverride != nil && *source.RulesLimitOverride > 0 {
+		limit = *source.RulesLimitOverride
+	}
+	if limit > r.options.AbsoluteMaxRules {
+		limit = r.options.AbsoluteMaxRules
+	}
+	if ruleCount > limit {
+		return fmt.Errorf("source produced %d rules (limit: %d); the list was rejected whole, not truncated", ruleCount, limit)
+	}
+	return nil
+}
+
+// RefreshAll 依次刷新所有启用的来源。
+//
+// 顺序执行而不是并发：来源数量是个位数（用户不会订阅几十个列表），并发
+// 只会让「谁先写完」变得不确定，而失败时的状态记录要能解释清楚。上下文
+// 取消后不再继续。
+func (r *Refresher) RefreshAll(ctx context.Context, state *State) []RefreshResult {
+	var results []RefreshResult
+	for index := range state.Sources {
+		if ctx.Err() != nil {
+			break
+		}
+		source := state.Sources[index]
+		if !source.Enabled {
+			continue
+		}
+		err := r.Refresh(ctx, state, source.ID)
+		results = append(results, RefreshResult{SourceID: source.ID, Err: err})
+	}
+	return results
+}
