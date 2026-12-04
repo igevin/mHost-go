@@ -1,0 +1,223 @@
+package adblock
+
+import (
+	"strings"
+	"testing"
+)
+
+// blocklist 的解析必须**不静默**：格式选错、行解析不了，都要有可见的
+// 后果（源项目 issue #213：domains 格式的列表喂给 hosts 解析器，会得到
+// 「0 条规则、没有任何报错」—— 广告屏蔽看起来开着，其实一条都没拦）。
+//
+// 格式由用户在添加来源时显式选择，这里不做运行时嗅探。
+
+func TestParseHostsBlocklist(t *testing.T) {
+	content := `# anti-AD hosts
+0.0.0.0 ads.example.com
+127.0.0.1 tracker.example.com
+0.0.0.0 a.example.com b.example.com
+0.0.0.0 inline.example.com # comment
+
+::1 ipv6.example.com
+`
+	result := ParseHostsBlocklist(content)
+	want := []string{
+		"ads.example.com", "tracker.example.com",
+		"a.example.com", "b.example.com",
+		"inline.example.com", "ipv6.example.com",
+	}
+	if len(result.Domains) != len(want) {
+		t.Fatalf("domains = %v, want %v", result.Domains, want)
+	}
+	for index, domain := range want {
+		if result.Domains[index] != domain {
+			t.Fatalf("domains = %v, want %v", result.Domains, want)
+		}
+	}
+	if result.ErrorCount != 0 {
+		t.Fatalf("error count = %d, want 0", result.ErrorCount)
+	}
+}
+
+func TestParseHostsBlocklistCountsBadLines(t *testing.T) {
+	content := `0.0.0.0 good.example.com
+this is not a hosts line
+999.1.1.1 bad-ip.example.com
+0.0.0.0 not_a_domain
+0.0.0.0 also-good.example.com
+`
+	result := ParseHostsBlocklist(content)
+	if len(result.Domains) != 2 {
+		t.Fatalf("domains = %v, want the two valid rules", result.Domains)
+	}
+	if result.ErrorCount != 3 {
+		t.Fatalf("error count = %d, want 3 (malformed, invalid ip, invalid domain)", result.ErrorCount)
+	}
+}
+
+func TestParseHostsBlocklistLowercasesDomains(t *testing.T) {
+	result := ParseHostsBlocklist("0.0.0.0 MiXed.ExAmPlE.com\n")
+	if len(result.Domains) != 1 || result.Domains[0] != "mixed.example.com" {
+		t.Fatalf("domains = %v", result.Domains)
+	}
+}
+
+func TestParseDomainsBlocklist(t *testing.T) {
+	content := `# anti-AD domains
+ads.example.com
+tracker.example.com
+
+inline.example.com # trailing comment
+  spaced.example.com
+`
+	result := ParseDomainsBlocklist(content)
+	want := []string{"ads.example.com", "tracker.example.com", "inline.example.com", "spaced.example.com"}
+	if len(result.Domains) != len(want) {
+		t.Fatalf("domains = %v, want %v", result.Domains, want)
+	}
+	for index, domain := range want {
+		if result.Domains[index] != domain {
+			t.Fatalf("domains = %v, want %v", result.Domains, want)
+		}
+	}
+	if result.ErrorCount != 0 {
+		t.Fatalf("error count = %d, want 0", result.ErrorCount)
+	}
+}
+
+func TestParseDomainsBlocklistCountsBadLines(t *testing.T) {
+	content := `good.example.com
+*.wildcard.example.com
+not a domain
+https://example.com/path
+bad..example.com
+also-good.example.com
+`
+	result := ParseDomainsBlocklist(content)
+	if len(result.Domains) != 2 {
+		t.Fatalf("domains = %v, want the two valid domains", result.Domains)
+	}
+	if result.ErrorCount != 4 {
+		t.Fatalf("error count = %d, want 4", result.ErrorCount)
+	}
+}
+
+// TestWrongFormatIsVisible 格式选错时必须看得出来：hosts 解析器读 domains
+// 列表 → 0 条规则 + 一堆错误行；反过来也一样。
+func TestWrongFormatIsVisible(t *testing.T) {
+	domainsList := "ads.example.com\ntracker.example.com\nbanner.example.com\n"
+	asHosts := ParseHostsBlocklist(domainsList)
+	if len(asHosts.Domains) != 0 {
+		t.Fatalf("hosts parser on a domains list = %v, want no rules", asHosts.Domains)
+	}
+	if asHosts.ErrorCount != 3 {
+		t.Fatalf("error count = %d, want every line to be counted", asHosts.ErrorCount)
+	}
+	if ParseWarning(asHosts) == "" {
+		t.Fatal("a wrong format must produce a visible warning")
+	}
+
+	hostsList := "0.0.0.0 ads.example.com\n0.0.0.0 tracker.example.com\n"
+	asDomains := ParseDomainsBlocklist(hostsList)
+	if len(asDomains.Domains) != 0 {
+		t.Fatalf("domains parser on a hosts list = %v, want no rules", asDomains.Domains)
+	}
+	if asDomains.ErrorCount != 2 {
+		t.Fatalf("error count = %d, want every line to be counted", asDomains.ErrorCount)
+	}
+	if ParseWarning(asDomains) == "" {
+		t.Fatal("a wrong format must produce a visible warning")
+	}
+}
+
+// TestParseWarningThreshold 警告阈值与源项目一致：失败行 ≥ 10 且失败行 >
+// 保留规则数 / 20。低于阈值不打扰用户（订阅里夹几行怪东西很常见）。
+func TestParseWarningThreshold(t *testing.T) {
+	tests := []struct {
+		name        string
+		kept        int
+		failed      int
+		wantWarning bool
+	}{
+		{name: "clean", kept: 1000, failed: 0, wantWarning: false},
+		{name: "a few bad lines", kept: 1000, failed: 3, wantWarning: false},
+		{name: "nine bad lines", kept: 1000, failed: 9, wantWarning: false},
+		{name: "ten bad lines among many rules", kept: 1000, failed: 10, wantWarning: false},
+		{name: "ten bad lines among few rules", kept: 100, failed: 10, wantWarning: true},
+		{name: "half the lines are bad", kept: 10, failed: 10, wantWarning: true},
+		{name: "no rules at all", kept: 0, failed: 1, wantWarning: true},
+		{name: "no rules and no errors", kept: 0, failed: 0, wantWarning: false},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			result := ParseResult{
+				Domains:    make([]string, testCase.kept),
+				ErrorCount: testCase.failed,
+			}
+			warning := ParseWarning(result)
+			if testCase.wantWarning && warning == "" {
+				t.Fatalf("kept=%d failed=%d: want a warning", testCase.kept, testCase.failed)
+			}
+			if !testCase.wantWarning && warning != "" {
+				t.Fatalf("kept=%d failed=%d: want no warning, got %q", testCase.kept, testCase.failed, warning)
+			}
+			if warning != "" && !strings.Contains(warning, "format") {
+				t.Fatalf("the warning should point at the format setting: %q", warning)
+			}
+		})
+	}
+}
+
+// TestRenderCacheIsCanonicalHostsText 缓存写成规范化的 hosts 文本：源项目
+// 也是这么写的（抓到的内容重新序列化成 `0.0.0.0 <域名>`），这样缓存文件
+// 跟来源声明的格式无关，两个应用读同一个缓存用的是同一个解析器。
+func TestRenderCacheIsCanonicalHostsText(t *testing.T) {
+	got := RenderCache([]string{"ads.example.com", "tracker.example.com"})
+	want := "0.0.0.0 ads.example.com\n0.0.0.0 tracker.example.com"
+	if got != want {
+		t.Fatalf("cache = %q, want %q", got, want)
+	}
+	if strings.HasSuffix(got, "\n") {
+		t.Fatal("the cache must not end with a newline (byte-identical to the source project)")
+	}
+	if RenderCache(nil) != "" {
+		t.Fatalf("empty cache = %q, want an empty string", RenderCache(nil))
+	}
+}
+
+// TestCacheIsAlwaysParsedAsHosts 缓存永远是 hosts 文本：用声明的格式去读
+// 缓存会读不出来 —— 所以引擎读缓存必须固定走 hosts 解析器。
+func TestCacheIsAlwaysParsedAsHosts(t *testing.T) {
+	cache := RenderCache([]string{"ads.example.com", "tracker.example.com"})
+	result := ParseHostsBlocklist(cache)
+	if len(result.Domains) != 2 || result.ErrorCount != 0 {
+		t.Fatalf("domains = %v, errors = %d", result.Domains, result.ErrorCount)
+	}
+}
+
+// TestParseBlocklistSelectsTheParser 格式决定解析器；不认识的格式是错误，
+// 不猜。
+func TestParseBlocklistSelectsTheParser(t *testing.T) {
+	hosts := "0.0.0.0 ads.example.com\n"
+	domains := "ads.example.com\n"
+	if result, err := ParseBlocklist(hosts, FormatHosts); err != nil || len(result.Domains) != 1 {
+		t.Fatalf("hosts: %v %v", result, err)
+	}
+	if result, err := ParseBlocklist(domains, FormatDomains); err != nil || len(result.Domains) != 1 {
+		t.Fatalf("domains: %v %v", result, err)
+	}
+	if _, err := ParseBlocklist(hosts, Format("rpz")); err == nil {
+		t.Fatal("an unknown format must be an error, not a guess")
+	}
+	if _, err := ParseBlocklist(hosts, Format("")); err == nil {
+		t.Fatal("an empty format must be an error, not a guess")
+	}
+}
+
+// TestParseHostsBlocklistIgnoresDisabledRules 被注释掉的规则不算规则。
+func TestParseHostsBlocklistIgnoresDisabledRules(t *testing.T) {
+	result := ParseHostsBlocklist("# 0.0.0.0 commented.example.com\n0.0.0.0 live.example.com\n")
+	if len(result.Domains) != 1 || result.Domains[0] != "live.example.com" {
+		t.Fatalf("domains = %v", result.Domains)
+	}
+}

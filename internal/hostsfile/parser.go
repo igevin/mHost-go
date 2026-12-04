@@ -78,6 +78,23 @@ type ParseResult struct {
 // Parse 解析 hosts 文本。规则含注释占位规则；错误带行号；重复检测
 // 只看启用且带 IP 的规则（与源项目 parse_with_lines 一致）。
 func Parse(input string) ParseResult {
+	result := parseLines(input)
+	result.Duplicates = CheckDuplicates(result.Rules)
+	return result
+}
+
+// ParseRules 与 Parse 用同一套逐行语义，但不做重复检测。
+//
+// 给「只看规则、不关心重复」的调用方用（广告屏蔽解析订阅来的 blocklist：
+// 几十万行是常态，重复检测要占掉四分之三的解析时间与内存，而命中就是
+// 命中，重复与否不影响结果）。
+func ParseRules(input string) ParseResult {
+	return parseLines(input)
+}
+
+// parseLines 是 Parse 与 ParseRules 共用的逐行解析：两个入口的语义不会
+// 漂移。
+func parseLines(input string) ParseResult {
 	result := ParseResult{}
 	for idx, line := range strings.Split(input, "\n") {
 		line = strings.TrimSuffix(line, "\r") // 与 Rust str::lines() 一致
@@ -95,7 +112,6 @@ func Parse(input string) ParseResult {
 			result.Rules = append(result.Rules, *rule)
 		}
 	}
-	result.Duplicates = CheckDuplicates(result.Rules)
 	return result
 }
 
