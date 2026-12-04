@@ -212,21 +212,24 @@ func TestAdBlockModelRefreshAllMarksProgressAndClearsIt(t *testing.T) {
 	model.AddSource()
 
 	// 异步执行时，界面要能看出「正在刷新」而不是像卡死。
-	release := make(chan struct{})
-	model.Async = func(fn func()) {
-		go func() {
-			<-release
-			fn()
-		}()
-	}
+	//
+	// 后台线程的更新通过 Dispatch 交回测试线程再执行 —— 生产里 Dispatch
+	// 是 window.Update，测试里如果让它在 worker 线程内联执行，就会和这里
+	// 读 BusyLabel 撞成数据竞争。
+	updates := make(chan func(), 4)
+	model.Async = func(fn func()) { go fn() }
+	model.Dispatch = func(fn func()) { updates <- fn }
+
 	model.RefreshAll()
 	if model.BusyLabel == "" {
 		t.Fatal("a refresh in progress must show progress")
 	}
-	close(release)
-	deadline := time.Now().Add(3 * time.Second)
-	for model.BusyLabel != "" && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+
+	select {
+	case update := <-updates:
+		update()
+	case <-time.After(3 * time.Second):
+		t.Fatal("the background refresh never reported back")
 	}
 	if model.BusyLabel != "" {
 		t.Fatalf("busy label = %q, want it cleared", model.BusyLabel)
