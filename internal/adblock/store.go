@@ -78,7 +78,7 @@ func (s *Store) Load() (State, []Issue, error) {
 
 	state, err := decodeState(data)
 	if err != nil {
-		backup, backupErr := s.keepCorruptFileAside(data)
+		backup, backupErr := s.keepCorruptFileAside()
 		issue := Issue{
 			Code:     "corrupt_state",
 			Severity: SeverityError,
@@ -217,24 +217,53 @@ func normalizeLoadedState(state *State) []Issue {
 			source.Format = FormatHosts
 		}
 	}
-	for _, entry := range state.Whitelist {
-		if _, err := NormalizeDomain(entry); err != nil {
-			issues = append(issues, Issue{
-				Code:     "invalid_whitelist_entry",
-				Severity: SeverityWarning,
-				Message:  fmt.Sprintf("whitelist entry %q never matches anything: %v", entry, err),
-				Detail:   "remove or fix it on the Ad Blocking page",
-			})
+	// 白名单的非法条目**不在这里报**：`CompileRules` / `Sync` 会报（它才是
+	// 真正决定引擎行为的那一次），两处都报会让界面显示重复的警告。
+	return issues
+}
+
+// SweepTemporaries 清掉原子写留下的临时文件，返回删掉的文件数。
+//
+// 进程在 rename 之前被杀掉，临时文件（`.{文件名}.tmp-*`）就留在存储目录或
+// 缓存目录里，永远没人删。启动时扫一遍。
+//
+// **只删自己的临时文件**：名字必须以 `.` 开头且包含 `.tmp-`。损坏备份
+// （`adblock.json.corrupt-*`）、缓存文件、用户自己的文件都不动。目录不存在
+// 不算错。
+func (s *Store) SweepTemporaries() (int, error) {
+	removed := 0
+	for _, directory := range []string{s.directory, filepath.Join(s.directory, CacheDirName)} {
+		entries, err := os.ReadDir(directory)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return removed, fmt.Errorf("read %s: %w", directory, err)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !isTemporaryName(entry.Name()) {
+				continue
+			}
+			path := filepath.Join(directory, entry.Name())
+			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return removed, fmt.Errorf("delete the leftover temporary file %s: %w", entry.Name(), err)
+			}
+			removed++
 		}
 	}
-	return issues
+	return removed, nil
+}
+
+// isTemporaryName 判断一个文件名是不是原子写留下的临时文件。
+func isTemporaryName(name string) bool {
+	return strings.HasPrefix(name, ".") && strings.Contains(name, ".tmp-")
 }
 
 // keepCorruptFileAside 把坏文件改名保留，返回备份路径。
 //
 // 文件名带微秒时间戳；万一撞名（同一微秒内两次损坏、或者时钟回拨）就加
 // 计数器，绝不覆盖上一份备份 —— 上一份也是用户的配置。
-func (s *Store) keepCorruptFileAside(_ []byte) (string, error) {
+func (s *Store) keepCorruptFileAside() (string, error) {
 	stamp := s.now().UTC()
 	base := fmt.Sprintf("%s.corrupt-%s%06d", StateFileName, stamp.Format("20060102150405"), stamp.Nanosecond()/1000)
 	candidate := filepath.Join(s.directory, base)
