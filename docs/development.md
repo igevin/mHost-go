@@ -413,7 +413,7 @@ scripts/publish-release.sh publish v0.1 --dry-run
 - **fork PR 不做 AI 审查。** CI 与打包照跑，但审查会跳过——审查用的凭据是个人 PAT，不对外部作者的 PR 暴露。
 - **审查依据只信 master 上的版本。** 评审标准（`.github/ai-review-prompt.md`）与防线（`.github/ai-review/guard.ts`）都从 master 恢复，PR 里的副本不可信。master 上缺这两个文件时审查直接拒绝运行，不会降级成一份无标准、无防线的自由审查。
 - **审查程序本身也来自 master。** 工作流用 `pull_request_target` 触发，执行的是 master 上的工作流定义，PR 只作为**数据**被读取，从不被执行。
-- **审查能不能被触发，取决于一条仓库级 Actions 策略。** GitHub 自 2026-12-02 起在 public 仓库默认封禁 `pull_request_target`，仓库必须显式配置一条允许该事件的策略。被封时的现场很干净：run 结论是 `startup_failure`、零个 job、日志里没有报错，PR 上看起来就像「AI 审查没发现问题」。`AI Review Trigger Guard`（`ai-review-guard.yml`）盯这条链，被封时报红并给出修复方法；判定逻辑在 `scripts/check-ai-review-trigger.sh`。
+- **审查能不能被触发，取决于一条仓库级 Actions 策略。** GitHub 自 2026-12-02 起在 public 仓库默认封禁 `pull_request_target`，仓库必须显式配置一条允许该事件的策略。被封时的现场很干净：run 结论是 `startup_failure`、零个 job、日志里没有报错，PR 上看起来就像「AI 审查没发现问题」。`AI Review Trigger Guard`（`ai-review-guard.yml`）盯这条链，被封时报红并给出修复方法；判定逻辑在 `scripts/check-ai-review-trigger.sh`。仓库这条策略已于 2026-12-04 建好（id `22438`，`enforcement=active`，覆盖本仓库全部工作流）——白名单里留着全部事件，只封这一个事件会把 CI 与打包一起封掉。
 - **没配置密钥时是「跳过」而不是「失败」。** 缺少模型 API key 或 reviewer token 时审查不跑，check 保持绿色并在日志里告警。补齐密钥后重新触发即可自动开始。
 - **diff 超过 2000 行会降级。** 此时只审核心目录（`internal`、`cmd`、依赖清单、CI 工作流与构建脚本）；PR 不涉及核心目录时改为审完整 diff。评论横幅会写明这次实际审的范围与是否被截断。
 
