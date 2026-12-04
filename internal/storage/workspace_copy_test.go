@@ -81,3 +81,28 @@ func TestWorkspaceBackupListingWorks(t *testing.T) {
 		t.Fatalf("backups = %+v, want empty", backups)
 	}
 }
+
+// TestImportEntriesCarryTheAdBlockCache adblock.json 与 adblock-cache/ 必须
+// 成对搬运：只搬状态文件的话，导入之后来源都在、开关是开的，却一条规则都
+// 不拦，只能等用户逐个刷新（或 24 小时后的自动刷新）。
+func TestImportEntriesCarryTheAdBlockCache(t *testing.T) {
+	source := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(source, "adblock-cache"), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(source, FileAdBlock), []byte(`{"enabled":true}`), 0o600); err != nil {
+		t.Fatalf("write state: %v", err)
+	}
+	cache := filepath.Join(source, "adblock-cache", "11111111-1111-4111-8111-111111111111.txt")
+	if err := os.WriteFile(cache, []byte("0.0.0.0 ads.example.com\n"), 0o600); err != nil {
+		t.Fatalf("write cache: %v", err)
+	}
+
+	destination := filepath.Join(t.TempDir(), "workspace")
+	if err := NewStore(NewOSVolume()).CopyEntries(source, destination, ImportEntries); err != nil {
+		t.Fatalf("copy: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(destination, "adblock-cache", "11111111-1111-4111-8111-111111111111.txt")); err != nil {
+		t.Fatalf("the ad block cache was not imported: %v", err)
+	}
+}

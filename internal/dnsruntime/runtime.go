@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/igevin/mHost-go/internal/adblock"
 	"github.com/igevin/mHost-go/internal/dnslifecycle"
 	"github.com/igevin/mHost-go/internal/dnsrule"
 	"github.com/igevin/mHost-go/internal/dnsserver"
@@ -65,6 +66,12 @@ type Options struct {
 	// 设置（当前只有「读不到上游时是否用公共 DNS 兜底」）由界面写、
 	// 运行时读。路径为空时用默认设置，不落盘。
 	SettingsPath string
+	// AdBlock 是广告屏蔽引擎，为空表示不接广告屏蔽。
+	//
+	// 引擎由 internal/app/adblocksvc 持有并长期存在：规则与开关在引擎内部
+	// 是原子快照，所以这一层只需要把同一个实例交给本地 DNS server，运行
+	// 中不需要再通知它。
+	AdBlock *adblock.Engine
 	// ManagerOptions 透传给 dnslifecycle.Manager 的选项。
 	//
 	// 主要是实例标识与进程探测这类平台差异，测试里用来构造“另一个实例
@@ -81,6 +88,12 @@ type Runtime struct {
 	mu     sync.Mutex
 	server *dnsserver.Server
 	closed bool
+	// adBlock 是当前的广告屏蔽引擎。
+	//
+	// 和 rules 一个道理：DNS 模式没开的时候引擎也可能被换掉（界面改了
+	// 来源或开关），那次换入不能被丢掉，否则下一次 Start 用的还是启动时
+	// 的旧引擎。
+	adBlock *adblock.Engine
 	// rules 是最新的规则集。
 	//
 	// 规则在 DNS 模式未开启时也会变（用户编辑 Profile）：那次重载不能
@@ -177,13 +190,18 @@ func (r *Runtime) Start(ctx context.Context) error {
 	// 那次重载不能被丢掉。
 	r.mu.Lock()
 	rules := r.rules
+	engine := r.adBlock
 	r.mu.Unlock()
 	if rules == nil {
 		rules = r.options.Rules
 	}
+	if engine == nil {
+		engine = r.options.AdBlock
+	}
 	server, err := dnsserver.Start(dnsserver.Options{
-		Listen: r.options.ServerListen,
-		Rules:  rules,
+		Listen:  r.options.ServerListen,
+		Rules:   rules,
+		AdBlock: engine,
 	})
 	if err != nil {
 		return fmt.Errorf("start local DNS server: %w", err)
@@ -490,6 +508,19 @@ func (r *Runtime) Rules() *dnsrule.RuleSet {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.rules
+}
+
+// SetAdBlock 换掉广告屏蔽引擎（热加载用）。传 nil 表示不接广告屏蔽。
+//
+// 运行中：立刻换到本地 DNS server 上。还没开：留给下一次 Start。
+func (r *Runtime) SetAdBlock(engine *adblock.Engine) {
+	r.mu.Lock()
+	r.adBlock = engine
+	server := r.server
+	r.mu.Unlock()
+	if server != nil {
+		server.SetAdBlock(engine)
+	}
 }
 
 // SetRules 换掉规则集（热加载用）。

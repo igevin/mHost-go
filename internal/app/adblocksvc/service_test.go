@@ -1,0 +1,1106 @@
+package adblocksvc
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/igevin/mHost-go/internal/adblock"
+)
+
+// 这一层把 adblock 包接成界面能用的服务：状态在内存里、磁盘上、引擎里
+// 三处保持一致，并按 #125 的约定用一把锁串行化对同一个 State 的读写。
+
+var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// newService 建一个服务，目录里什么都没有（首次运行）。
+func newService(t *testing.T, opts ...Option) *Service {
+	t.Helper()
+	service, err := New(t.TempDir(), opts...)
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	t.Cleanup(func() { service.Close() })
+	return service
+}
+
+func statePath(dir string) string { return filepath.Join(dir, adblock.StateFileName) }
+
+func readStateFile(t *testing.T, dir string) map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(statePath(dir))
+	if err != nil {
+		t.Fatalf("read state: %v", err)
+	}
+	var document map[string]any
+	if err := json.Unmarshal(data, &document); err != nil {
+		t.Fatalf("decode state: %v", err)
+	}
+	return document
+}
+
+func findIssue(issues []adblock.Issue, code string) *adblock.Issue {
+	for index := range issues {
+		if issues[index].Code == code {
+			return &issues[index]
+		}
+	}
+	return nil
+}
+
+func TestNewStartsFromTheDefaultState(t *testing.T) {
+	service := newService(t)
+
+	state := service.State()
+	if state.Enabled || len(state.Sources) != 0 || len(state.Whitelist) != 0 {
+		t.Fatalf("state = %+v, want the default (off, empty)", state)
+	}
+	if issues := service.Issues(); len(issues) != 0 {
+		t.Fatalf("issues = %+v, want none", issues)
+	}
+	if view := service.View(); view.Enabled || view.ZeroAddress != 0 {
+		t.Fatalf("view = %+v", view)
+	}
+	// 首次运行不该顺手写一个 adblock.json 出来：没改过就不落盘。
+	if _, err := os.Stat(statePath(service.Directory())); !os.IsNotExist(err) {
+		t.Fatalf("stat state file = %v, want it not to exist yet", err)
+	}
+}
+
+func TestNewSweepsLeftoverTemporaries(t *testing.T) {
+	dir := t.TempDir()
+	leftover := filepath.Join(dir, ".adblock.json.tmp-123456")
+	if err := os.WriteFile(leftover, []byte("half written"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	service, err := New(dir)
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	t.Cleanup(func() { service.Close() })
+
+	if _, err := os.Stat(leftover); !os.IsNotExist(err) {
+		t.Fatalf("the leftover temporary survived: %v", err)
+	}
+}
+
+func TestNewReportsACorruptStateFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(statePath(dir), []byte("[]"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	service, err := New(dir)
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	t.Cleanup(func() { service.Close() })
+
+	issue := findIssue(service.Issues(), "corrupt_state")
+	if issue == nil || issue.Severity != adblock.SeverityError {
+		t.Fatalf("issues = %+v, want a corrupt_state error", service.Issues())
+	}
+	if service.State().Enabled {
+		t.Fatalf("state = %+v, want the default", service.State())
+	}
+}
+
+func TestNewFailsWhenTheStateCannotBeRead(t *testing.T) {
+	dir := t.TempDir()
+	// adblock.json 是个目录：读不出来，而且不是「不存在」。
+	if err := os.Mkdir(statePath(dir), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if _, err := New(dir); err == nil {
+		t.Fatal("New must fail when the state file cannot be read")
+	}
+}
+
+func TestSetEnabledPersistsAndApplies(t *testing.T) {
+	service := newService(t)
+
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("set enabled: %v", err)
+	}
+	if !service.State().Enabled || !service.View().Enabled {
+		t.Fatalf("state = %+v, view = %+v", service.State(), service.View())
+	}
+	if enabled, _ := readStateFile(t, service.Directory())["enabled"].(bool); !enabled {
+		t.Fatalf("the file does not say enabled: %+v", readStateFile(t, service.Directory()))
+	}
+
+	// 重新起一个服务：磁盘上的状态要能读回来。
+	reopened, err := New(service.Directory())
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { reopened.Close() })
+	if !reopened.State().Enabled {
+		t.Fatalf("the enabled flag did not survive a restart: %+v", reopened.State())
+	}
+}
+
+func TestSetEnabledKeepsUnknownFields(t *testing.T) {
+	dir := t.TempDir()
+	document := `{
+  "enabled": false,
+  "sources": [
+    {"source_id": "11111111-1111-4111-8111-111111111111", "name": "list", "url": "https://example.com/hosts",
+     "enabled": true, "response": "zero_address", "format": "hosts", "rule_count": 0,
+     "future_source_key": {"a": 1}}
+  ],
+  "whitelist": [],
+  "auto_refresh_enabled": true,
+  "refresh_interval_hours": 24,
+  "future_state_key": [1, 2, 3]
+}`
+	if err := os.WriteFile(statePath(dir), []byte(document), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	service, err := New(dir)
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	t.Cleanup(func() { service.Close() })
+
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("set enabled: %v", err)
+	}
+	written := readStateFile(t, dir)
+	if _, ok := written["future_state_key"]; !ok {
+		t.Fatalf("the unknown state field was dropped: %+v", written)
+	}
+	sources, _ := written["sources"].([]any)
+	if len(sources) != 1 {
+		t.Fatalf("sources = %+v", written["sources"])
+	}
+	if _, ok := sources[0].(map[string]any)["future_source_key"]; !ok {
+		t.Fatalf("the unknown source field was dropped: %+v", sources[0])
+	}
+}
+
+// TestCommitKeepsTheStateWhenTheFileCannotBeWritten 落盘失败时内存状态不能
+// 变：界面上「改了」而磁盘上没改，下一次启动就回到旧值，那比直接报错更糟。
+func TestCommitKeepsTheStateWhenTheFileCannotBeWritten(t *testing.T) {
+	service := newService(t)
+	// 把状态文件换成一个目录：写入是「临时文件 + rename」，rename 到一个
+	// 已存在的目录上必然失败。
+	if err := os.Remove(statePath(service.Directory())); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("remove: %v", err)
+	}
+	if err := os.Mkdir(statePath(service.Directory()), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := service.SetEnabled(true); err == nil {
+		t.Fatal("SetEnabled must fail when the state cannot be written")
+	}
+	if service.State().Enabled {
+		t.Fatalf("state = %+v, want it unchanged", service.State())
+	}
+	if service.View().Enabled {
+		t.Fatalf("view = %+v, want the engine unchanged too", service.View())
+	}
+}
+
+func TestAddSourceValidatesBeforeTouchingAnything(t *testing.T) {
+	cases := []struct {
+		name  string
+		input SourceInput
+		want  string
+	}{
+		{"empty name", SourceInput{URL: "https://example.com/hosts", Response: adblock.ResponseZeroAddress, Format: adblock.FormatHosts}, "name"},
+		{"empty url", SourceInput{Name: "list", Response: adblock.ResponseZeroAddress, Format: adblock.FormatHosts}, "url"},
+		{"no scheme", SourceInput{Name: "list", URL: "example.com/hosts", Response: adblock.ResponseZeroAddress, Format: adblock.FormatHosts}, "scheme"},
+		{"bad scheme", SourceInput{Name: "list", URL: "ftp://example.com/hosts", Response: adblock.ResponseZeroAddress, Format: adblock.FormatHosts}, "scheme"},
+		{"unknown response", SourceInput{Name: "list", URL: "https://example.com/hosts", Response: adblock.Response("sinkhole"), Format: adblock.FormatHosts}, "response"},
+		{"unknown format", SourceInput{Name: "list", URL: "https://example.com/hosts", Response: adblock.ResponseZeroAddress, Format: adblock.Format("yaml")}, "format"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			service := newService(t)
+			if _, err := service.AddSource(testCase.input); err == nil {
+				t.Fatal("AddSource must reject this input")
+			} else if !strings.Contains(strings.ToLower(err.Error()), testCase.want) {
+				t.Fatalf("error = %v, want it to mention %q", err, testCase.want)
+			}
+			if len(service.State().Sources) != 0 {
+				t.Fatalf("state = %+v, want no source", service.State())
+			}
+			if _, err := os.Stat(statePath(service.Directory())); !os.IsNotExist(err) {
+				t.Fatalf("a rejected source must not write the state file: %v", err)
+			}
+		})
+	}
+}
+
+func TestAddSourceGeneratesAUUIDAndPersists(t *testing.T) {
+	service := newService(t)
+
+	source, err := service.AddSource(SourceInput{
+		Name: "  Easy List  ", URL: " https://example.com/hosts ",
+		Response: adblock.ResponseNXDomain, Format: adblock.FormatDomains,
+	})
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if !uuidPattern.MatchString(source.ID) {
+		t.Fatalf("id = %q, want a UUID", source.ID)
+	}
+	if source.Name != "Easy List" || source.URL != "https://example.com/hosts" {
+		t.Fatalf("source = %+v, want trimmed name and url", source)
+	}
+	if !source.Enabled {
+		t.Fatalf("a new source must start enabled: %+v", source)
+	}
+	if got := service.State().Sources; len(got) != 1 || got[0].ID != source.ID {
+		t.Fatalf("state sources = %+v", got)
+	}
+	// 还没抓过：编译时必须报「没有缓存」，否则用户以为它已经在拦了。
+	if issue := findIssue(service.Issues(), "source_without_cache"); issue == nil {
+		t.Fatalf("issues = %+v, want source_without_cache", service.Issues())
+	}
+}
+
+func TestUpdateAndToggleSource(t *testing.T) {
+	service := newService(t)
+	source, err := service.AddSource(SourceInput{
+		Name: "list", URL: "https://example.com/hosts",
+		Response: adblock.ResponseZeroAddress, Format: adblock.FormatHosts,
+	})
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+
+	if err := service.UpdateSource(source.ID, SourceInput{
+		Name: "renamed", URL: "https://example.com/other",
+		Response: adblock.ResponseNXDomain, Format: adblock.FormatDomains,
+	}); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	updated := service.State().Sources[0]
+	if updated.Name != "renamed" || updated.Response != adblock.ResponseNXDomain || updated.Format != adblock.FormatDomains {
+		t.Fatalf("source = %+v", updated)
+	}
+
+	if err := service.SetSourceEnabled(source.ID, false); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	if service.State().Sources[0].Enabled {
+		t.Fatalf("source = %+v, want disabled", service.State().Sources[0])
+	}
+
+	if err := service.UpdateSource("22222222-2222-4222-8222-222222222222", SourceInput{
+		Name: "ghost", URL: "https://example.com/hosts",
+		Response: adblock.ResponseZeroAddress, Format: adblock.FormatHosts,
+	}); !errors.Is(err, ErrSourceNotFound) {
+		t.Fatalf("update unknown = %v, want ErrSourceNotFound", err)
+	}
+	if err := service.SetSourceEnabled("nope", false); !errors.Is(err, ErrSourceNotFound) {
+		t.Fatalf("toggle unknown = %v, want ErrSourceNotFound", err)
+	}
+}
+
+// blocklistServer 起一个假的 blocklist 服务器。
+func blocklistServer(t *testing.T, body *atomic.Value) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+	var hits atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		content, _ := body.Load().(string)
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte(content))
+	}))
+	t.Cleanup(server.Close)
+	return server, &hits
+}
+
+func addSourceFor(t *testing.T, service *Service, url string) adblock.Source {
+	t.Helper()
+	source, err := service.AddSource(SourceInput{
+		Name: "list", URL: url,
+		Response: adblock.ResponseZeroAddress, Format: adblock.FormatHosts,
+	})
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	return source
+}
+
+func TestRefreshLoadsRulesAndRecordsMetadata(t *testing.T) {
+	var body atomic.Value
+	body.Store("0.0.0.0 ads.example.com\n0.0.0.0 tracker.example.net\n")
+	server, _ := blocklistServer(t, &body)
+	service := newService(t)
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	source := addSourceFor(t, service, server.URL+"/hosts")
+
+	if err := service.Refresh(context.Background(), source.ID); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+
+	if action := service.Engine().Check("ads.example.com"); action != adblock.ActionZeroAddress {
+		t.Fatalf("action = %v, want zero_address", action)
+	}
+	if action := service.Engine().Check("sub.ads.example.com"); action != adblock.ActionZeroAddress {
+		t.Fatalf("subdomain action = %v, want zero_address", action)
+	}
+	if action := service.Engine().Check("clean.example.org"); action != adblock.ActionNone {
+		t.Fatalf("unrelated domain action = %v, want none", action)
+	}
+	updated := service.State().Sources[0]
+	if updated.RuleCount != 2 || updated.LastFetchedAt == nil || updated.LastError != nil {
+		t.Fatalf("source = %+v", updated)
+	}
+	if issue := findIssue(service.Issues(), "source_without_cache"); issue != nil {
+		t.Fatalf("issues = %+v, want the cache warning gone", service.Issues())
+	}
+	cache := filepath.Join(service.Directory(), "adblock-cache", source.ID+".txt")
+	if _, err := os.Stat(cache); err != nil {
+		t.Fatalf("cache file: %v", err)
+	}
+}
+
+func TestRefreshFailureKeepsTheOldRules(t *testing.T) {
+	var body atomic.Value
+	body.Store("0.0.0.0 ads.example.com\n")
+	server, _ := blocklistServer(t, &body)
+	service := newService(t)
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	source := addSourceFor(t, service, server.URL+"/hosts")
+	if err := service.Refresh(context.Background(), source.ID); err != nil {
+		t.Fatalf("first refresh: %v", err)
+	}
+	fetched := service.State().Sources[0]
+
+	body.Store("boom")
+	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "gone", http.StatusInternalServerError)
+	})
+
+	err := service.Refresh(context.Background(), source.ID)
+	if err == nil {
+		t.Fatal("a failed refresh must return an error")
+	}
+	// 旧的规则继续生效。
+	if action := service.Engine().Check("ads.example.com"); action != adblock.ActionZeroAddress {
+		t.Fatalf("action = %v, want the previous rules to stay in effect", action)
+	}
+	after := service.State().Sources[0]
+	if after.LastError == nil || !strings.Contains(*after.LastError, "500") {
+		t.Fatalf("source = %+v, want the failure recorded", after)
+	}
+	if after.LastRefreshFailedAt == nil {
+		t.Fatalf("source = %+v, want a failure time", after)
+	}
+	if after.RuleCount != fetched.RuleCount || after.LastFetchedAt == nil ||
+		!after.LastFetchedAt.Equal(*fetched.LastFetchedAt) {
+		t.Fatalf("a failure must not touch the last successful fetch: before = %+v, after = %+v", fetched, after)
+	}
+}
+
+func TestRefreshRejectsAnEmptyList(t *testing.T) {
+	var body atomic.Value
+	body.Store("0.0.0.0 ads.example.com\n")
+	server, _ := blocklistServer(t, &body)
+	service := newService(t)
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	source := addSourceFor(t, service, server.URL+"/hosts")
+	if err := service.Refresh(context.Background(), source.ID); err != nil {
+		t.Fatalf("first refresh: %v", err)
+	}
+
+	// 「0 条规则」不是成功：格式选错或上游给空内容，屏蔽会悄悄停摆。
+	body.Store("# nothing here\n")
+	if err := service.Refresh(context.Background(), source.ID); err == nil {
+		t.Fatal("an empty list must be a failure")
+	}
+	if action := service.Engine().Check("ads.example.com"); action != adblock.ActionZeroAddress {
+		t.Fatalf("action = %v, want the previous rules to stay", action)
+	}
+}
+
+func TestRefreshOfAnUnknownSourceFails(t *testing.T) {
+	service := newService(t)
+	err := service.Refresh(context.Background(), "11111111-1111-4111-8111-111111111111")
+	if !errors.Is(err, ErrSourceNotFound) {
+		t.Fatalf("refresh unknown = %v, want ErrSourceNotFound", err)
+	}
+}
+
+// blockingServer 起一个「先卡住、等放行」的 blocklist 服务器，并用 started
+// 告诉测试「抓取真的开始了」。用信号而不是 sleep：sleep 会让测试在快的
+// 机器上侥幸通过、在慢的机器上偶发失败。
+func blockingServer(t *testing.T) (url string, started <-chan struct{}, release func()) {
+	t.Helper()
+	startedChannel := make(chan struct{})
+	releaseChannel := make(chan struct{})
+	var once sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(startedChannel) })
+		<-releaseChannel
+		_, _ = w.Write([]byte("0.0.0.0 ads.example.com\n"))
+	}))
+	t.Cleanup(server.Close)
+	return server.URL + "/hosts", startedChannel, func() { close(releaseChannel) }
+}
+
+func TestRefreshDoesNotHoldTheStateLockWhileFetching(t *testing.T) {
+	url, started, release := blockingServer(t)
+	service := newService(t)
+	source := addSourceFor(t, service, url)
+
+	done := make(chan error, 1)
+	go func() { done <- service.Refresh(context.Background(), source.ID) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		release()
+		t.Fatal("the refresh never reached the server")
+	}
+
+	// 抓取还卡着的时候，界面照样能读状态。读状态如果也要等抓取，界面
+	// 会在每次刷新时冻住。
+	stateRead := make(chan adblock.State, 1)
+	go func() { stateRead <- service.State() }()
+	select {
+	case <-stateRead:
+	case <-time.After(2 * time.Second):
+		release()
+		t.Fatal("State() blocked while a refresh was fetching")
+	}
+
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("refresh: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the refresh did not finish after the server responded")
+	}
+}
+
+func TestRefreshKeepsConcurrentConfigChanges(t *testing.T) {
+	url, started, release := blockingServer(t)
+	service := newService(t)
+	source := addSourceFor(t, service, url)
+
+	done := make(chan error, 1)
+	go func() { done <- service.Refresh(context.Background(), source.ID) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		release()
+		t.Fatal("the refresh never reached the server")
+	}
+	// 抓取进行中改配置：这次改动不能被刷新写回时覆盖掉。
+	if err := service.AddWhitelist("keep.example.com"); err != nil {
+		release()
+		t.Fatalf("add whitelist: %v", err)
+	}
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("refresh: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the refresh did not finish after the server responded")
+	}
+
+	state := service.State()
+	if len(state.Whitelist) != 1 || state.Whitelist[0] != "keep.example.com" {
+		t.Fatalf("the concurrent whitelist change was lost: %+v", state.Whitelist)
+	}
+	if state.Sources[0].RuleCount != 1 {
+		t.Fatalf("the refresh result was lost: %+v", state.Sources[0])
+	}
+	if service.Engine().Check("keep.example.com") != adblock.ActionNone {
+		t.Fatalf("the whitelist must apply")
+	}
+}
+
+// TestRefreshDiscardsRulesWhenTheSourceChangedDuringTheFetch 抓取期间用户把
+// 来源换成了另一个地址：抓到的规则属于旧地址，不能冒充新来源的规则生效
+// （AI Review：否则用户以为换到了新列表，拦的还是旧列表，而界面显示「刚
+// 抓取成功」）。旧的「N 条规则 / 上次抓取时间」也要一起清掉 —— 缓存都不在
+// 了，界面不能同时显示「N 条规则」和「还没有缓存」。
+func TestRefreshDiscardsRulesWhenTheSourceChangedDuringTheFetch(t *testing.T) {
+	var requests atomic.Int64
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			// 第一次立刻返回：让来源先有一条成功记录。
+			_, _ = w.Write([]byte("0.0.0.0 ads.example.com\n"))
+			return
+		}
+		once.Do(func() { close(started) })
+		<-release
+		_, _ = w.Write([]byte("0.0.0.0 ads.example.com\n"))
+	}))
+	t.Cleanup(server.Close)
+
+	service := newService(t)
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	source := addSourceFor(t, service, server.URL+"/hosts")
+	if err := service.Refresh(context.Background(), source.ID); err != nil {
+		t.Fatalf("first refresh: %v", err)
+	}
+	if service.State().Sources[0].RuleCount != 1 {
+		t.Fatalf("source = %+v, want a successful fetch first", service.State().Sources[0])
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- service.Refresh(context.Background(), source.ID) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("the second refresh never reached the server")
+	}
+	if err := service.UpdateSource(source.ID, SourceInput{
+		Name: "list", URL: server.URL + "/other",
+		Response: adblock.ResponseZeroAddress, Format: adblock.FormatHosts,
+	}); err != nil {
+		close(release)
+		t.Fatalf("update: %v", err)
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("the refresh must report that its rules were discarded")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the refresh did not finish after the server responded")
+	}
+
+	if action := service.Engine().Check("ads.example.com"); action != adblock.ActionNone {
+		t.Fatalf("action = %v, want the stale rules discarded", action)
+	}
+	cache := filepath.Join(service.Directory(), "adblock-cache", source.ID+".txt")
+	if _, err := os.Stat(cache); !os.IsNotExist(err) {
+		t.Fatalf("the cache written for the old URL survived: %v", err)
+	}
+	after := service.State().Sources[0]
+	if after.RuleCount != 0 || after.LastFetchedAt != nil {
+		t.Fatalf("source = %+v, want the stale success record cleared", after)
+	}
+	if after.LastError == nil || !strings.Contains(*after.LastError, "changed") {
+		t.Fatalf("source = %+v, want the reason recorded", after)
+	}
+	if issue := findIssue(service.Issues(), "source_without_cache"); issue == nil {
+		t.Fatalf("issues = %+v, want source_without_cache", service.Issues())
+	}
+}
+
+// TestUpdateSourceKeepsTheSourceWhenTheOldCacheCannotBeRemoved 旧缓存删不掉
+// 时整个更新不做：来源仍然指向旧地址，旧规则仍然属于它。反过来（先落盘
+// 新地址、再删缓存）会留下「新地址 + 旧规则」—— 用户以为换了列表，拦的
+// 还是旧的（AI Review）。
+func TestUpdateSourceKeepsTheSourceWhenTheOldCacheCannotBeRemoved(t *testing.T) {
+	var body atomic.Value
+	body.Store("0.0.0.0 ads.example.com\n")
+	server, _ := blocklistServer(t, &body)
+	service := newService(t)
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	source := addSourceFor(t, service, server.URL+"/hosts")
+	if err := service.Refresh(context.Background(), source.ID); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+
+	// 把缓存文件换成一个非空目录：os.Remove 删不掉它。
+	cache := filepath.Join(service.Directory(), "adblock-cache", source.ID+".txt")
+	if err := os.Remove(cache); err != nil {
+		t.Fatalf("remove cache: %v", err)
+	}
+	if err := os.Mkdir(cache, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cache, "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	err := service.UpdateSource(source.ID, SourceInput{
+		Name: "renamed", URL: server.URL + "/other",
+		Response: adblock.ResponseZeroAddress, Format: adblock.FormatHosts,
+	})
+	if err == nil {
+		t.Fatal("UpdateSource must report that the old cache could not be removed")
+	}
+	if !strings.Contains(err.Error(), "left unchanged") {
+		t.Fatalf("error = %v, want it to say the source was left unchanged", err)
+	}
+	after := service.State().Sources[0]
+	if after.URL != server.URL+"/hosts" || after.Name != "list" {
+		t.Fatalf("source = %+v, want it unchanged", after)
+	}
+}
+
+// TestRefreshDiscardsRulesWhenTheSourceWasRemovedDuringTheFetch 抓取期间来源
+// 被删掉：写进去的缓存没人清理，会留下永远占着磁盘的孤儿文件。
+func TestRefreshDiscardsRulesWhenTheSourceWasRemovedDuringTheFetch(t *testing.T) {
+	url, started, release := blockingServer(t)
+	service := newService(t)
+	source := addSourceFor(t, service, url)
+
+	done := make(chan error, 1)
+	go func() { done <- service.Refresh(context.Background(), source.ID) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		release()
+		t.Fatal("the refresh never reached the server")
+	}
+	if err := service.RemoveSource(source.ID); err != nil {
+		release()
+		t.Fatalf("remove: %v", err)
+	}
+	release()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("the refresh must report that the source is gone")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the refresh did not finish after the server responded")
+	}
+
+	cache := filepath.Join(service.Directory(), "adblock-cache", source.ID+".txt")
+	if _, err := os.Stat(cache); !os.IsNotExist(err) {
+		t.Fatalf("an orphan cache file was left behind: %v", err)
+	}
+	if len(service.State().Sources) != 0 {
+		t.Fatalf("sources = %+v", service.State().Sources)
+	}
+}
+
+// TestAutoRefreshIntervalIsBounded 间隔没有上限的话，足够大的小时数会让
+// time.Duration 溢出成负值 —— time.NewTimer(负值) 立刻触发，自动刷新变成
+// 不停抓取的忙循环（AI Review）。
+func TestAutoRefreshIntervalIsBounded(t *testing.T) {
+	if err := newService(t).SetAutoRefresh(true, maxAutoRefreshHours+1); err == nil {
+		t.Fatal("an interval beyond the maximum must be rejected")
+	}
+
+	var body atomic.Value
+	body.Store("0.0.0.0 ads.example.com\n")
+	server, hits := blocklistServer(t, &body)
+	// 磁盘上的间隔是手工写进去的天文数字：读进来之后自动刷新必须被夹住，
+	// 不能变成忙循环。
+	dir := t.TempDir()
+	document := `{
+  "enabled": true,
+  "sources": [],
+  "whitelist": [],
+  "auto_refresh_enabled": true,
+  "refresh_interval_hours": 8000000
+}`
+	if err := os.WriteFile(statePath(dir), []byte(document), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	// 不注入 tick：默认换算是 hours * time.Hour，8,000,000 小时会溢出成
+	// 负值 —— 那正是要防的忙循环。
+	service, err := New(dir)
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	t.Cleanup(service.Close)
+	if issue := findIssue(service.Issues(), "refresh_interval_too_large"); issue == nil {
+		t.Fatalf("issues = %+v, want the oversized interval reported", service.Issues())
+	}
+	addSourceFor(t, service, server.URL+"/hosts")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	service.StartAutoRefresh(ctx)
+	time.Sleep(200 * time.Millisecond)
+	if hits.Load() != 0 {
+		t.Fatalf("hits = %d, want no fetch: the interval must stay clamped", hits.Load())
+	}
+}
+
+func TestRefreshAllSkipsDisabledSources(t *testing.T) {
+	var body atomic.Value
+	body.Store("0.0.0.0 ads.example.com\n")
+	server, hits := blocklistServer(t, &body)
+	service := newService(t)
+	enabled := addSourceFor(t, service, server.URL+"/hosts")
+	disabled := addSourceFor(t, service, server.URL+"/other")
+	if err := service.SetSourceEnabled(disabled.ID, false); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+
+	results := service.RefreshAll(context.Background())
+	if len(results) != 1 || results[0].SourceID != enabled.ID || results[0].Err != nil {
+		t.Fatalf("results = %+v", results)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits = %d, want only the enabled source fetched", hits.Load())
+	}
+}
+
+func TestRemoveSourceDeletesItsCache(t *testing.T) {
+	var body atomic.Value
+	body.Store("0.0.0.0 ads.example.com\n")
+	server, _ := blocklistServer(t, &body)
+	service := newService(t)
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	source := addSourceFor(t, service, server.URL+"/hosts")
+	if err := service.Refresh(context.Background(), source.ID); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+
+	if err := service.RemoveSource(source.ID); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if len(service.State().Sources) != 0 {
+		t.Fatalf("sources = %+v", service.State().Sources)
+	}
+	cache := filepath.Join(service.Directory(), "adblock-cache", source.ID+".txt")
+	if _, err := os.Stat(cache); !os.IsNotExist(err) {
+		t.Fatalf("the cache file survived the removal: %v", err)
+	}
+	if action := service.Engine().Check("ads.example.com"); action != adblock.ActionNone {
+		t.Fatalf("action = %v, want nothing blocked after the removal", action)
+	}
+	if err := service.RemoveSource(source.ID); !errors.Is(err, ErrSourceNotFound) {
+		t.Fatalf("remove twice = %v, want ErrSourceNotFound", err)
+	}
+}
+
+// TestUpdateSourceDropsTheStaleCache 换了地址或格式，旧缓存里的规则就不再是
+// 这个来源的规则了 —— 留着它，用户会以为新列表已经在拦。
+func TestUpdateSourceDropsTheStaleCache(t *testing.T) {
+	var body atomic.Value
+	body.Store("0.0.0.0 ads.example.com\n")
+	server, _ := blocklistServer(t, &body)
+	service := newService(t)
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	source := addSourceFor(t, service, server.URL+"/hosts")
+	if err := service.Refresh(context.Background(), source.ID); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if action := service.Engine().Check("ads.example.com"); action != adblock.ActionZeroAddress {
+		t.Fatalf("action = %v, want the rules loaded", action)
+	}
+
+	if err := service.UpdateSource(source.ID, SourceInput{
+		Name: "list", URL: server.URL + "/other",
+		Response: adblock.ResponseZeroAddress, Format: adblock.FormatHosts,
+	}); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if action := service.Engine().Check("ads.example.com"); action != adblock.ActionNone {
+		t.Fatalf("action = %v, want the stale rules gone", action)
+	}
+	if issue := findIssue(service.Issues(), "source_without_cache"); issue == nil {
+		t.Fatalf("issues = %+v, want source_without_cache", service.Issues())
+	}
+	cache := filepath.Join(service.Directory(), "adblock-cache", source.ID+".txt")
+	if _, err := os.Stat(cache); !os.IsNotExist(err) {
+		t.Fatalf("the stale cache survived: %v", err)
+	}
+
+	// 只改名称不动缓存：规则还是这个来源的规则。
+	if err := service.Refresh(context.Background(), source.ID); err != nil {
+		t.Fatalf("refresh again: %v", err)
+	}
+	if err := service.UpdateSource(source.ID, SourceInput{
+		Name: "renamed", URL: server.URL + "/other",
+		Response: adblock.ResponseZeroAddress, Format: adblock.FormatHosts,
+	}); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	if action := service.Engine().Check("ads.example.com"); action != adblock.ActionZeroAddress {
+		t.Fatalf("action = %v, want a rename to keep the rules", action)
+	}
+}
+
+func TestWhitelistAddAndRemove(t *testing.T) {
+	service := newService(t)
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+
+	if err := service.AddWhitelist("  Example.COM. "); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if got := service.State().Whitelist; len(got) != 1 || got[0] != "example.com" {
+		t.Fatalf("whitelist = %+v", got)
+	}
+	if err := service.AddWhitelist("example.com"); err == nil {
+		t.Fatal("a duplicate must be rejected")
+	}
+	if err := service.AddWhitelist("*.example.com"); err == nil {
+		t.Fatal("a wildcard must be rejected")
+	} else if !strings.Contains(err.Error(), "wildcard") {
+		t.Fatalf("error = %v, want it to explain the wildcard", err)
+	}
+	if err := service.AddWhitelist("https://example.com/ads"); err == nil {
+		t.Fatal("a URL must be rejected")
+	}
+
+	if err := service.RemoveWhitelist("EXAMPLE.com"); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if len(service.State().Whitelist) != 0 {
+		t.Fatalf("whitelist = %+v", service.State().Whitelist)
+	}
+	if err := service.RemoveWhitelist("example.com"); err == nil {
+		t.Fatal("removing something that is not there must fail")
+	}
+}
+
+func TestWhitelistWinsOverBlockRules(t *testing.T) {
+	var body atomic.Value
+	body.Store("0.0.0.0 ads.example.com\n")
+	server, _ := blocklistServer(t, &body)
+	service := newService(t)
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	source := addSourceFor(t, service, server.URL+"/hosts")
+	if err := service.Refresh(context.Background(), source.ID); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if err := service.AddWhitelist("ads.example.com"); err != nil {
+		t.Fatalf("add whitelist: %v", err)
+	}
+	if action := service.Engine().Check("ads.example.com"); action != adblock.ActionNone {
+		t.Fatalf("action = %v, want the whitelist to win", action)
+	}
+}
+
+func TestSetAutoRefreshValidatesAndPersists(t *testing.T) {
+	service := newService(t)
+
+	if err := service.SetAutoRefresh(true, 12); err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	state := service.State()
+	if !state.AutoRefreshEnabled || state.RefreshIntervalHours != 12 {
+		t.Fatalf("state = %+v", state)
+	}
+	if err := service.SetAutoRefresh(true, -1); err == nil {
+		t.Fatal("a negative interval must be rejected")
+	}
+	if err := service.SetAutoRefresh(true, 0); err != nil {
+		t.Fatalf("0 means never: %v", err)
+	}
+	if service.State().RefreshIntervalHours != 0 {
+		t.Fatalf("state = %+v", service.State())
+	}
+}
+
+func TestAutoRefreshTicksAndStops(t *testing.T) {
+	var body atomic.Value
+	body.Store("0.0.0.0 ads.example.com\n")
+	server, hits := blocklistServer(t, &body)
+	service := newService(t, WithAutoRefreshTick(func(int) time.Duration { return 20 * time.Millisecond }))
+	addSourceFor(t, service, server.URL+"/hosts")
+	if err := service.SetAutoRefresh(true, 1); err != nil {
+		t.Fatalf("set auto refresh: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	service.StartAutoRefresh(ctx)
+
+	// 等规则真的装进来，而不是等「服务器被访问过」：命中计数在处理请求
+	// 的第一行就加了，那时状态还没写回。
+	deadline := time.Now().Add(3 * time.Second)
+	for service.State().Sources[0].RuleCount != 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := service.State().Sources[0].RuleCount; got != 1 {
+		t.Fatalf("rule count = %d, want the automatic refresh to have fetched (hits = %d)", got, hits.Load())
+	}
+	if hits.Load() == 0 {
+		t.Fatal("the automatic refresh never reached the server")
+	}
+
+	cancel()
+	time.Sleep(100 * time.Millisecond)
+	settled := hits.Load()
+	time.Sleep(200 * time.Millisecond)
+	if hits.Load() != settled {
+		t.Fatalf("the automatic refresh kept running after cancel: %d -> %d", settled, hits.Load())
+	}
+}
+
+// TestAutoRefreshPicksUpAnIntervalChange 改了间隔要立刻重新计时，而不是把
+// 旧的那次等待睡完（AI Review：24 小时改成 1 小时，实际还要等最多 24
+// 小时，看起来就像设置没生效）。
+func TestAutoRefreshPicksUpAnIntervalChange(t *testing.T) {
+	var body atomic.Value
+	body.Store("0.0.0.0 ads.example.com\n")
+	server, hits := blocklistServer(t, &body)
+	service := newService(t, WithAutoRefreshTick(func(hours int) time.Duration {
+		if hours >= 24 {
+			return 10 * time.Second
+		}
+		return 20 * time.Millisecond
+	}))
+	addSourceFor(t, service, server.URL+"/hosts")
+	if err := service.SetAutoRefresh(true, 24); err != nil {
+		t.Fatalf("set auto refresh: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	service.StartAutoRefresh(ctx)
+	time.Sleep(100 * time.Millisecond)
+	if hits.Load() != 0 {
+		t.Fatalf("hits = %d, want the long interval not to have fired yet", hits.Load())
+	}
+
+	if err := service.SetAutoRefresh(true, 1); err != nil {
+		t.Fatalf("change interval: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for service.State().Sources[0].RuleCount != 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := service.State().Sources[0].RuleCount; got != 1 {
+		t.Fatalf("rule count = %d, want the new interval to be picked up without waiting out the old one", got)
+	}
+}
+
+func TestAutoRefreshStaysOffWhenDisabled(t *testing.T) {
+	var body atomic.Value
+	body.Store("0.0.0.0 ads.example.com\n")
+	server, hits := blocklistServer(t, &body)
+	service := newService(t, WithAutoRefreshTick(func(int) time.Duration { return 10 * time.Millisecond }))
+	addSourceFor(t, service, server.URL+"/hosts")
+
+	cases := []struct {
+		name    string
+		enabled bool
+		hours   int
+	}{
+		{"switch off", false, 1},
+		{"interval zero", true, 0},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if err := service.SetAutoRefresh(testCase.enabled, testCase.hours); err != nil {
+				t.Fatalf("set: %v", err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			service.StartAutoRefresh(ctx)
+			time.Sleep(150 * time.Millisecond)
+			if hits.Load() != 0 {
+				t.Fatalf("hits = %d, want no automatic fetch", hits.Load())
+			}
+		})
+	}
+}
+
+func TestStatsFollowTheEngine(t *testing.T) {
+	var body atomic.Value
+	body.Store("0.0.0.0 ads.example.com\n")
+	server, _ := blocklistServer(t, &body)
+	service := newService(t)
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	source := addSourceFor(t, service, server.URL+"/hosts")
+	if err := service.Refresh(context.Background(), source.ID); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+
+	service.Engine().Check("ads.example.com")
+	service.Engine().Check("ads.example.com")
+	service.Engine().Check("clean.example.org")
+
+	stats := service.Stats()
+	if stats.HitsZeroAddress != 2 || stats.Misses != 1 {
+		t.Fatalf("stats = %+v", stats)
+	}
+}
+
+func TestConcurrentUseIsSerialized(t *testing.T) {
+	service := newService(t)
+	var group sync.WaitGroup
+	for worker := 0; worker < 8; worker++ {
+		group.Add(1)
+		go func(worker int) {
+			defer group.Done()
+			for round := 0; round < 20; round++ {
+				if err := service.SetEnabled(round%2 == 0); err != nil {
+					t.Errorf("set enabled: %v", err)
+					return
+				}
+				if err := service.AddWhitelist(fmt.Sprintf("host-%d-%d.example.com", worker, round)); err != nil {
+					t.Errorf("add whitelist: %v", err)
+					return
+				}
+				_ = service.State()
+				_ = service.Issues()
+				_ = service.Stats()
+			}
+		}(worker)
+	}
+	group.Wait()
+
+	// 磁盘上的白名单必须和内存里的一致：锁没包住「读 → 改 → 写」就会丢
+	// 条目。
+	written := readStateFile(t, service.Directory())
+	list, _ := written["whitelist"].([]any)
+	if len(list) != len(service.State().Whitelist) {
+		t.Fatalf("disk has %d entries, memory has %d", len(list), len(service.State().Whitelist))
+	}
+}
+
+func TestCloseStopsTheAutoRefresh(t *testing.T) {
+	var body atomic.Value
+	body.Store("0.0.0.0 ads.example.com\n")
+	server, hits := blocklistServer(t, &body)
+	service, err := New(t.TempDir(), WithAutoRefreshTick(func(int) time.Duration { return 10 * time.Millisecond }))
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	source := addSourceFor(t, service, server.URL+"/hosts")
+	if err := service.SetAutoRefresh(true, 1); err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	service.StartAutoRefresh(context.Background())
+	service.Close()
+	if err := service.Refresh(context.Background(), source.ID); err == nil {
+		t.Fatal("a refresh after Close must fail")
+	}
+	time.Sleep(80 * time.Millisecond)
+	settled := hits.Load()
+	time.Sleep(150 * time.Millisecond)
+	if hits.Load() != settled {
+		t.Fatalf("the automatic refresh kept running after Close: %d -> %d", settled, hits.Load())
+	}
+}

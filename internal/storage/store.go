@@ -20,6 +20,7 @@ const (
 	DirSnapshots      = "snapshots"
 	FileSnapshotIndex = "snapshots/index.json"
 	FileAdBlock       = "adblock.json"
+	DirAdBlockCache   = "adblock-cache"
 	FileSettings      = "settings.json"
 	DirBackups        = "backups"
 	FileBackupIndex   = "backups/index.json"
@@ -28,11 +29,15 @@ const (
 // ImportEntries 是导入历史数据时搬运的条目：只有本应用认识的数据
 // 文件与目录。备份目录（backups/、apply-backups/）不在其中——它们的
 // 索引格式与来源应用不一定一致，搬进工作副本会让后续写入解码失败。
+//
+// adblock.json 与 adblock-cache/ 必须成对搬运：只搬状态文件的话，导入
+// 之后来源都在、开关是开的，却一条规则都不拦，只能等用户逐个刷新。
 var ImportEntries = []string{
 	FileManifest,
 	DirProfiles,
 	DirSnapshots,
 	FileAdBlock,
+	DirAdBlockCache,
 	FileSettings,
 }
 

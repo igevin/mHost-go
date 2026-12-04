@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/igevin/mHost-go/internal/adblock"
 	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/dnslifecycle"
 	"github.com/igevin/mHost-go/internal/dnsreload"
@@ -25,7 +26,7 @@ const helperExecutableName = "mhost-dns-proxy"
 //
 // 组装失败不算致命：DNS 模式是可选功能，起不来时应用照常可用，只是
 // DNS 页没有状态与开关。错误作为 issue 返回给界面。
-func dnsRuntime(dataDir string) (*dnsruntime.Runtime, *dnsreload.Controller, []app.StorageIssue, error) {
+func dnsRuntime(dataDir string, adBlockEngine *adblock.Engine) (*dnsruntime.Runtime, *dnsreload.Controller, []app.StorageIssue, error) {
 	proxyPath, err := helperExecutablePath()
 	if err != nil {
 		return nil, nil, nil, err
@@ -76,6 +77,9 @@ func dnsRuntime(dataDir string) (*dnsruntime.Runtime, *dnsreload.Controller, []a
 		EncryptedDNS:   dnslifecycle.NewEncryptedDNSDetector(),
 		// DNS 模式的设置（当前只有「公共兜底」开关）与恢复记录放在一起。
 		SettingsPath: dnsruntime.SettingsPath(runtimeDir),
+		// 广告屏蔽的引擎由 adblocksvc 长期持有：规则与开关变化在引擎内部
+		// 原子换入，运行中的本地 DNS server 立刻生效。
+		AdBlock: adBlockEngine,
 	})
 	if err != nil {
 		return nil, nil, nil, err

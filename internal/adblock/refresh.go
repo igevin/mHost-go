@@ -118,9 +118,31 @@ func (r *Refresher) refresh(ctx context.Context, source *Source) error {
 		return fmt.Errorf("source %q has an unknown blocklist format %q; re-add it with a supported format", source.Name, source.Format)
 	}
 
-	fetched, err := r.fetcher.FetchWithMetadata(ctx, source.URL)
+	// 有 ETag 且缓存还在才发条件请求：缓存不在了必须完整抓一遍，304 没有
+	// body，条件请求会让规则凭空消失。
+	etag := ""
+	if source.ETag != nil {
+		if _, ok, err := r.store.ReadCache(source.ID); err == nil && ok {
+			etag = *source.ETag
+		}
+	}
+
+	fetched, err := r.fetcher.FetchConditional(ctx, source.URL, etag)
 	if err != nil {
 		return err
+	}
+	if fetched.NotModified {
+		// 内容没变：缓存与规则数照旧，只把「上次成功」的时间更新到这次
+		// 检查，并清掉失败记录。304 是成功，不是失败。
+		source.LastError = nil
+		checkedAt := r.options.Now().UTC()
+		source.LastFetchedAt = &checkedAt
+		source.LastRefreshFailedAt = nil
+		if fetched.ETag != "" {
+			updated := fetched.ETag
+			source.ETag = &updated
+		}
+		return nil
 	}
 
 	parsed, err := ParseBlocklist(string(fetched.Body), source.Format)

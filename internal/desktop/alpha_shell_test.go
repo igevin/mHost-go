@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/igevin/mHost-go/internal/adblock"
 	app "github.com/igevin/mHost-go/internal/app"
+	"github.com/igevin/mHost-go/internal/app/adblocksvc"
 	"github.com/igevin/mHost-go/internal/app/alphaboot"
 	"github.com/igevin/mHost-go/internal/app/appname"
 	"github.com/igevin/mHost-go/internal/app/dnssvc"
@@ -979,5 +981,44 @@ func TestAlphaShell_DNSUnavailableReasonReachesTheStatusCard(t *testing.T) {
 	}
 	if !strings.Contains(model.DNS.UnavailableReason, "mhost-dns-proxy") {
 		t.Fatalf("UnavailableReason = %q, want the helper detail", model.DNS.UnavailableReason)
+	}
+}
+
+// TestAlphaModelCloseStopsTheAdBlockBackgroundWork 退出时必须停掉广告屏蔽的
+// 后台刷新（AI Review #130）：否则退出过程中它可能正在抓取并往
+// adblock.json / adblock-cache/ 写文件。
+func TestAlphaModelCloseStopsTheAdBlockBackgroundWork(t *testing.T) {
+	service, err := adblocksvc.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("new ad block service: %v", err)
+	}
+	// 端口 1 上没有人监听：没被关掉的话，刷新会立刻以连接失败收场 —— 那是
+	// 一个**不含** closed 的错误，正好能区分「关了」与「没关」。
+	source, err := service.AddSource(adblocksvc.SourceInput{
+		Name: "list", URL: "http://127.0.0.1:1/hosts",
+		Response: adblock.ResponseZeroAddress, Format: adblock.FormatHosts,
+	})
+	if err != nil {
+		t.Fatalf("add source: %v", err)
+	}
+
+	hostsService, _ := newRealHostsService(t)
+	model := NewAlphaModel(&alphaboot.Result{Service: hostsService, AdBlock: service}, nil)
+	if err := model.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	err = service.Refresh(context.Background(), source.ID)
+	if err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("refresh after Close = %v, want the service to be closed", err)
+	}
+}
+
+// TestAlphaModelCloseWithoutAdBlock 广告屏蔽不可用时 Close 不能 panic。
+func TestAlphaModelCloseWithoutAdBlock(t *testing.T) {
+	hostsService, _ := newRealHostsService(t)
+	model := NewAlphaModel(&alphaboot.Result{Service: hostsService}, nil)
+	if err := model.Close(); err != nil {
+		t.Fatalf("close: %v", err)
 	}
 }

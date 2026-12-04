@@ -1,0 +1,686 @@
+// Package adblocksvc 把广告屏蔽接成界面能用的服务。
+//
+// 分工：
+//
+//   - internal/adblock：状态、缓存、抓取、解析、匹配引擎（都不含界面）；
+//   - 这一层：把状态放在内存里、磁盘上、引擎里三处对齐，并给界面一组
+//     「改完就生效」的操作；
+//   - internal/desktop：页面与呈现。
+//
+// # 一把锁管状态
+//
+// `adblock.Refresher` 与 `adblock.CompileRules` 都**不加锁**（#125），调用
+// 方负责串行化对同一个 State 的读写。这一层用 `mu` 把「读状态 → 改 → 写
+// 回」整段包起来，界面渲染与后台刷新就不会互相覆盖。
+//
+// 抓取**不**在 `mu` 里：网络慢的时候界面还得能读状态。所以刷新是
+// 「锁内拷一份 → 锁外抓取 → 锁内只把抓取结果那几栏写回去」，这样抓取
+// 期间用户改的白名单、开关、来源列表都不会被覆盖。
+package adblocksvc
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/igevin/mHost-go/internal/adblock"
+)
+
+// ErrSourceNotFound 表示来源不存在（被删了，或者 id 写错了）。
+var ErrSourceNotFound = errors.New("ad block source not found")
+
+// maxAutoRefreshHours 是自动刷新间隔的上限（一年）。
+//
+// 没有上限的话，足够大的小时数会让 time.Duration 溢出成负值，
+// time.NewTimer(负值) 立刻触发 —— 自动刷新变成不停抓取的忙循环。源项目
+// 里这个字段是 u32，手工编辑或旧文件都可能带来这种值。
+const maxAutoRefreshHours = 8760
+
+// defaultAutoRefreshIdle 是自动刷新被关掉时的复查间隔。
+//
+// 关掉的时候不该每毫秒轮询，但用户随时可能再打开：隔一会儿看一眼就够
+// 了。
+const defaultAutoRefreshIdle = time.Minute
+
+// SourceInput 是界面填进来的来源内容。
+type SourceInput struct {
+	Name     string
+	URL      string
+	Response adblock.Response
+	Format   adblock.Format
+}
+
+// Option 配置服务。
+type Option func(*Service)
+
+// WithClock 换时钟（测试用）。
+func WithClock(now func() time.Time) Option {
+	return func(s *Service) { s.now = now }
+}
+
+// WithIDGenerator 换来源 id 的生成方式（测试用）。
+func WithIDGenerator(generate func() string) Option {
+	return func(s *Service) { s.newID = generate }
+}
+
+// WithFetcher 换抓取器（测试用；生产用默认的 30 秒 / 64 MiB）。
+func WithFetcher(fetcher *adblock.Fetcher) Option {
+	return func(s *Service) { s.fetcher = fetcher }
+}
+
+// WithEngine 换一个引擎实例（测试用）。
+func WithEngine(engine *adblock.Engine) Option {
+	return func(s *Service) { s.engine = engine }
+}
+
+// WithAutoRefreshTick 覆盖「间隔小时数 → 实际等待时长」（测试用）。
+func WithAutoRefreshTick(tick func(hours int) time.Duration) Option {
+	return func(s *Service) { s.tick = tick }
+}
+
+// WithAutoRefreshIdle 覆盖自动刷新关掉时的复查间隔（测试用）。
+func WithAutoRefreshIdle(idle time.Duration) Option {
+	return func(s *Service) { s.idle = idle }
+}
+
+// Service 是广告屏蔽的服务。
+type Service struct {
+	store     *adblock.Store
+	engine    *adblock.Engine
+	refresher *adblock.Refresher
+	fetcher   *adblock.Fetcher
+	now       func() time.Time
+	newID     func() string
+	tick      func(hours int) time.Duration
+	idle      time.Duration
+
+	// mu 保护 state 与两份 issues。
+	mu         sync.Mutex
+	state      adblock.State
+	loadIssues []adblock.Issue
+	syncIssues []adblock.Issue
+	// closed 用原子量而不是状态锁：退出清理不能被一次卡住的抓取拖住。
+	closed atomic.Bool
+
+	// refreshMu 串行化刷新：两个刷新同时写同一个缓存文件、同时改同一个
+	// 来源记录，只会让「谁赢了」变得不可解释。
+	refreshMu sync.Mutex
+
+	autoMu     sync.Mutex
+	autoCancel context.CancelFunc
+	// settingsChanged 在自动刷新的设置变了的时候被通知（缓冲 1，非阻塞）。
+	// 等待期间必须能被打断：否则用户把间隔从 24 小时改成 1 小时，实际还要
+	// 等最多 24 小时才按新间隔抓取，看起来就像设置没生效。
+	settingsChanged chan struct{}
+}
+
+// New 打开 dataDir 下的 adblock.json 与 adblock-cache/。
+//
+// 状态文件读不出来（权限等）时返回错误：广告屏蔽是可选功能，起不来时
+// 应用照常可用，但界面必须能说出「为什么没有广告屏蔽」，不能拿一份默认
+// 状态去覆盖用户的配置。
+func New(dataDir string, options ...Option) (*Service, error) {
+	service := &Service{
+		store:           adblock.NewStore(dataDir),
+		engine:          adblock.NewEngine(),
+		now:             time.Now,
+		newID:           newUUID,
+		tick:            func(hours int) time.Duration { return time.Duration(hours) * time.Hour },
+		idle:            defaultAutoRefreshIdle,
+		settingsChanged: make(chan struct{}, 1),
+	}
+	for _, option := range options {
+		option(service)
+	}
+	if service.fetcher == nil {
+		service.fetcher = adblock.NewFetcher()
+	}
+	service.refresher = adblock.NewRefresherWithOptions(service.store, service.fetcher, adblock.RefresherOptions{
+		Now: service.now,
+	})
+
+	// 上一次崩溃留下的临时文件先清掉（#125）：临时文件不是状态，清掉
+	// 不影响任何配置。清不掉只是脏，不该拦住启动。
+	var loadIssues []adblock.Issue
+	if _, err := service.store.SweepTemporaries(); err != nil {
+		loadIssues = append(loadIssues, adblock.Issue{
+			Code:     "temporaries_not_swept",
+			Severity: adblock.SeverityWarning,
+			Message:  "leftover temporary files from a previous run could not be removed",
+			Detail:   err.Error(),
+		})
+	}
+
+	state, issues, err := service.store.Load()
+	if err != nil {
+		return nil, fmt.Errorf("load the ad block state: %w", err)
+	}
+	if state.RefreshIntervalHours > maxAutoRefreshHours {
+		loadIssues = append(loadIssues, adblock.Issue{
+			Code:     "refresh_interval_too_large",
+			Severity: adblock.SeverityWarning,
+			Message: fmt.Sprintf(
+				"the automatic refresh interval is %d hours, which is longer than a year; it is treated as %d hours",
+				state.RefreshIntervalHours, maxAutoRefreshHours,
+			),
+			Detail: "set the interval on the Ad Blocking page",
+		})
+	}
+	service.state = state
+	service.loadIssues = append(loadIssues, issues...)
+	service.syncIssues = service.engine.Sync(service.store, state)
+	return service, nil
+}
+
+// Directory 返回状态与缓存所在的目录。
+func (s *Service) Directory() string { return s.store.Directory() }
+
+// Engine 返回广告屏蔽引擎。
+//
+// 引擎内部是原子快照，DNS server 直接持有它：规则与开关变化会立刻在查询
+// 路径上生效，不需要重启 DNS 模式，也不需要通知 server。
+func (s *Service) Engine() *adblock.Engine { return s.engine }
+
+// View 返回引擎当前的规则数与开关（界面展示用）。
+func (s *Service) View() adblock.View { return s.engine.View() }
+
+// Stats 返回拦截统计。
+func (s *Service) Stats() adblock.Stats { return s.engine.Stats() }
+
+// State 返回状态的一份拷贝。调用方改了它不会影响服务。
+func (s *Service) State() adblock.State {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return cloneState(s.state)
+}
+
+// Issues 返回需要界面展示的问题：读状态时发现的（文件损坏、非法 id、
+// 不认识的枚举）与加载规则时发现的（没有缓存、缓存为空、白名单条目非法、
+// 来源没有 URL）。两边不重复（#125）。
+func (s *Service) Issues() []adblock.Issue {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	issues := make([]adblock.Issue, 0, len(s.loadIssues)+len(s.syncIssues))
+	issues = append(issues, s.loadIssues...)
+	issues = append(issues, s.syncIssues...)
+	return issues
+}
+
+// SetEnabled 开或关广告屏蔽。
+func (s *Service) SetEnabled(enabled bool) error {
+	return s.commit(func(state *adblock.State) error {
+		state.Enabled = enabled
+		return nil
+	})
+}
+
+// SetAutoRefresh 设置自动刷新开关与间隔（小时）。间隔 0 表示不自动刷新。
+func (s *Service) SetAutoRefresh(enabled bool, intervalHours int) error {
+	if intervalHours < 0 {
+		return fmt.Errorf("the refresh interval cannot be negative, got %d", intervalHours)
+	}
+	if intervalHours > maxAutoRefreshHours {
+		return fmt.Errorf(
+			"the refresh interval cannot be longer than %d hours (a year), got %d",
+			maxAutoRefreshHours, intervalHours,
+		)
+	}
+	if err := s.commit(func(state *adblock.State) error {
+		state.AutoRefreshEnabled = enabled
+		state.RefreshIntervalHours = intervalHours
+		return nil
+	}); err != nil {
+		return err
+	}
+	// 让后台循环重新计时：旧的那次等待可能还很长（最多一年）。
+	s.notifySettingsChanged()
+	return nil
+}
+
+// notifySettingsChanged 通知后台循环「设置变了」。非阻塞：通道里已经有一
+// 个通知就够了。
+func (s *Service) notifySettingsChanged() {
+	select {
+	case s.settingsChanged <- struct{}{}:
+	default:
+	}
+}
+
+// autoRefreshActive 报告自动刷新现在是不是开着且有间隔。
+func (s *Service) autoRefreshActive() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state.AutoRefreshEnabled && s.state.RefreshIntervalHours > 0
+}
+
+// AddSource 添加一个来源。新来源默认启用。
+func (s *Service) AddSource(input SourceInput) (adblock.Source, error) {
+	normalized, err := normalizeSourceInput(input)
+	if err != nil {
+		return adblock.Source{}, err
+	}
+	var created adblock.Source
+	err = s.commit(func(state *adblock.State) error {
+		created = adblock.Source{
+			ID:       s.newID(),
+			Name:     normalized.Name,
+			URL:      normalized.URL,
+			Enabled:  true,
+			Response: normalized.Response,
+			Format:   normalized.Format,
+		}
+		state.Sources = append(state.Sources, created)
+		return nil
+	})
+	if err != nil {
+		return adblock.Source{}, err
+	}
+	return created, nil
+}
+
+// UpdateSource 改一个来源的名称、地址、应答方式与格式。
+//
+// 地址或格式变了，旧缓存里的规则就不再是这个来源的规则了 —— 留着它，
+// 用户会以为新列表已经在拦。
+//
+// **先删缓存、再改状态。** 反过来（先落盘新地址、再删缓存）在删失败时会
+// 留下「新地址 + 旧规则」这种自相矛盾的状态：用户以为换了列表，拦的还是
+// 旧的。删不掉就整个更新不做 —— 来源仍然指向旧地址，旧规则仍然属于它。
+func (s *Service) UpdateSource(sourceID string, input SourceInput) error {
+	normalized, err := normalizeSourceInput(input)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	index := indexOfSource(&s.state, sourceID)
+	if index < 0 {
+		s.mu.Unlock()
+		return ErrSourceNotFound
+	}
+	current := s.state.Sources[index]
+	s.mu.Unlock()
+
+	dropCache := current.URL != normalized.URL || current.Format != normalized.Format
+	if dropCache {
+		if err := s.store.DeleteCache(sourceID); err != nil {
+			return fmt.Errorf(
+				"the old cache of this source could not be removed, so the source was left unchanged: %w",
+				err,
+			)
+		}
+	}
+
+	if err := s.commit(func(state *adblock.State) error {
+		index := indexOfSource(state, sourceID)
+		if index < 0 {
+			return ErrSourceNotFound
+		}
+		source := &state.Sources[index]
+		source.Name = normalized.Name
+		source.URL = normalized.URL
+		source.Response = normalized.Response
+		source.Format = normalized.Format
+		return nil
+	}); err != nil {
+		if !dropCache {
+			return err
+		}
+		// 缓存已经删了、状态没改成：引擎要跟磁盘一致（旧规则不能继续在
+		// 引擎里冒充「当前来源的规则」）。
+		s.mu.Lock()
+		s.syncIssues = s.engine.Sync(s.store, s.state)
+		s.mu.Unlock()
+		return fmt.Errorf("the old cache was removed but the source could not be updated: %w", err)
+	}
+	return nil
+}
+
+// SetSourceEnabled 启用或停用一个来源。
+func (s *Service) SetSourceEnabled(sourceID string, enabled bool) error {
+	return s.commit(func(state *adblock.State) error {
+		index := indexOfSource(state, sourceID)
+		if index < 0 {
+			return ErrSourceNotFound
+		}
+		state.Sources[index].Enabled = enabled
+		return nil
+	})
+}
+
+// RemoveSource 删除一个来源，连同它的缓存。
+func (s *Service) RemoveSource(sourceID string) error {
+	err := s.commit(func(state *adblock.State) error {
+		index := indexOfSource(state, sourceID)
+		if index < 0 {
+			return ErrSourceNotFound
+		}
+		state.Sources = append(state.Sources[:index], state.Sources[index+1:]...)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := s.store.DeleteCache(sourceID); err != nil {
+		return fmt.Errorf("the source was removed but its cache file could not be deleted: %w", err)
+	}
+	return nil
+}
+
+// AddWhitelist 把一个域名加进白名单。
+func (s *Service) AddWhitelist(raw string) error {
+	domain, err := adblock.NormalizeDomain(raw)
+	if err != nil {
+		return fmt.Errorf("invalid whitelist entry: %w", err)
+	}
+	return s.commit(func(state *adblock.State) error {
+		for _, existing := range state.Whitelist {
+			if existing == domain {
+				return fmt.Errorf("%q is already in the whitelist", domain)
+			}
+		}
+		state.Whitelist = append(state.Whitelist, domain)
+		return nil
+	})
+}
+
+// RemoveWhitelist 把一个域名从白名单里去掉。
+func (s *Service) RemoveWhitelist(raw string) error {
+	domain, err := adblock.NormalizeDomain(raw)
+	if err != nil {
+		return fmt.Errorf("invalid whitelist entry: %w", err)
+	}
+	return s.commit(func(state *adblock.State) error {
+		for index, existing := range state.Whitelist {
+			if existing == domain {
+				state.Whitelist = append(state.Whitelist[:index], state.Whitelist[index+1:]...)
+				return nil
+			}
+		}
+		return fmt.Errorf("%q is not in the whitelist", domain)
+	})
+}
+
+// Refresh 刷新一个来源。
+//
+// 失败时旧规则继续生效（adblock.Refresher 的约定），失败原因写进来源
+// 记录并作为错误返回 —— 界面必须能说出「为什么没更新」。
+func (s *Service) Refresh(ctx context.Context, sourceID string) error {
+	// 串行化刷新，但不持有状态锁：抓取慢的时候界面还得能读状态。
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+
+	if s.closed.Load() {
+		return errors.New("the ad block service is closed")
+	}
+	s.mu.Lock()
+	if indexOfSource(&s.state, sourceID) < 0 {
+		s.mu.Unlock()
+		return ErrSourceNotFound
+	}
+	working := cloneState(s.state)
+	s.mu.Unlock()
+
+	// 发起时这个来源长什么样：写回之前要核对它有没有被改过或删掉。
+	var startedWith adblock.Source
+	if source := working.FindSource(sourceID); source != nil {
+		startedWith = *source
+	}
+
+	refreshErr := s.refresher.Refresh(ctx, &working, sourceID)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	index := indexOfSource(&s.state, sourceID)
+	if index < 0 {
+		// 抓取期间来源被删了：刚写进去的缓存没人清理，会留下孤儿文件。
+		// 删掉它，并当作失败处理。
+		if err := s.store.DeleteCache(sourceID); err != nil {
+			return fmt.Errorf("%w: it was removed while it was being refreshed (and its cache could not be deleted: %v)", ErrSourceNotFound, err)
+		}
+		s.syncIssues = s.engine.Sync(s.store, s.state)
+		return fmt.Errorf("%w: it was removed while it was being refreshed", ErrSourceNotFound)
+	}
+	if current := s.state.Sources[index]; current.URL != startedWith.URL || current.Format != startedWith.Format {
+		// 抓取期间用户换了地址或格式：抓到的规则属于旧来源，不能冒充新
+		// 来源的规则生效 —— 否则用户以为换到了新列表，拦的还是旧列表，
+		// 而界面上显示「刚刚抓取成功」。
+		if err := s.store.DeleteCache(sourceID); err != nil {
+			return fmt.Errorf("the source was changed while it was being refreshed, and the fetched rules could not be discarded: %w", err)
+		}
+		message := "the source was changed while it was being refreshed; the fetched rules were discarded"
+		failedAt := s.now().UTC()
+		next := cloneState(s.state)
+		next.Sources[index].LastError = &message
+		next.Sources[index].LastRefreshFailedAt = &failedAt
+		// 缓存已经删了：上一次成功抓取的规则数与时间没有对应物，留着会让
+		// 界面同时显示「N 条规则」和「还没有缓存」两条互相矛盾的信息。
+		next.Sources[index].RuleCount = 0
+		next.Sources[index].LastFetchedAt = nil
+		if err := s.store.Save(next); err == nil {
+			s.state = next
+		}
+		s.syncIssues = s.engine.Sync(s.store, s.state)
+		return errors.New(message)
+	}
+	next := cloneState(s.state)
+	fetched := working.FindSource(sourceID)
+	if fetched != nil {
+		// 只写回「抓取结果」那几栏：抓取期间用户可能改了名称、地址、
+		// 开关或应答方式，那些不该被一次抓取覆盖。
+		target := &next.Sources[indexOfSource(&next, sourceID)]
+		target.LastFetchedAt = fetched.LastFetchedAt
+		target.LastError = fetched.LastError
+		target.RuleCount = fetched.RuleCount
+		target.ETag = fetched.ETag
+		target.LastRefreshDurationMS = fetched.LastRefreshDurationMS
+		target.LastRefreshFailedAt = fetched.LastRefreshFailedAt
+	}
+	saveErr := s.store.Save(next)
+	if saveErr == nil {
+		s.state = next
+	}
+	// 引擎跟磁盘走：缓存已经写好了，存不下状态也不能让规则和缓存对不上。
+	s.syncIssues = s.engine.Sync(s.store, s.state)
+	if refreshErr != nil {
+		return refreshErr
+	}
+	if saveErr != nil {
+		return fmt.Errorf("the rules were fetched but the state could not be saved: %w", saveErr)
+	}
+	return nil
+}
+
+// RefreshAll 依次刷新所有启用的来源。上下文取消后不再继续。
+func (s *Service) RefreshAll(ctx context.Context) []adblock.RefreshResult {
+	s.mu.Lock()
+	var ids []string
+	for _, source := range s.state.Sources {
+		if source.Enabled {
+			ids = append(ids, source.ID)
+		}
+	}
+	s.mu.Unlock()
+
+	var results []adblock.RefreshResult
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			break
+		}
+		results = append(results, adblock.RefreshResult{SourceID: id, Err: s.Refresh(ctx, id)})
+	}
+	return results
+}
+
+// StartAutoRefresh 启动后台自动刷新。重复调用只启动一次。
+//
+// 自动刷新被关掉时不会退出循环，只是隔一会儿再看一眼设置：用户随时
+// 可能再打开它。
+func (s *Service) StartAutoRefresh(ctx context.Context) {
+	s.autoMu.Lock()
+	defer s.autoMu.Unlock()
+	if s.autoCancel != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	s.autoCancel = cancel
+	go s.autoRefreshLoop(ctx)
+}
+
+// Close 停掉后台刷新。可以重复调用。
+func (s *Service) Close() {
+	s.closed.Store(true)
+
+	s.autoMu.Lock()
+	cancel := s.autoCancel
+	s.autoCancel = nil
+	s.autoMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *Service) autoRefreshLoop(ctx context.Context) {
+	for {
+		s.mu.Lock()
+		enabled := s.state.AutoRefreshEnabled
+		hours := s.state.RefreshIntervalHours
+		s.mu.Unlock()
+
+		wait := s.idle
+		if enabled && hours > 0 {
+			wait = s.tick(clampAutoRefreshHours(hours))
+		}
+		timer := time.NewTimer(wait)
+		interrupted := false
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-s.settingsChanged:
+			// 设置变了：重新读一遍、重新计时，不抓取。
+			interrupted = true
+		case <-timer.C:
+		}
+		timer.Stop()
+		if interrupted {
+			continue
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		// 到期时再确认一次：等待期间用户可能已经把它关掉了。
+		if s.autoRefreshActive() {
+			s.RefreshAll(ctx)
+		}
+	}
+}
+
+// commit 在锁内做「拷贝 → 改 → 落盘 → 换入 → 同步引擎」。
+//
+// 落盘失败时内存状态不变：界面上「改了」而磁盘上没改，下一次启动就回到
+// 旧值，那比直接报错更糟。
+func (s *Service) commit(mutate func(*adblock.State) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := cloneState(s.state)
+	if err := mutate(&next); err != nil {
+		return err
+	}
+	if err := s.store.Save(next); err != nil {
+		return fmt.Errorf("save the ad block state: %w", err)
+	}
+	s.state = next
+	s.syncIssues = s.engine.Sync(s.store, next)
+	return nil
+}
+
+// normalizeSourceInput 校验界面填进来的来源内容。
+func normalizeSourceInput(input SourceInput) (SourceInput, error) {
+	normalized := SourceInput{
+		Name:     strings.TrimSpace(input.Name),
+		URL:      strings.TrimSpace(input.URL),
+		Response: input.Response,
+		Format:   input.Format,
+	}
+	if normalized.Name == "" {
+		return SourceInput{}, errors.New("the source name is empty")
+	}
+	if err := adblock.ValidateSourceURL(normalized.URL); err != nil {
+		return SourceInput{}, fmt.Errorf("invalid source url: %w", err)
+	}
+	switch normalized.Response {
+	case adblock.ResponseZeroAddress, adblock.ResponseNXDomain:
+	default:
+		return SourceInput{}, fmt.Errorf(
+			"unknown response %q; use %q or %q",
+			normalized.Response, adblock.ResponseZeroAddress, adblock.ResponseNXDomain,
+		)
+	}
+	switch normalized.Format {
+	case adblock.FormatHosts, adblock.FormatDomains:
+	default:
+		return SourceInput{}, fmt.Errorf(
+			"unknown format %q; use %q or %q",
+			normalized.Format, adblock.FormatHosts, adblock.FormatDomains,
+		)
+	}
+	return normalized, nil
+}
+
+// clampAutoRefreshHours 把小时数夹进 [1, maxAutoRefreshHours]：下界防住
+// 「0 小时 = 不停抓取」，上界防住 time.Duration 溢出。
+func clampAutoRefreshHours(hours int) int {
+	if hours < 1 {
+		return 1
+	}
+	if hours > maxAutoRefreshHours {
+		return maxAutoRefreshHours
+	}
+	return hours
+}
+
+func indexOfSource(state *adblock.State, sourceID string) int {
+	for index := range state.Sources {
+		if state.Sources[index].ID == sourceID {
+			return index
+		}
+	}
+	return -1
+}
+
+// cloneState 拷贝状态。
+//
+// 切片要新建：调用方（以及刷新器）会改元素。指针字段是共享的，但它们只
+// 会被整体替换，不会被就地改写。未知的 JSON 字段（extra）随结构体一起
+// 拷贝，存回去时原样保留。
+func cloneState(state adblock.State) adblock.State {
+	cloned := state
+	cloned.Sources = make([]adblock.Source, len(state.Sources))
+	copy(cloned.Sources, state.Sources)
+	cloned.Whitelist = make([]string, len(state.Whitelist))
+	copy(cloned.Whitelist, state.Whitelist)
+	return cloned
+}
+
+// newUUID 生成一个 v4 UUID。
+func newUUID() string {
+	var buffer [16]byte
+	if _, err := rand.Read(buffer[:]); err != nil {
+		// crypto/rand 读不出来是环境出了大问题；用一个时间戳兜底总比 panic
+		// 掉整个应用好，来源 id 不需要保密。
+		return fmt.Sprintf("%016x-0000-4000-8000-000000000000", time.Now().UnixNano())
+	}
+	buffer[6] = (buffer[6] & 0x0f) | 0x40
+	buffer[8] = (buffer[8] & 0x3f) | 0x80
+	return fmt.Sprintf(
+		"%x-%x-%x-%x-%x",
+		buffer[0:4], buffer[4:6], buffer[6:8], buffer[8:10], buffer[10:16],
+	)
+}
