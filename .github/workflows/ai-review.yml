@@ -419,6 +419,24 @@ jobs:
             MiniMax-M3|MiniMax-M3.1-Flash) max_tokens=524288 ;;
             *)                             max_tokens=16384 ;;
           esac
+          # 思考档位映射与 adaptive thinking 只给确实支持它们的模型：
+          # Pi 内置 minimax-cn 目录里，只有 M3.1-Flash 带 thinkingLevelMap 与
+          # compat.forceAdaptiveThinking，M3 两样都没有。给 M3 也套上 adaptive，
+          # 端点可能直接拒收。
+          with_thinking_map=false
+          case "$AI_REVIEW_MODEL" in
+            MiniMax-M3.1-Flash) with_thinking_map=true ;;
+          esac
+          # 端点族自校验：baseUrl 还指着旧的 OpenAI 兼容地址（/v1）时，
+          # api=anthropic-messages 与端点族不匹配，请求会被端点拒绝，
+          # 而只校验自己写死的 api 字面量永远发现不了这件事。协议与端点
+          # 必须成对改，所以在这里一起拦。
+          case "$AI_REVIEW_BASE_URL" in
+            */v1|*/v1/)
+              echo "::error::AI_REVIEW_BASE_URL 指向 OpenAI 兼容端点（${AI_REVIEW_BASE_URL}）——协议族与 anthropic-messages 不匹配，MiniMax 会把工具调用标记当正文返回。端点应改成 https://api.minimaxi.com/anthropic。"
+              exit 1
+              ;;
+          esac
           if [ -n "$AI_REVIEW_CONTEXT_WINDOW" ]; then
             context_window="$AI_REVIEW_CONTEXT_WINDOW"
           fi
@@ -436,6 +454,7 @@ jobs:
             --arg model "$AI_REVIEW_MODEL" \
             --argjson contextWindow "$context_window" \
             --argjson maxTokens "$max_tokens" \
+            --argjson withThinkingMap "$with_thinking_map" \
             '{
               "$schema": "https://pi.dev/schemas/models.schema.json",
               providers: {
@@ -452,9 +471,14 @@ jobs:
                       name: $model,
                       reasoning: true,
                       contextWindow: $contextWindow,
-                      maxTokens: $maxTokens,
-                      # 思考档位 → 端点认的值。没有这张表，--thinking low 到不了
-                      # 端点，端点按默认的 max 思考（最贵的一档）。
+                      maxTokens: $maxTokens
+                    }
+                    # 思考档位 → 端点认的值。没有这张表，--thinking low 到不了
+                    # 端点，端点按默认的 max 思考（最贵的一档）。
+                    # MiniMax 的 Anthropic 兼容端点要求 adaptive thinking 格式，
+                    # 与 Pi 内置 minimax-cn 目录里的取值一致。
+                    # 只给确实支持这两个字段的模型加（见上面的 with_thinking_map）。
+                    + (if $withThinkingMap then {
                       thinkingLevelMap: {
                         off: null,
                         minimal: null,
@@ -464,10 +488,8 @@ jobs:
                         xhigh: "xhigh",
                         max: "max"
                       },
-                      # MiniMax 的 Anthropic 兼容端点要求 adaptive thinking 格式，
-                      # 与 Pi 内置 minimax-cn 目录里的取值一致。
                       compat: { forceAdaptiveThinking: true }
-                    }
+                    } else {} end)
                   ]
                 }
               }
@@ -529,24 +551,29 @@ jobs:
           perl -0777 -pe 's/<think>.*?<\/think>//gs' review.raw.md | sed -e '/./,$!d' > report.md
           status=failed
           if [ "$code" -eq 0 ] && [ -s report.md ]; then
-            # 审查正文里混进了端点泄漏的工具调用标记 = 这次拿到的不是报告，
-            # 而是模型发起的一次工具调用（MiniMax 原生格式：<invoke name="...">，
-            # 兼容层泄漏时还带 minimax 分隔符）。这种情况必须判失败：把残骸
-            # 当审查意见发到 PR 上比不发更糟——读者会把它当成结论。
-            if grep -qE '<invoke name=|minimax\[>' report.md; then
-              echo "::error::审查输出里混入了工具调用标记——模型发起的是未声明的工具调用，端点把原生格式当正文返回了。这次的结果不是审查报告，已丢弃。"
+            # 首行格式契约（先算出来，下面两处判断都要用）。
+            # 判定前先剥掉 Markdown 标题井号与空白：模型有时把首行写成
+            # "## ✅ 可以合并"，那仍然是约定的首行，只是多了标题符。
+            first_line=$(head -n 1 report.md | sed -e 's/^[[:space:]]*#*[[:space:]]*//')
+            verdict_ok=false
+            case "$first_line" in
+              '✅ 可以合并'|'⛔ 需要修改后再合') verdict_ok=true ;;
+            esac
+            # 工具调用标记 = 端点把模型原生的调用格式当正文返回了（MiniMax
+            # 原生格式：<invoke name="...">，兼容层泄漏时还带 minimax 分隔符）。
+            # 判据是两条**同时**成立才算泄漏：有标记，而且首行不是约定的合并
+            # 决策——即这次拿到的根本不是报告，而是模型发起的一次工具调用。
+            # 只看「有没有标记」会误杀：模型在正常报告里引用被审 diff 的片段
+            # 时同样会带上这些字面量。
+            if grep -qE '<invoke name=|minimax\[>' report.md && [ "$verdict_ok" != "true" ]; then
+              echo "::error::审查输出里混入了工具调用标记，且首行不是约定的合并决策——模型发起的是未声明的工具调用，端点把原生格式当正文返回了。这次的结果不是审查报告，已丢弃。"
               status=failed
             else
-              # 格式契约：prompt 要求首行是合并决策 token。不满足时只发警告
-              # 不判失败——审查是 advisory 的，措辞偏差不该让整条流水线变红，
-              # 但要留下痕迹，别让格式悄悄失守。
-              # 判定前先剥掉 Markdown 标题井号与空白：模型有时把首行写成
-              # "## ✅ 可以合并"，那仍然是约定的首行，只是多了标题符。
-              first_line=$(head -n 1 report.md | sed -e 's/^[[:space:]]*#*[[:space:]]*//')
-              case "$first_line" in
-                '✅ 可以合并'|'⛔ 需要修改后再合') ;;
-                *) echo "::warning::审查首行不是约定的合并决策 token：${first_line}" ;;
-              esac
+              # 首行不符约定时只发警告不判失败——审查是 advisory 的，措辞偏差
+              # 不该让整条流水线变红，但要留下痕迹，别让格式悄悄失守。
+              if [ "$verdict_ok" != "true" ]; then
+                echo "::warning::审查首行不是约定的合并决策 token：${first_line}"
+              fi
               # GitHub 评论上限 64KB：超长截断，避免"审查成功但发评论失败"
               # 导致整个 job 报错、PR 一条评论都没有。iconv -c 丢弃截断点
               # 可能劈开的半个多字节字符，保证输出仍是合法 UTF-8

@@ -19,7 +19,8 @@
 #
 # 用法: bash scripts/check-ai-review-workflow_test.sh
 #
-# 依赖: awk、jq、perl、timeout（ubuntu runner 与 macOS 自带都有）。
+# 依赖: awk、jq、perl。timeout 由脚本自带的替身顶掉——macOS 没有 coreutils
+# 的 timeout，用系统的会让这个测试在 macOS 上直接挂掉。
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -91,7 +92,8 @@ gen_models() {
     PI_CODING_AGENT_DIR="$out_dir/pi-agent" \
     bash -c "$write_step" >/dev/null 2>&1
   ) || {
-    printf '生成 models.json 失败\n' >&2
+    # 不在这里喊：调用方知道自己在期待什么失败（例如端点族不匹配），
+    # 由它给出用例名。
     return 1
   }
   printf '%s/pi-agent/models.json' "$out_dir"
@@ -135,6 +137,23 @@ models=$(gen_models "MiniMax-M3.1-Flash" "https://api.minimaxi.com/anthropic" "2
 jq_check "$models" '.providers["ai-review"].models[0].contextWindow' "204800" \
   "上下文长度不是纯数字时回落到 204800"
 
+# Pi 内置 minimax-cn 目录里只有 M3.1-Flash 带 thinkingLevelMap 与 adaptive
+# thinking；M3 两样都没有，给它套上端点可能直接拒收。
+models=$(gen_models "MiniMax-M3" "https://api.minimaxi.com/anthropic" "")
+jq_check "$models" '.providers["ai-review"].models[0].thinkingLevelMap == null' "true" \
+  "不支持思考档位映射的模型不带这张表"
+jq_check "$models" '.providers["ai-review"].models[0].compat == null' "true" \
+  "不支持 adaptive thinking 的模型不带 compat"
+
+# 端点族不匹配（baseUrl 还指着旧的 OpenAI 兼容地址）时必须当场报错：
+# api=anthropic-messages 配 /v1 端点，请求会被端点拒收，而只校验 api
+# 字面量的检查永远发现不了。
+if models=$(gen_models "MiniMax-M3.1-Flash" "https://api.minimaxi.com/v1" ""); then
+  fail "baseUrl 指向 OpenAI 兼容端点时应当报错退出"
+else
+  pass "baseUrl 指向 OpenAI 兼容端点时当场报错"
+fi
+
 # 工作流里的默认端点必须就是 Anthropic 兼容端点。
 if grep -q "AI_REVIEW_BASE_URL || 'https://api.minimaxi.com/anthropic'" "$workflow"; then
   pass "工作流默认端点是 Anthropic 兼容端点"
@@ -156,6 +175,14 @@ cat "$1"
 exit 0
 STUB
   chmod +x "$bin_dir/pi"
+  # timeout 替身：丢掉时长参数，把剩下的命令原样执行。macOS 没有 coreutils
+  # 的 timeout，测试不能依赖系统是否装了它。
+  cat > "$bin_dir/timeout" <<'STUB'
+#!/usr/bin/env bash
+shift
+exec "$@"
+STUB
+  chmod +x "$bin_dir/timeout"
   printf '%s' "$bin_dir"
 }
 
@@ -233,6 +260,18 @@ if [ "$status" = "failed" ]; then
   pass "只吐思考链判失败"
 else
   fail "只吐思考链应判失败，实际 $status"
+fi
+
+# 正常报告里引用了被审 diff 的片段（片段里恰好有工具调用标记字面量）时，
+# 不能被误判成泄漏——泄漏的判据是「有标记」和「首行不是约定的合并决策」
+# 两条同时成立。
+printf '✅ 可以合并\n\n测试夹具里有 <tool_call> 这种字面量。\n' > "$tmp/quoted.md"
+result=$(run_review_step "$tmp/quoted.md")
+status=$(printf '%s' "$result" | head -n 1)
+if [ "$status" = "ok" ]; then
+  pass "正常报告引用了标记字面量时不误判为泄漏"
+else
+  fail "正常报告引用了标记字面量时不该判失败，实际 $status"
 fi
 
 # 端点泄漏的工具调用标记 → 失败，绝不当成报告发出去。
