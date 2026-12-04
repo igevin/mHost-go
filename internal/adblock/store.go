@@ -64,9 +64,13 @@ func (s *Store) StatePath() string {
 //   - 文件读不出来（权限等）：返回错误。调用方要能看到「配置读不了」，
 //     而不是拿到一份默认状态然后把用户的配置覆盖掉。
 //
-// 读进来的状态还会被检查一遍：非 UUID 的来源 id、不认识的枚举值、非法
-// 的白名单条目都会作为问题报出来（条目本身原样保留 —— 读的时候不该丢
-// 用户配置）。
+// 读进来的状态还会被检查一遍：**结构性问题**（非 UUID 的来源 id、不认识
+// 的枚举值、负数）作为问题报出来，条目本身原样保留 —— 读的时候不该丢用户
+// 配置。
+//
+// 「加载规则时才发现」的问题（来源没有缓存、缓存里没有规则、白名单条目
+// 非法、来源没有 URL）**不在这里报**，由 CompileRules / Sync 报：它才是
+// 决定引擎行为的那一次，两边都报会让界面显示重复的警告。
 func (s *Store) Load() (State, []Issue, error) {
 	data, err := os.ReadFile(s.StatePath())
 	if err != nil {
@@ -78,7 +82,7 @@ func (s *Store) Load() (State, []Issue, error) {
 
 	state, err := decodeState(data)
 	if err != nil {
-		backup, backupErr := s.keepCorruptFileAside(data)
+		backup, backupErr := s.keepCorruptFileAside()
 		issue := Issue{
 			Code:     "corrupt_state",
 			Severity: SeverityError,
@@ -165,14 +169,8 @@ func normalizeLoadedState(state *State) []Issue {
 			})
 			source.RuleCount = 0
 		}
-		if strings.TrimSpace(source.URL) == "" {
-			issues = append(issues, Issue{
-				Code:     "source_without_url",
-				Severity: SeverityWarning,
-				Message:  fmt.Sprintf("source %q has no URL; it can never be fetched and blocks nothing", source.Name),
-				Detail:   "edit the source and give it a blocklist URL, or remove it",
-			})
-		}
+		// 空 URL 不在这里报：它影响的是「加载规则」，由 CompileRules / Sync
+		// 报（与白名单同一口径，避免界面显示重复的警告）。
 		if !isUUID(source.ID) {
 			issues = append(issues, Issue{
 				Code:     "invalid_source_id",
@@ -217,24 +215,82 @@ func normalizeLoadedState(state *State) []Issue {
 			source.Format = FormatHosts
 		}
 	}
-	for _, entry := range state.Whitelist {
-		if _, err := NormalizeDomain(entry); err != nil {
-			issues = append(issues, Issue{
-				Code:     "invalid_whitelist_entry",
-				Severity: SeverityWarning,
-				Message:  fmt.Sprintf("whitelist entry %q never matches anything: %v", entry, err),
-				Detail:   "remove or fix it on the Ad Blocking page",
-			})
+	// 白名单的非法条目**不在这里报**：`CompileRules` / `Sync` 会报（它才是
+	// 真正决定引擎行为的那一次），两处都报会让界面显示重复的警告。
+	return issues
+}
+
+// SweepTemporaries 清掉本包原子写留下的临时文件，返回删掉的文件数。
+//
+// 进程在 rename 之前被杀掉，临时文件就留在存储目录或缓存目录里，永远没人
+// 删。启动时扫一遍（接线在 #109）。
+//
+// **只删本包自己的临时文件**，而且判定是按「我们自己的命名」精确匹配的：
+//
+//	状态目录：.adblock.json.tmp-*
+//	缓存目录：.<来源 id>.txt.tmp-*
+//
+// 不能用「隐藏文件 + 含 `.tmp-`」这种宽判定：`internal/storage` 的原子写
+// 临时文件叫 `.tmp-<hex>`（volume.go），两个组件如果落在同一个目录，宽判定
+// 会把**别人正在写**的临时文件删掉，那次写入就会失败（用户看到的是一条
+// 莫名其妙的保存错误）。损坏备份（`adblock.json.corrupt-*`）、缓存文件、
+// 用户自己的文件同样都不动。目录不存在不算错。
+//
+// 另一个前提：清扫在**启动时**做，而本应用同一时刻只有一个实例在写自己的
+// 状态（DNS 模式有互斥检测），所以不会删到另一个实例刚建的临时文件。
+func (s *Store) SweepTemporaries() (int, error) {
+	removed := 0
+	targets := []struct {
+		directory string
+		matches   func(name string) bool
+	}{
+		{directory: s.directory, matches: isStateTemporaryName},
+		{directory: filepath.Join(s.directory, CacheDirName), matches: isCacheTemporaryName},
+	}
+	for _, target := range targets {
+		entries, err := os.ReadDir(target.directory)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return removed, fmt.Errorf("read %s: %w", target.directory, err)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !target.matches(entry.Name()) {
+				continue
+			}
+			path := filepath.Join(target.directory, entry.Name())
+			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return removed, fmt.Errorf("delete the leftover temporary file %s: %w", entry.Name(), err)
+			}
+			removed++
 		}
 	}
-	return issues
+	return removed, nil
+}
+
+// isStateTemporaryName 判断是不是本包写状态文件时的临时文件：
+// `.adblock.json.tmp-<随机>`。
+func isStateTemporaryName(name string) bool {
+	return strings.HasPrefix(name, "."+StateFileName+".tmp-")
+}
+
+// isCacheTemporaryName 判断是不是本包写缓存文件时的临时文件：
+// `.<来源 id>.txt.tmp-<随机>`。
+func isCacheTemporaryName(name string) bool {
+	prefix, _, found := strings.Cut(name, ".tmp-")
+	if !found || !strings.HasPrefix(prefix, ".") || !strings.HasSuffix(prefix, CacheFileExtension) {
+		return false
+	}
+	// `.txt` 前面必须是来源 id（UUID），不能是别的组件的 `.tmp-xxx.txt`。
+	return isUUID(strings.TrimSuffix(strings.TrimPrefix(prefix, "."), CacheFileExtension))
 }
 
 // keepCorruptFileAside 把坏文件改名保留，返回备份路径。
 //
 // 文件名带微秒时间戳；万一撞名（同一微秒内两次损坏、或者时钟回拨）就加
 // 计数器，绝不覆盖上一份备份 —— 上一份也是用户的配置。
-func (s *Store) keepCorruptFileAside(_ []byte) (string, error) {
+func (s *Store) keepCorruptFileAside() (string, error) {
 	stamp := s.now().UTC()
 	base := fmt.Sprintf("%s.corrupt-%s%06d", StateFileName, stamp.Format("20060102150405"), stamp.Nanosecond()/1000)
 	candidate := filepath.Join(s.directory, base)

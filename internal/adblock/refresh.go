@@ -36,6 +36,12 @@ type RefresherOptions struct {
 // 它**只**改两样东西：缓存文件（adblock-cache/{id}.txt）和调用方传进来的
 // State 里的那条来源记录。adblock.json 由调用方决定什么时候写 —— 界面改
 // 配置与后台刷新不该互相覆盖。
+//
+// # 并发约定
+//
+// 这个类型**不加锁**。调用方负责串行化对同一个 State 的读写：界面在渲染
+// 状态、后台在刷新来源，两者同时动同一个 State 就是数据竞争。接线时用
+// 一把锁把「读状态 → 刷新 → 写回状态」包起来。
 type Refresher struct {
 	store   *Store
 	fetcher *Fetcher

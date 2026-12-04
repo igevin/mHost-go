@@ -133,12 +133,24 @@ func TestSaveWritesEveryFieldTheOtherAppNeeds(t *testing.T) {
 	}
 }
 
-// TestSaveFailureLeavesTheOldFileIntact 写入失败不能破坏已有文件：写坏的
-// 是临时文件，原文件一个字节都不动。
-func TestSaveFailureLeavesTheOldFileIntact(t *testing.T) {
+// TestSaveFailureKeepsThePreviousFile 写入失败时，原文件一个字节都不动，
+// 也不留临时文件。
+//
+// 让失败发生在**建临时文件**那一步：把存储目录设成只读。这样目标文件还在，
+// 可以逐字节比对 —— 之前那版测试是先把目标换成目录来让 rename 失败，原文件
+// 早就不存在了，名字里承诺的事其实没验。
+//
+// root 不受权限位约束，这种情况下跳过。
+func TestSaveFailureKeepsThePreviousFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: a read-only directory does not stop root")
+	}
 	dir := t.TempDir()
 	store := NewStore(dir)
-	if err := store.Save(Default()); err != nil {
+	first := Default()
+	first.Enabled = true
+	first.Whitelist = []string{"trusted.example.com"}
+	if err := store.Save(first); err != nil {
 		t.Fatalf("save: %v", err)
 	}
 	original, err := os.ReadFile(store.StatePath())
@@ -146,10 +158,40 @@ func TestSaveFailureLeavesTheOldFileIntact(t *testing.T) {
 		t.Fatalf("read: %v", err)
 	}
 
-	// 让 rename 失败：把目标路径换成一个非空目录。
-	if err := os.Remove(store.StatePath()); err != nil {
-		t.Fatalf("remove: %v", err)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatalf("chmod: %v", err)
 	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	second := Default()
+	second.Whitelist = []string{"other.example.com"}
+	if err := store.Save(second); err == nil {
+		t.Fatal("saving into a read-only directory must fail")
+	}
+
+	current, err := os.ReadFile(store.StatePath())
+	if err != nil {
+		t.Fatalf("read after the failed save: %v", err)
+	}
+	if string(current) != string(original) {
+		t.Fatalf("the failed save changed the file:\n%s\nwant:\n%s", current, original)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	for _, entry := range entries {
+		if entry.Name() != StateFileName {
+			t.Fatalf("a failed save left %q behind", entry.Name())
+		}
+	}
+}
+
+// TestSaveFailureLeavesNoTemporaryFiles rename 失败时也不能留临时文件：把
+// 目标路径换成一个非空目录，rename 就会失败。
+func TestSaveFailureLeavesNoTemporaryFiles(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
 	if err := os.Mkdir(store.StatePath(), 0o700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
@@ -160,7 +202,6 @@ func TestSaveFailureLeavesTheOldFileIntact(t *testing.T) {
 	if err := store.Save(Default()); err == nil {
 		t.Fatal("saving over a non-empty directory must fail")
 	}
-	// 临时文件不能留下来。
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatalf("read dir: %v", err)
@@ -170,7 +211,6 @@ func TestSaveFailureLeavesTheOldFileIntact(t *testing.T) {
 			t.Fatalf("a failed save left %q behind", entry.Name())
 		}
 	}
-	_ = original // 目录占位后原文件已不在；这里验证的是「失败不留垃圾、不半写」
 }
 
 // TestLoadKeepsACorruptFileAside 文件损坏：改名保留 + 回到默认状态，
@@ -379,9 +419,11 @@ func TestLoadReportsUnknownEnumValues(t *testing.T) {
 	}
 }
 
-// TestLoadReportsInvalidWhitelistEntries 白名单里的非法条目：报 warning，
-// 其余条目照常生效，而且**不删条目**（不写回就不该丢用户配置）。
-func TestLoadReportsInvalidWhitelistEntries(t *testing.T) {
+// TestLoadKeepsInvalidWhitelistEntriesAsWritten 白名单里的非法条目：Load
+// **原样保留**（不写回就不该丢用户配置），也**不报** —— 报的是
+// CompileRules / Sync（它才是决定引擎行为的那一次），两处都报会让界面显示
+// 重复的警告。
+func TestLoadKeepsInvalidWhitelistEntriesAsWritten(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
 	document := `{
@@ -401,11 +443,23 @@ func TestLoadReportsInvalidWhitelistEntries(t *testing.T) {
 	if len(state.Whitelist) != 3 {
 		t.Fatalf("whitelist = %+v, want the entries kept as written", state.Whitelist)
 	}
-	if len(issues) != 1 || issues[0].Code != "invalid_whitelist_entry" {
-		t.Fatalf("issues = %+v, want one invalid_whitelist_entry warning", issues)
+	if len(issues) != 0 {
+		t.Fatalf("issues = %+v, want none: CompileRules reports whitelist problems", issues)
 	}
-	if issues[0].Severity != SeverityWarning {
-		t.Fatalf("severity = %q, want warning", issues[0].Severity)
+
+	// 真正报问题的地方：编译规则时。
+	rules, compileIssues := CompileRules(store, state)
+	if len(rules.Whitelist) != 2 {
+		t.Fatalf("whitelist = %v, want the two valid entries (normalized)", rules.Whitelist)
+	}
+	if rules.Whitelist[0] != "trusted.example.com" || rules.Whitelist[1] != "ads.example.com" {
+		t.Fatalf("whitelist = %v", rules.Whitelist)
+	}
+	if len(compileIssues) != 1 || compileIssues[0].Code != "invalid_whitelist_entry" {
+		t.Fatalf("issues = %+v, want one invalid_whitelist_entry", compileIssues)
+	}
+	if compileIssues[0].Severity != SeverityWarning {
+		t.Fatalf("severity = %q, want warning", compileIssues[0].Severity)
 	}
 }
 
@@ -707,9 +761,10 @@ func TestLoadReportsNegativeNumbers(t *testing.T) {
 	}
 }
 
-// TestLoadReportsASourceWithoutAURL URL 为空的来源永远抓不到东西：加载时
-// 就要报出来，不能等到用户点刷新才失败。
-func TestLoadReportsASourceWithoutAURL(t *testing.T) {
+// TestLoadDoesNotReportASourceWithoutAURL URL 为空的来源：Load **不报** ——
+// 它影响的是「加载规则」，由 CompileRules / Sync 报（与白名单同一口径，
+// 避免界面显示重复的警告）。
+func TestLoadDoesNotReportASourceWithoutAURL(t *testing.T) {
 	store := NewStore(t.TempDir())
 	document := `{
   "enabled": true,
@@ -724,11 +779,134 @@ func TestLoadReportsASourceWithoutAURL(t *testing.T) {
 	if err := os.WriteFile(store.StatePath(), []byte(document), 0o600); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	_, issues, err := store.Load()
+	state, issues, err := store.Load()
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if len(issues) != 1 || issues[0].Code != "source_without_url" || issues[0].Severity != SeverityWarning {
-		t.Fatalf("issues = %+v, want one source_without_url warning", issues)
+	if len(issues) != 0 {
+		t.Fatalf("issues = %+v, want none: CompileRules reports it", issues)
+	}
+	if len(state.Sources) != 1 || state.Sources[0].URL != "" {
+		t.Fatalf("sources = %+v, want the entry kept as written", state.Sources)
+	}
+}
+
+// TestSweepTemporaries 崩溃残留的临时文件在启动时清掉；别的文件一个都不动。
+func TestSweepTemporaries(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+	if err := store.Save(Default()); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if err := store.WriteCache(testSourceID, []byte("0.0.0.0 ads.example.com")); err != nil {
+		t.Fatalf("write cache: %v", err)
+	}
+
+	// 模拟两次崩溃：状态目录与缓存目录各留一个临时文件。
+	stateTemporary := filepath.Join(dir, "."+StateFileName+".tmp-123456")
+	cacheTemporary := filepath.Join(dir, CacheDirName, "."+testSourceID+CacheFileExtension+".tmp-789")
+	for _, path := range []string{stateTemporary, cacheTemporary} {
+		if err := os.WriteFile(path, []byte("half written"), 0o600); err != nil {
+			t.Fatalf("seed %s: %v", path, err)
+		}
+	}
+	// 别的文件不能动：损坏备份、缓存、用户自己的文件。
+	keep := []string{
+		filepath.Join(dir, StateFileName+".corrupt-20260101000000000000"),
+		filepath.Join(dir, CacheDirName, testSourceID+CacheFileExtension),
+		filepath.Join(dir, "notes.md"),
+	}
+	for _, path := range keep {
+		if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
+			t.Fatalf("seed %s: %v", path, err)
+		}
+	}
+
+	removed, err := store.SweepTemporaries()
+	if err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if removed != 2 {
+		t.Fatalf("removed = %d, want 2", removed)
+	}
+	for _, path := range []string{stateTemporary, cacheTemporary} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s survived the sweep (err=%v)", path, err)
+		}
+	}
+	for _, path := range append(keep, store.StatePath()) {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("%s was removed by the sweep: %v", path, err)
+		}
+	}
+
+	// 再扫一次是幂等的。
+	if removed, err := store.SweepTemporaries(); err != nil || removed != 0 {
+		t.Fatalf("second sweep: removed=%d err=%v", removed, err)
+	}
+}
+
+// TestSweepTemporariesWithoutDirectories 目录不存在时不算错。
+func TestSweepTemporariesWithoutDirectories(t *testing.T) {
+	store := NewStore(filepath.Join(t.TempDir(), "missing"))
+	removed, err := store.SweepTemporaries()
+	if err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if removed != 0 {
+		t.Fatalf("removed = %d, want 0", removed)
+	}
+}
+
+// TestSweepTemporariesLeavesOtherComponentsAlone 清扫必须只删本包自己的
+// 临时文件：别的组件的临时文件（internal/storage 的 `.tmp-<hex>`）、损坏
+// 备份、缓存、用户文件都不能动。
+//
+// 宽判定（「隐藏文件 + 含 .tmp-」）会把别人**正在写**的临时文件删掉，那次
+// 写入就会失败。
+func TestSweepTemporariesLeavesOtherComponentsAlone(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+	if err := store.Save(Default()); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if err := store.WriteCache(testSourceID, []byte("0.0.0.0 ads.example.com")); err != nil {
+		t.Fatalf("write cache: %v", err)
+	}
+
+	foreign := []string{
+		filepath.Join(dir, ".tmp-9f2c1a"),                                                // internal/storage 的原子写临时文件
+		filepath.Join(dir, ".tmp-9f2c1a.txt"),                                            // 别的组件的 .txt 临时文件（不是 UUID 干）
+		filepath.Join(dir, "."+StateFileName+".tmp-abc"),                                 // 本包的：应该删
+		filepath.Join(dir, CacheDirName, "."+testSourceID+CacheFileExtension+".tmp-abc"), // 本包的：应该删
+		filepath.Join(dir, StateFileName+".corrupt-20260101000000000000"),
+		filepath.Join(dir, "notes.md"),
+	}
+	for _, path := range foreign {
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatalf("seed %s: %v", path, err)
+		}
+	}
+
+	removed, err := store.SweepTemporaries()
+	if err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if removed != 2 {
+		t.Fatalf("removed = %d, want only the two adblock temporaries", removed)
+	}
+	for _, path := range foreign {
+		_, err := os.Stat(path)
+		ours := strings.HasPrefix(filepath.Base(path), "."+StateFileName+".tmp-") ||
+			strings.Contains(path, CacheDirName+string(filepath.Separator)+"."+testSourceID)
+		if ours {
+			if !os.IsNotExist(err) {
+				t.Fatalf("%s should have been swept (err=%v)", path, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s must survive the sweep: %v", path, err)
+		}
 	}
 }
