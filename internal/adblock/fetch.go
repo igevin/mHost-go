@@ -147,6 +147,13 @@ func (f *Fetcher) FetchWithMetadata(ctx context.Context, rawURL string) (FetchRe
 }
 
 // validateSourceURL 校验订阅地址：只允许 http(s)、必须有主机、长度有限。
+// ValidateSourceURL 校验订阅地址：只有 http 与 https，长度有上限，必须有
+// host。界面在添加来源时就要用它 —— 把校验留到抓取那一步，用户要等一次
+// 抓取失败才知道地址写错了。
+func ValidateSourceURL(rawURL string) error {
+	return validateSourceURL(rawURL)
+}
+
 func validateSourceURL(rawURL string) error {
 	if strings.TrimSpace(rawURL) == "" {
 		return fmt.Errorf("source url is empty")

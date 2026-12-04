@@ -1,0 +1,148 @@
+# AdBlock 服务层与运行时接线（#109 PR-A）
+
+父 issue：#106。子 issue：#109。本文件记录 PR-A 的实现：把 `internal/adblock`
+接成界面能用的服务，并挂到 DNS 运行时上。页面（PR-B）与真机验收（PR-C）
+不在这里。
+
+## 为什么要这一层
+
+`internal/adblock` 是无状态的部件：存储、抓取、解析、匹配引擎，各自都能
+单独测。但界面需要的是「改完就生效」的操作，而且有三处状态必须对齐：
+
+| 位置 | 内容 |
+| --- | --- |
+| 内存 | 界面渲染用的 `State` |
+| 磁盘 | `adblock.json` + `adblock-cache/{id}.txt` |
+| 引擎 | 原子快照，DNS server 直接读 |
+
+`internal/app/adblocksvc` 负责让这三处一致。
+
+## 一把锁管状态
+
+`adblock.Refresher` 与 `adblock.CompileRules` 都**不加锁**（#125），调用方
+负责串行化对同一个 `State` 的读写。这一层用 `mu` 把「读状态 → 改 → 写回」
+整段包起来。
+
+**落盘失败时内存状态不变。** 界面上「改了」而磁盘上没改，下一次启动就回到
+旧值 —— 那比直接报错更糟。`commit` 的顺序是：拷贝 → 改 → `Save` → 换入 →
+同步引擎，`Save` 失败就在换入之前返回。
+
+## 抓取不在状态锁里
+
+网络慢的时候界面还得能读状态，所以刷新是三段：
+
+1. **锁内**：确认来源还在，拷一份状态；
+2. **锁外**：`Refresher.Refresh` 抓取、解析、写缓存；
+3. **锁内**：只把「抓取结果」那几栏（`last_fetched_at`、`last_error`、
+   `rule_count`、`etag`、耗时、失败时间）写回当前状态的拷贝，`Save`，再
+   同步引擎。
+
+第 3 步只写那几栏，是因为抓取期间用户可能改了名称、地址、开关或应答方式
+—— 那些不该被一次抓取覆盖。整份状态替换会丢掉并发的白名单改动
+（`TestRefreshKeepsConcurrentConfigChanges`）。
+
+`refreshMu` 另外串行化刷新：两个刷新同时写同一个缓存文件、同时改同一个
+来源记录，只会让「谁赢了」变得不可解释。
+
+### 落盘失败但缓存已更新
+
+刷新器先写缓存、后由这一层写状态。状态写失败时返回
+`the rules were fetched but the state could not be saved: …`，但**引擎照样
+同步** —— 引擎跟磁盘上的缓存走，不能让规则和缓存对不上。
+
+## 来源的校验放在添加时
+
+`adblock.ValidateSourceURL`（新增导出）让界面在添加来源时就校验地址：把
+校验留到抓取那一步，用户要等一次抓取失败才知道地址写错了。名称、应答
+类型、格式同样在 `commit` 之前校验 —— 被拒绝的输入不写任何文件。
+
+**换地址或格式会丢掉旧缓存。** 旧缓存里的规则不再是这个来源的规则，留着
+它用户会以为新列表已经在拦；删掉之后界面显示「还没有抓取过」
+（`source_without_cache`）。只改名称不动缓存。
+
+删除来源时连缓存一起删（删不掉会报错，不静默）。
+
+## 自动刷新
+
+`StartAutoRefresh(ctx)` 起一个后台循环，每轮重新读设置：
+
+- 开着且间隔 > 0：等一个间隔，然后 `RefreshAll`（只刷启用的来源）；
+- 关着或间隔为 0：等一个 `idle`（默认 1 分钟）再复查 —— 用户随时可能再
+  打开它。
+
+`Close()` 有两道独立的停止：取消循环的 context，以及 `closed` 原子量让
+`Refresh` 直接报错（后到的那次抓取也不会再写文件）。`Close` **不抢状态
+锁** —— 状态锁可能被一次卡住的抓取持有，退出清理不能被它拖住。
+
+`SweepTemporaries()`（#125 引入、此前没有调用方）在这里接上：启动时清掉
+上一次崩溃留下的临时文件，清不掉只记一条 warning，不挡启动。
+
+## 运行时接线
+
+`dnsruntime.Options.AdBlock` 在 `Start` 时交给本地 DNS server；
+`Runtime.SetAdBlock` 支持运行中热换，也支持还没开的时候先换（和规则一个
+道理：那次换入不能被丢掉）。
+
+引擎由 `adblocksvc` 长期持有，规则与开关在引擎内部是原子快照 —— 所以
+**运行中不需要通知 server**，界面改完立刻在查询路径上生效。
+
+`alphaboot` 先组广告屏蔽服务，再把引擎交给 DNS 运行时；状态读不出来时
+服务为 `nil` + 一条 `adblock_unavailable` warning，应用照常启动。状态与
+缓存放在数据目录根（`adblock.json` + `adblock-cache/`），与源项目同一
+布局。
+
+## 测试
+
+`internal/app/adblocksvc/service_test.go`（17 个用例）：
+
+- 启动：默认状态、清临时文件、损坏文件报 `corrupt_state`、读不出来返回
+  错误；
+- 开关与自动刷新：落盘、重启读回、未知字段原样保留、负间隔拒绝；
+- 来源：六种非法输入不写文件、UUID、启停、改名/换地址、删除连缓存；
+- 刷新：成功装规则并写元数据、失败保留旧规则与旧元数据、0 条规则算失败、
+  未知来源、**抓取期间不持有状态锁**、**保留并发的配置改动**、只刷启用的
+  来源；
+- 白名单：规范化、重复拒绝、通配与 URL 拒绝、删除、白名单优先于拦截；
+- 统计跟随引擎；8 个 goroutine 并发改状态后磁盘与内存一致；`Close` 之后
+  不再抓取。
+
+`internal/dnsruntime/adblock_test.go`（3 个用例）：`Start` 后被拦的域名真的
+答 `0.0.0.0`（含子域）、运行中换引擎立刻生效、启动前换的引擎留给下一次
+`Start`。
+
+### 变异验证
+
+| 变异 | 结果 |
+| --- | --- |
+| 抓取期间持有状态锁 | `TestRefreshDoesNotHoldTheStateLockWhileFetching` 2.00s 失败 |
+| 刷新整份状态覆盖 | `TestRefreshKeepsConcurrentConfigChanges` 失败 |
+| `RemoveSource` 不删缓存 | `TestRemoveSourceDeletesItsCache` 失败 |
+| 换地址不丢旧缓存 | `TestUpdateSourceDropsTheStaleCache` 失败 |
+| 白名单不去重 | `TestWhitelistAddAndRemove` 失败 |
+| 来源输入不校验 | `TestAddSourceValidatesBeforeTouchingAnything` 失败 |
+| 落盘失败仍换入内存状态 | `TestCommitKeepsTheStateWhenTheFileCannotBeWritten` 失败 |
+| `Close` 之后仍可刷新 | `TestCloseStopsTheAutoRefresh` 失败 |
+| `Start` 不把引擎交给 server | 两条运行时测试失败 |
+| `Start` 忽略启动前换入的引擎 | `TestRuntimeSetAdBlockBeforeStartIsUsedByStart` 失败 |
+| `SetAdBlock` 不通知运行中的 server | `TestRuntimeSetAdBlockSwapsTheEngineWhileRunning` 失败 |
+
+「`Close` 不取消自动刷新」这一条**测不出来**：`closed` 门禁已经让抓取直接
+报错，循环还在转但不会再发请求。行为上是对的（两道停止互为兜底），只是
+没有单独的信号能区分。
+
+### 过程中修掉的两个测试问题
+
+1. `TestRefreshDoesNotHoldTheStateLockWhileFetching` 原来用 `sleep` 等抓取
+   开始，`State()` 可能抢在 `Refresh` 拿锁之前返回 —— 变异后测试不是失败
+   而是**挂到 10 分钟超时**。改成服务器用 channel 通知「抓取真的开始了」，
+   变异后 2 秒内失败；
+2. `TestAutoRefreshTicksAndStops` 原来等「服务器被访问过」就断言规则数，
+   而命中计数在处理请求的第一行就加了 —— 偶发失败。改成等规则真的装进
+   引擎。
+
+## 还没做的（PR-B / PR-C）
+
+- 页面：DNS 二级入口 `Ad Blocking`、总开关、自动刷新、来源管理、白名单、
+  统计、「需要 DNS 模式」那句说明、问题走统一通知位（#92）；
+- 退出时调 `AdBlock.Close()`（当前靠进程退出）；
+- 真机矩阵 6 条。

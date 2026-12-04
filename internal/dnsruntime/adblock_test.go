@@ -1,0 +1,145 @@
+package dnsruntime
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"testing"
+	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
+
+	"github.com/igevin/mHost-go/internal/adblock"
+	"github.com/igevin/mHost-go/internal/dnslifecycle"
+	"github.com/igevin/mHost-go/internal/dnsrule"
+)
+
+// 广告屏蔽接进运行时：引擎在 Start 时交给本地 DNS server，运行中换引擎
+// 也要立刻生效（规则与开关本来就是原子快照，server 持有同一个引擎实例）。
+
+// queryA 向 addr 查一个 A 记录，返回答案里的地址。
+//
+// 只用来查**被广告规则挡住**的域名：那些查询在本地就答了，不会真的打到
+// 上游（测试里的上游是 1.1.1.1，真发出去既慢又不可靠）。
+func queryA(t *testing.T, addr string, domain string) []netip.Addr {
+	t.Helper()
+	name := dnsmessage.MustNewName(domain + ".")
+	message := dnsmessage.Message{
+		Header: dnsmessage.Header{ID: 42, RecursionDesired: true},
+		Questions: []dnsmessage.Question{{
+			Name:  name,
+			Type:  dnsmessage.TypeA,
+			Class: dnsmessage.ClassINET,
+		}},
+	}
+	packed, err := message.Pack()
+	if err != nil {
+		t.Fatalf("pack: %v", err)
+	}
+	conn, err := net.Dial("udp", addr)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatalf("deadline: %v", err)
+	}
+	if _, err := conn.Write(packed); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	buffer := make([]byte, 4096)
+	read, err := conn.Read(buffer)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	var response dnsmessage.Message
+	if err := response.Unpack(buffer[:read]); err != nil {
+		t.Fatalf("unpack: %v", err)
+	}
+	if response.Header.ID != message.Header.ID {
+		t.Fatalf("response id = %d, want %d", response.Header.ID, message.Header.ID)
+	}
+	var addresses []netip.Addr
+	for _, answer := range response.Answers {
+		if record, ok := answer.Body.(*dnsmessage.AResource); ok {
+			addresses = append(addresses, netip.AddrFrom4(record.A))
+		}
+	}
+	return addresses
+}
+
+func blockingEngine(t *testing.T, domains ...string) *adblock.Engine {
+	t.Helper()
+	engine := adblock.NewEngine()
+	engine.Apply(adblock.Rules{ZeroAddress: domains}, true)
+	return engine
+}
+
+func newAdBlockRuntime(t *testing.T, engine *adblock.Engine) *Runtime {
+	t.Helper()
+	system := &stubSystemDNS{
+		capture: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}},
+		current: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}},
+	}
+	runtime, err := New(Options{
+		Store:          dnslifecycle.NewFileStore(t.TempDir()),
+		SystemDNS:      system,
+		Launcher:       &stubLauncher{},
+		UpstreamSource: &stubUpstreamSource{servers: []string{"1.1.1.1"}},
+		LocalAddresses: func() ([]netip.Addr, error) { return nil, nil },
+		Rules:          dnsrule.NewRuleSet("v1", nil),
+		ServerListen:   "127.0.0.1:0",
+		AdBlock:        engine,
+	})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	return runtime
+}
+
+func TestRuntimeStartServesAdBlockRules(t *testing.T) {
+	runtime := newAdBlockRuntime(t, blockingEngine(t, "ads.example.com"))
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Stop(context.Background()) })
+
+	addresses := queryA(t, runtime.ServerAddr(), "ads.example.com")
+	if len(addresses) != 1 || addresses[0] != netip.MustParseAddr("0.0.0.0") {
+		t.Fatalf("addresses = %v, want 0.0.0.0", addresses)
+	}
+	// 后缀匹配：子域同样被挡。
+	if got := queryA(t, runtime.ServerAddr(), "cdn.ads.example.com"); len(got) != 1 || got[0] != netip.MustParseAddr("0.0.0.0") {
+		t.Fatalf("subdomain addresses = %v, want 0.0.0.0", got)
+	}
+}
+
+func TestRuntimeSetAdBlockSwapsTheEngineWhileRunning(t *testing.T) {
+	runtime := newAdBlockRuntime(t, blockingEngine(t, "ads.example.com"))
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Stop(context.Background()) })
+	if got := queryA(t, runtime.ServerAddr(), "ads.example.com"); len(got) != 1 {
+		t.Fatalf("addresses = %v, want the first engine to block", got)
+	}
+
+	runtime.SetAdBlock(blockingEngine(t, "other.example.com"))
+	if got := queryA(t, runtime.ServerAddr(), "other.example.com"); len(got) != 1 || got[0] != netip.MustParseAddr("0.0.0.0") {
+		t.Fatalf("addresses = %v, want the new engine to block", got)
+	}
+}
+
+func TestRuntimeSetAdBlockBeforeStartIsUsedByStart(t *testing.T) {
+	runtime := newAdBlockRuntime(t, nil)
+	// DNS 模式还没开：换上去的引擎要留给下一次 Start（和规则一个道理）。
+	runtime.SetAdBlock(blockingEngine(t, "ads.example.com"))
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Stop(context.Background()) })
+
+	if got := queryA(t, runtime.ServerAddr(), "ads.example.com"); len(got) != 1 || got[0] != netip.MustParseAddr("0.0.0.0") {
+		t.Fatalf("addresses = %v, want 0.0.0.0", got)
+	}
+}

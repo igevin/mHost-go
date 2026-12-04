@@ -12,7 +12,9 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/igevin/mHost-go/internal/adblock"
 	app "github.com/igevin/mHost-go/internal/app"
+	"github.com/igevin/mHost-go/internal/app/adblocksvc"
 	"github.com/igevin/mHost-go/internal/app/datadir"
 	"github.com/igevin/mHost-go/internal/app/dnssvc"
 	"github.com/igevin/mHost-go/internal/app/hostssvc"
@@ -39,7 +41,10 @@ type Result struct {
 	DNSRuntime *dnsruntime.Runtime
 	// DNSRules 是规则热加载的控制器：UI 保存 Profile 与规则文件变化
 	// 都走它。
-	DNSRules  *dnsreload.Controller
+	DNSRules *dnsreload.Controller
+	// AdBlock 是广告屏蔽的服务（#109）。为 nil 表示状态文件读不出来，
+	// 界面要说明原因而不是把开关藏起来。
+	AdBlock   *adblocksvc.Service
 	Migration *app.WriteReceipt  // 非 nil 表示本次启动完成了 v1→v2 迁移
 	Issues    []app.StorageIssue // 扫描/迁移产生的 informational issue
 	// ImportedFrom 非空表示本次启动把该目录里的历史数据复制到了
@@ -176,7 +181,17 @@ func Prepare(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
-	runtime, rules, ruleIssues, runtimeErr := dnsRuntime(dataDir)
+	adBlockService, adBlockIssues := adBlock(dataDir)
+	issues = append(issues, adBlockIssues...)
+
+	var adBlockEngine *adblock.Engine
+	if adBlockService != nil {
+		adBlockEngine = adBlockService.Engine()
+		// 后台自动刷新跟着应用的生命周期走；Close 由界面在退出时调。
+		adBlockService.StartAutoRefresh(ctx)
+	}
+
+	runtime, rules, ruleIssues, runtimeErr := dnsRuntime(dataDir, adBlockEngine)
 	issues = append(issues, ruleIssues...)
 	if runtimeErr != nil {
 		// DNS 模式起不来不该挡住应用启动：记一条 issue，DNS 页只保留
@@ -195,6 +210,7 @@ func Prepare(ctx context.Context, opts Options) (*Result, error) {
 		DNS:          dnsService,
 		DNSRuntime:   runtime,
 		DNSRules:     rules,
+		AdBlock:      adBlockService,
 		Migration:    migration,
 		Issues:       issues,
 		ImportedFrom: importedFrom,
