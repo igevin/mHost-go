@@ -552,20 +552,31 @@ jobs:
           status=failed
           if [ "$code" -eq 0 ] && [ -s report.md ]; then
             # 首行格式契约（先算出来，下面两处判断都要用）。
-            # 判定前先剥掉 Markdown 标题井号与空白：模型有时把首行写成
-            # "## ✅ 可以合并"，那仍然是约定的首行，只是多了标题符。
-            first_line=$(head -n 1 report.md | sed -e 's/^[[:space:]]*#*[[:space:]]*//')
+            # 判定前把 Markdown 的修饰符剥干净：标题井号（##）、粗体星号
+            # （**）、反引号、空白。prompt 明确要求 Markdown，模型把 verdict
+            # 写成 "**✅ 可以合并**" 很常见——那仍然是约定的首行，不能因为
+            # 修饰符没剥干净就当成「不像报告」。
+            raw_first=$(head -n 1 report.md)
+            first_line=$(printf '%s' "$raw_first" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^[#*`[:space:]]*//' -e 's/[#*`[:space:]]*$//')
             verdict_ok=false
             case "$first_line" in
               '✅ 可以合并'|'⛔ 需要修改后再合') verdict_ok=true ;;
             esac
             # 工具调用标记 = 端点把模型原生的调用格式当正文返回了（MiniMax
             # 原生格式：<invoke name="...">，兼容层泄漏时还带 minimax 分隔符）。
-            # 判据是两条**同时**成立才算泄漏：有标记，而且首行不是约定的合并
-            # 决策——即这次拿到的根本不是报告，而是模型发起的一次工具调用。
-            # 只看「有没有标记」会误杀：模型在正常报告里引用被审 diff 的片段
-            # 时同样会带上这些字面量。
-            if grep -qE '<invoke name=|minimax\[>' report.md && [ "$verdict_ok" != "true" ]; then
+            # 泄漏的判据有两条，任一成立即算：
+            #   a) 报告首行本身就是标记——端点把原生调用格式当正文返回时的
+            #      典型形态，首行没有任何 verdict；
+            #   b) 正文里有标记，且首行不是约定的合并决策——拿到的不是报告。
+            # 只看「正文里有没有标记」会误杀：模型在正常报告里引用被审 diff
+            # 的片段时同样会带上这些字面量（本仓库的 diff 里就有）。
+            leak=false
+            if printf '%s' "$raw_first" | grep -qE '<invoke name=|minimax\[>'; then
+              leak=true
+            elif grep -qE '<invoke name=|minimax\[>' report.md && [ "$verdict_ok" != "true" ]; then
+              leak=true
+            fi
+            if [ "$leak" = "true" ]; then
               echo "::error::审查输出里混入了工具调用标记，且首行不是约定的合并决策——模型发起的是未声明的工具调用，端点把原生格式当正文返回了。这次的结果不是审查报告，已丢弃。"
               status=failed
             else

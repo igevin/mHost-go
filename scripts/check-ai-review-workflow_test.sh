@@ -242,6 +242,22 @@ else
   pass "带 Markdown 标题的 verdict 不触发格式警告"
 fi
 
+# 粗体 verdict：prompt 明确要求 Markdown，模型把首行写成
+# "**✅ 可以合并**" 很常见——修饰符没剥干净就会被当成「不像报告」。
+printf '**✅ 可以合并**\n\n没有问题。\n' > "$tmp/bold.md"
+result=$(run_review_step "$tmp/bold.md")
+status=$(printf '%s' "$result" | head -n 1)
+if [ "$status" = "ok" ]; then
+  pass "粗体 verdict 判成功"
+else
+  fail "粗体 verdict 应判成功，实际 $status"
+fi
+if printf '%s' "$result" | grep -q '::warning::审查首行不是约定的合并决策 token'; then
+  fail "粗体 verdict 不该触发首行格式警告"
+else
+  pass "粗体 verdict 不触发格式警告"
+fi
+
 # 空输出 → 失败（pi 退出码 0 但什么都没产出，就是 #130 红掉时的现场）。
 : > "$tmp/empty.md"
 result=$(run_review_step "$tmp/empty.md")
@@ -263,9 +279,11 @@ else
 fi
 
 # 正常报告里引用了被审 diff 的片段（片段里恰好有工具调用标记字面量）时，
-# 不能被误判成泄漏——泄漏的判据是「有标记」和「首行不是约定的合并决策」
-# 两条同时成立。
-printf '✅ 可以合并\n\n测试夹具里有 <tool_call> 这种字面量。\n' > "$tmp/quoted.md"
+# 不能被误判成泄漏——夹具必须真的含 <invoke name= 这种标记，否则这条用例
+# 压根没碰到工作流里的正则，等于没测。
+#
+# 泄漏的判据有两条，任一成立才算：有标记，且首行不是约定的合并决策。
+printf '✅ 可以合并\n\n测试夹具里有 <invoke name="ls"> 这种字面量。\n' > "$tmp/quoted.md"
 result=$(run_review_step "$tmp/quoted.md")
 status=$(printf '%s' "$result" | head -n 1)
 if [ "$status" = "ok" ]; then
