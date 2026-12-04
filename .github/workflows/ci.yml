@@ -73,6 +73,12 @@ jobs:
       - name: Test the AI review trigger guard
         run: bash scripts/check-ai-review-trigger_test.sh
 
+      # AI 审查工作流本身的测试：端点协议（必须 anthropic-messages，否则
+      # MiniMax 兼容层会把工具调用标记当正文返回，审查变成残骸或空）与报告
+      # 加工（空输出、工具调用残骸都要判失败，不能当成报告发到 PR 上）。
+      - name: Test the AI review workflow
+        run: bash scripts/check-ai-review-workflow_test.sh
+
       # shell 脚本的可移植性：macOS 自带的 bash 3.2 与 Linux 的 bash 5 对
       # 「变量引用后紧跟多字节字符」的解析不同，这类问题在 Linux 上跑不出来，
       # 只有 macOS runner 上才炸（发 v0.1.1-alpha 时在发布说明那步炸过一次）。

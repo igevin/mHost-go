@@ -18,7 +18,7 @@
 # Variables（可选，均有默认值）：
 #   AI_REVIEW_MAX_DIFF_LINES   diff 上限（行数），默认 2000
 #   AI_REVIEW_MODEL            审查模型 ID，默认 MiniMax-M3.1-Flash
-#   AI_REVIEW_BASE_URL         OpenAI 兼容端点基址，默认 https://api.minimaxi.com/v1
+#   AI_REVIEW_BASE_URL         Anthropic 兼容端点基址，默认 https://api.minimaxi.com/anthropic
 #   AI_REVIEW_THINKING         思考档位，默认 low
 #   AI_REVIEW_CONTEXT_WINDOW   模型上下文长度；留空 = 按模型自动推导
 #
@@ -97,7 +97,19 @@ permissions:
 env:
   MAX_DIFF_LINES: ${{ vars.AI_REVIEW_MAX_DIFF_LINES || 2000 }}
   AI_REVIEW_MODEL: ${{ vars.AI_REVIEW_MODEL || 'MiniMax-M3.1-Flash' }}
-  AI_REVIEW_BASE_URL: ${{ vars.AI_REVIEW_BASE_URL || 'https://api.minimaxi.com/v1' }}
+  # 端点协议：必须走 MiniMax 的 **Anthropic 兼容**端点（/anthropic），不能走
+  # OpenAI 兼容端点（/v1）。这不是「哪个协议更新」的问题，而是 MiniMax 的
+  # OpenAI 兼容层有个会静默毁掉审查的行为：模型发起**未在 tools 列表里声明**
+  # 的工具调用时，兼容层不产出结构化的 tool_calls，而是把模型原生的调用
+  # 标记（<invoke name="..."><cmd>…，前后带 <tool_call> 与 minimax 分隔符）
+  # 当作普通文本塞进 message.content。Pi 解析不了这段标记，只能把它当成
+  # 模型的最终答复原样打印——审查于是变成一段工具调用残骸，或者干脆是
+  # 空输出，工作流以「AI review did not complete」告终（2026-12-04 的
+  # #130 复审就是这样红的：pi 退出码 0、报告 0 字节）。
+  # Anthropic 兼容端点会把同样的调用转成规范的 tool_use 块，Pi 才能真正
+  # 执行工具、拿到审查报告。Pi 自带的 minimax-cn provider 用的也是这条
+  # 路径（baseUrl=https://api.minimaxi.com/anthropic）。
+  AI_REVIEW_BASE_URL: ${{ vars.AI_REVIEW_BASE_URL || 'https://api.minimaxi.com/anthropic' }}
   # 上下文长度留空 = 按模型自动推导（见 Write models.json 步骤）。显式设置
   # 时以变量为准。填大了 Pi 不触发压缩、请求被端点 400 拒绝；填小了 Pi 过早
   # 压缩，白丢审查依据。
@@ -105,6 +117,9 @@ env:
   # 思考档位：M3.1-Flash 强制开启思考，且**不允许关闭**（传 disabled/none 会
   # 400），省略 effort 时端点默认 max —— 最贵的一档。显式给一个档位才有意义。
   # low 足够发现真实缺陷，又不至于把每次审查拖成几分钟。
+  # 光给这一档还不够：档位要经 models.json 的 thinkingLevelMap 映射成端点
+  # 认的值才会真的生效（见 Write models.json 步骤）——没有映射时 Pi 不会把
+  # 档位带给端点，端点就按默认的 max 思考，每次审查都烧最贵的那一档。
   AI_REVIEW_THINKING: ${{ vars.AI_REVIEW_THINKING || 'low' }}
   # 钉精确版本：Pi 的 CLI 参数与 models.json schema 会随版本漂移，浮动版本
   # 会让「已验证可用」的结论无声失效（换版本后 --thinking 档位、扩展加载
@@ -397,6 +412,13 @@ jobs:
             MiniMax-M3|MiniMax-M3.1-Flash) context_window=1000000 ;;
             *)                              context_window=204800 ;;
           esac
+          # 输出预算：模型真实上限（Pi 内置 minimax-cn 目录里就是这个值）。
+          # 16384 是 Pi schema 的**默认值**，不是 MiniMax 的上限——思考和报告
+          # 一起算在这个额度里，额度太小会让长 diff 的审查在半路断掉。
+          case "$AI_REVIEW_MODEL" in
+            MiniMax-M3|MiniMax-M3.1-Flash) max_tokens=524288 ;;
+            *)                             max_tokens=16384 ;;
+          esac
           if [ -n "$AI_REVIEW_CONTEXT_WINDOW" ]; then
             context_window="$AI_REVIEW_CONTEXT_WINDOW"
           fi
@@ -413,13 +435,16 @@ jobs:
             --arg baseUrl "$AI_REVIEW_BASE_URL" \
             --arg model "$AI_REVIEW_MODEL" \
             --argjson contextWindow "$context_window" \
+            --argjson maxTokens "$max_tokens" \
             '{
               "$schema": "https://pi.dev/schemas/models.schema.json",
               providers: {
                 "ai-review": {
                   name: "AI Review Endpoint",
                   baseUrl: $baseUrl,
-                  api: "openai-completions",
+                  # 必须是 anthropic-messages：OpenAI 兼容层在模型调用未声明的
+                  # 工具时，会把原生调用标记当正文返回（详见 env 处的说明）。
+                  api: "anthropic-messages",
                   authHeader: true,
                   models: [
                     {
@@ -427,7 +452,21 @@ jobs:
                       name: $model,
                       reasoning: true,
                       contextWindow: $contextWindow,
-                      maxTokens: 16384
+                      maxTokens: $maxTokens,
+                      # 思考档位 → 端点认的值。没有这张表，--thinking low 到不了
+                      # 端点，端点按默认的 max 思考（最贵的一档）。
+                      thinkingLevelMap: {
+                        off: null,
+                        minimal: null,
+                        low: "low",
+                        medium: "medium",
+                        high: "high",
+                        xhigh: "xhigh",
+                        max: "max"
+                      },
+                      # MiniMax 的 Anthropic 兼容端点要求 adaptive thinking 格式，
+                      # 与 Pi 内置 minimax-cn 目录里的取值一致。
+                      compat: { forceAdaptiveThinking: true }
                     }
                   ]
                 }
@@ -437,6 +476,13 @@ jobs:
           # 难懂的报错不如在这里显式拦住
           jq -e '.providers["ai-review"].models[0].id == "'"$AI_REVIEW_MODEL"'"' "$PI_CODING_AGENT_DIR/models.json" > /dev/null || {
             echo "::error::models.json generation failed validation"
+            exit 1
+          }
+          # 协议自校验：端点族写错时，模型发起未声明的工具调用会变成正文，
+          # 审查要么空、要么变成工具调用残骸——两种都在评论里静默发生。
+          # 这里把协议钉死，配置漂移当场报错，别等审查结果异常才发现。
+          jq -e '.providers["ai-review"].api == "anthropic-messages"' "$PI_CODING_AGENT_DIR/models.json" > /dev/null || {
+            echo "::error::models.json 的 api 必须是 anthropic-messages（OpenAI 兼容端点会泄漏工具调用标记）"
             exit 1
           }
 
@@ -483,14 +529,33 @@ jobs:
           perl -0777 -pe 's/<think>.*?<\/think>//gs' review.raw.md | sed -e '/./,$!d' > report.md
           status=failed
           if [ "$code" -eq 0 ] && [ -s report.md ]; then
-            # GitHub 评论上限 64KB：超长截断，避免"审查成功但发评论失败"
-            # 导致整个 job 报错、PR 一条评论都没有。iconv -c 丢弃截断点
-            # 可能劈开的半个多字节字符，保证输出仍是合法 UTF-8
-            if [ "$(wc -c < report.md)" -gt 60000 ]; then
-              head -c 60000 report.md | iconv -c -f UTF-8 -t UTF-8 > report.trunc && mv report.trunc report.md
-              printf '\n\n> ⚠️ 报告超过 60KB，已截断。\n' >> report.md
+            # 审查正文里混进了端点泄漏的工具调用标记 = 这次拿到的不是报告，
+            # 而是模型发起的一次工具调用（MiniMax 原生格式：<invoke name="...">，
+            # 兼容层泄漏时还带 minimax 分隔符）。这种情况必须判失败：把残骸
+            # 当审查意见发到 PR 上比不发更糟——读者会把它当成结论。
+            if grep -qE '<invoke name=|minimax\[>' report.md; then
+              echo "::error::审查输出里混入了工具调用标记——模型发起的是未声明的工具调用，端点把原生格式当正文返回了。这次的结果不是审查报告，已丢弃。"
+              status=failed
+            else
+              # 格式契约：prompt 要求首行是合并决策 token。不满足时只发警告
+              # 不判失败——审查是 advisory 的，措辞偏差不该让整条流水线变红，
+              # 但要留下痕迹，别让格式悄悄失守。
+              # 判定前先剥掉 Markdown 标题井号与空白：模型有时把首行写成
+              # "## ✅ 可以合并"，那仍然是约定的首行，只是多了标题符。
+              first_line=$(head -n 1 report.md | sed -e 's/^[[:space:]]*#*[[:space:]]*//')
+              case "$first_line" in
+                '✅ 可以合并'|'⛔ 需要修改后再合') ;;
+                *) echo "::warning::审查首行不是约定的合并决策 token：${first_line}" ;;
+              esac
+              # GitHub 评论上限 64KB：超长截断，避免"审查成功但发评论失败"
+              # 导致整个 job 报错、PR 一条评论都没有。iconv -c 丢弃截断点
+              # 可能劈开的半个多字节字符，保证输出仍是合法 UTF-8
+              if [ "$(wc -c < report.md)" -gt 60000 ]; then
+                head -c 60000 report.md | iconv -c -f UTF-8 -t UTF-8 > report.trunc && mv report.trunc report.md
+                printf '\n\n> ⚠️ 报告超过 60KB，已截断。\n' >> report.md
+              fi
+              status=ok
             fi
-            status=ok
           fi
           if [ "$status" != "ok" ]; then
             # 失败时把 stderr 尾部打出来。否则日志里只有一句
@@ -499,6 +564,11 @@ jobs:
             # 打 stderr 不会泄露 API key。
             echo "--- pi stderr (tail 40) ---"
             tail -n 40 review.stderr || true
+            # stdout 也要打：最典型的失败现场是「pi 退出码 0、报告 0 字节」，
+            # 光看 stderr 只有一行 guard 的加载日志，完全看不出模型到底吐了
+            # 什么。stdout 尾部能直接看到泄漏出来的工具调用标记。
+            echo "--- pi stdout (tail 20) ---"
+            tail -n 20 review.raw.md || true
             echo "--- pi exit code: $code, report bytes: $(wc -c < report.md 2>/dev/null || echo 0) ---"
           fi
           echo "status=$status" >> "$GITHUB_OUTPUT"
