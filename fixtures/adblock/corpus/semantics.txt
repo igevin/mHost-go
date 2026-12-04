@@ -1,0 +1,69 @@
+# 手工挑选的语义语料：每一条都对应源项目 adblock.rs 里的一条契约。
+#
+# 语料只放**合法的小写域名、不带尾点**：这是两边必须一致的范围。
+# Go 引擎对查询名多做了一步规范化（转小写、去尾点），源项目的引擎假定
+# 调用方已经规范化（server 里只 trim_end_matches('.')，不转小写）——
+# 这两处有意的差别由 internal/adblock/engine_test.go 的单元测试锁定，
+# 不放进差分语料。
+#
+# 规则
+zero ads.example.com
+zero example.net
+zero com
+nx tracker.example.com
+nx nx-parent.example.org
+nx both.example.com
+zero both.example.com
+wl good.example.com
+wl wl-parent.example.com
+zero shadowed.example.com
+wl shadowed.example.com
+zero specific.ad.other.com
+nx ad.example.org
+zero specific.ad.example.org
+
+# 精确命中
+query ads.example.com
+query tracker.example.com
+query both.example.com
+# 后缀匹配：子域名命中父级规则
+query a.ads.example.com
+query a.b.c.example.net
+query sub.nx-parent.example.org
+query deep.sub.tracker.example.com
+# 后缀匹配必须按标签边界
+query notads.example.com
+query notexample.net
+query xcom
+query com.evil.example
+# 只写 TLD：拦下所有 *.com
+query anything.com
+query a.b.c.com
+query com
+# 白名单优先：精确与后缀
+query good.example.com
+query api.good.example.com
+query wl-parent.example.com
+query a.b.wl-parent.example.com
+query shadowed.example.com
+query sub.shadowed.example.com
+# 白名单不覆盖兄弟域名
+query ads.example.com
+query other.good.example.com
+# NXDOMAIN 优先于 0.0.0.0：同一个域名
+query both.example.com
+query sub.both.example.com
+# NXDOMAIN 父级盖住更具体的 0.0.0.0 规则
+query specific.ad.example.org
+query a.b.specific.ad.example.org
+# 0.0.0.0 规则在 NXDOMAIN 父级够不到的地方照常生效
+query specific.ad.other.com
+# 每个层级各管各的
+query nx-parent.example.org
+query example.net
+# 完全无关的域名
+query untouched.example.com
+query example.org
+query localhost
+# 根与空
+query .

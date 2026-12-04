@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/igevin/mHost-go/internal/adblock"
 	"github.com/igevin/mHost-go/internal/dnscache"
 	"github.com/igevin/mHost-go/internal/dnsrule"
 )
@@ -36,6 +37,8 @@ type Options struct {
 	MaxConcurrent int
 	// RuleTTL 是规则应答的 TTL。
 	RuleTTL uint32
+	// AdBlock 是广告屏蔽引擎，为空表示不接广告屏蔽。
+	AdBlock *adblock.Engine
 }
 
 // Server 是运行中的 DNS 服务。
@@ -69,6 +72,7 @@ func Start(options Options) (*Server, error) {
 		Timeout:       options.Timeout,
 		MaxConcurrent: options.MaxConcurrent,
 		RuleTTL:       options.RuleTTL,
+		AdBlock:       options.AdBlock,
 	})
 	connection, err := net.ListenUDP("udp", address)
 	if err != nil {
@@ -133,6 +137,11 @@ func (s *Server) UpstreamServers() []string {
 // Engine 返回服务的查询内核，热加载规则用。
 func (s *Server) Engine() *Engine {
 	return s.engine
+}
+
+// SetAdBlock 换掉广告屏蔽引擎（热加载用）。传 nil 表示不接广告屏蔽。
+func (s *Server) SetAdBlock(engine *adblock.Engine) {
+	s.engine.SetAdBlock(engine)
 }
 
 // Close 停止服务。

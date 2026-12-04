@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/igevin/mHost-go/internal/adblock"
 	"github.com/igevin/mHost-go/internal/dnscache"
 	"github.com/igevin/mHost-go/internal/dnsrule"
 )
@@ -43,6 +44,8 @@ type Engine struct {
 	slots    chan struct{}
 	timeout  time.Duration
 	ruleTTL  uint32
+	// adBlock 是广告屏蔽引擎的槽位（原子指针，不参与 mu）。
+	adBlock adBlockHolder
 }
 
 // EngineOptions 是引擎的配置。
@@ -59,6 +62,10 @@ type EngineOptions struct {
 	MaxConcurrent int
 	// RuleTTL 是规则应答的 TTL，0 表示用默认值。
 	RuleTTL uint32
+	// AdBlock 是广告屏蔽引擎，为空表示不接广告屏蔽。
+	//
+	// 启动时就带上，省得服务已经跑起来、规则还没装进去的那段空窗里漏拦。
+	AdBlock *adblock.Engine
 }
 
 // defaultMaxConcurrent 是并发上游查询的默认上限。
@@ -86,7 +93,7 @@ func NewEngine(options EngineOptions) *Engine {
 			MaxEntries:  defaultMaxCacheEntries,
 		})
 	}
-	return &Engine{
+	engine := &Engine{
 		rules:    options.Rules,
 		cache:    cache,
 		upstream: options.Upstream,
@@ -94,6 +101,8 @@ func NewEngine(options EngineOptions) *Engine {
 		timeout:  timeout,
 		ruleTTL:  ruleTTL,
 	}
+	engine.SetAdBlock(options.AdBlock)
+	return engine
 }
 
 // SetRules 热替换规则集。版本变化说明规则内容变了，缓存里的旧应答
@@ -144,7 +153,13 @@ func (e *Engine) Resolve(ctx context.Context, query []byte) ([]byte, error) {
 		return nil, fmt.Errorf("not a DNS query")
 	}
 
-	key := cacheKey(parsed)
+	// 广告屏蔽排在最前面 —— 也在缓存之前：开了就立刻生效（见 adblock.go）。
+	if answer, ok, err := e.answerFromAdBlock(parsed); ok {
+		if err != nil {
+			return nil, err
+		}
+		return answer, nil
+	}
 
 	// 规则优先于缓存：规则随时可能被改，缓存里的旧应答不能压在规则上面。
 	if answer, ok, err := e.answerFromRules(parsed); ok {
@@ -154,6 +169,7 @@ func (e *Engine) Resolve(ctx context.Context, query []byte) ([]byte, error) {
 		return answer, nil
 	}
 
+	key := cacheKey(parsed)
 	if cached, remaining, ok := e.cache.GetWithTTL(key); ok {
 		// 回包时把 TTL 改成剩余时间：缓存里的 TTL 是上游给的值，
 		// 原样回给客户端等于让客户端再多缓存一个完整周期。
