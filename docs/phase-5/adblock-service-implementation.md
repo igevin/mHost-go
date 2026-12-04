@@ -62,7 +62,32 @@
 
 删除来源时连缓存一起删（删不掉会报错，不静默）。
 
+### 刷新与配置变更的竞态（AI Review 第一轮）
+
+`refreshMu` 只串行化「刷新」，而改来源、删来源只拿状态锁 —— 一次正在抓取
+的刷新能和它们交错：
+
+- 刷新在抓 A → 用户把来源改成 B（`UpdateSource` 删掉旧缓存）→ 刷新随后把
+  **A 的规则写进缓存**并把「抓取成功」写回 B 的记录：用户以为换到了新
+  列表，拦的还是旧列表；
+- 刷新期间来源被删 → 抓取线程仍然写缓存，留下没人清理的孤儿文件。
+
+修法不是让配置变更也去抢 `refreshMu`（那会让界面在一次 30 秒的抓取期间
+卡住），而是**写回之前核对来源还是不是发起时那一个**：
+
+- 地址或格式变了：删掉刚写进去的缓存、把原因记进 `last_error`、返回错误；
+- 来源被删了：删掉缓存，返回错误。
+
+抓取结果被丢弃时**不写回**「抓取成功」那几栏 —— 界面不能显示「刚刚抓取
+成功」而引擎里是旧列表的规则。
+
 ## 自动刷新
+
+间隔有上限：`maxAutoRefreshHours = 8760`（一年）。没有上限的话，足够大
+的小时数会让 `time.Duration` 溢出成负值，`time.NewTimer(负值)` 立刻触发
+—— 自动刷新变成不停抓取的忙循环（源项目里这个字段是 `u32`，手工编辑或
+旧文件都可能带来这种值）。`SetAutoRefresh` 拒绝超限值；读进来的超限值报
+一条 `refresh_interval_too_large` warning，等待时长按上限夹住。
 
 `StartAutoRefresh(ctx)` 起一个后台循环，每轮重新读设置：
 
@@ -125,6 +150,12 @@
 | `Start` 不把引擎交给 server | 两条运行时测试失败 |
 | `Start` 忽略启动前换入的引擎 | `TestRuntimeSetAdBlockBeforeStartIsUsedByStart` 失败 |
 | `SetAdBlock` 不通知运行中的 server | `TestRuntimeSetAdBlockSwapsTheEngineWhileRunning` 失败 |
+| 换地址后仍然写回抓取结果 | `TestRefreshDiscardsRulesWhenTheSourceChangedDuringTheFetch` 失败 |
+| 来源被删后不清孤儿缓存 | `TestRefreshDiscardsRulesWhenTheSourceWasRemovedDuringTheFetch` 失败 |
+| 间隔不夹上限（忙循环） | `TestAutoRefreshIntervalIsBounded` 失败 |
+| `SetAutoRefresh` 不设上限 | `TestAutoRefreshIntervalIsBounded` 失败 |
+| 读进来的超大间隔不报 | `TestAutoRefreshIntervalIsBounded` 失败 |
+| 导入不搬 `adblock-cache/` | `TestImportEntriesCarryTheAdBlockCache` 失败 |
 
 「`Close` 不取消自动刷新」这一条**测不出来**：`closed` 门禁已经让抓取直接
 报错，循环还在转但不会再发请求。行为上是对的（两道停止互为兜底），只是
@@ -139,6 +170,13 @@
 2. `TestAutoRefreshTicksAndStops` 原来等「服务器被访问过」就断言规则数，
    而命中计数在处理请求的第一行就加了 —— 偶发失败。改成等规则真的装进
    引擎。
+
+### 导入要连缓存一起搬（AI Review 第一轮）
+
+`internal/storage` 的 `ImportEntries` 原来只搬 `adblock.json`。只搬状态文件
+的话，从源项目导入之后来源都在、开关是开的，却一条规则都不拦，只能等
+用户逐个刷新（或 24 小时后的自动刷新）。现在 `adblock-cache/` 与
+`adblock.json` 成对搬运（`TestImportEntriesCarryTheAdBlockCache`）。
 
 ## 还没做的（PR-B / PR-C）
 

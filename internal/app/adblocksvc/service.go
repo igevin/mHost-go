@@ -34,6 +34,13 @@ import (
 // ErrSourceNotFound 表示来源不存在（被删了，或者 id 写错了）。
 var ErrSourceNotFound = errors.New("ad block source not found")
 
+// maxAutoRefreshHours 是自动刷新间隔的上限（一年）。
+//
+// 没有上限的话，足够大的小时数会让 time.Duration 溢出成负值，
+// time.NewTimer(负值) 立刻触发 —— 自动刷新变成不停抓取的忙循环。源项目
+// 里这个字段是 u32，手工编辑或旧文件都可能带来这种值。
+const maxAutoRefreshHours = 8760
+
 // defaultAutoRefreshIdle 是自动刷新被关掉时的复查间隔。
 //
 // 关掉的时候不该每毫秒轮询，但用户随时可能再打开：隔一会儿看一眼就够
@@ -148,6 +155,17 @@ func New(dataDir string, options ...Option) (*Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load the ad block state: %w", err)
 	}
+	if state.RefreshIntervalHours > maxAutoRefreshHours {
+		loadIssues = append(loadIssues, adblock.Issue{
+			Code:     "refresh_interval_too_large",
+			Severity: adblock.SeverityWarning,
+			Message: fmt.Sprintf(
+				"the automatic refresh interval is %d hours, which is longer than a year; it is treated as %d hours",
+				state.RefreshIntervalHours, maxAutoRefreshHours,
+			),
+			Detail: "set the interval on the Ad Blocking page",
+		})
+	}
 	service.state = state
 	service.loadIssues = append(loadIssues, issues...)
 	service.syncIssues = service.engine.Sync(service.store, state)
@@ -200,6 +218,12 @@ func (s *Service) SetEnabled(enabled bool) error {
 func (s *Service) SetAutoRefresh(enabled bool, intervalHours int) error {
 	if intervalHours < 0 {
 		return fmt.Errorf("the refresh interval cannot be negative, got %d", intervalHours)
+	}
+	if intervalHours > maxAutoRefreshHours {
+		return fmt.Errorf(
+			"the refresh interval cannot be longer than %d hours (a year), got %d",
+			maxAutoRefreshHours, intervalHours,
+		)
 	}
 	return s.commit(func(state *adblock.State) error {
 		state.AutoRefreshEnabled = enabled
@@ -355,12 +379,43 @@ func (s *Service) Refresh(ctx context.Context, sourceID string) error {
 	working := cloneState(s.state)
 	s.mu.Unlock()
 
+	// 发起时这个来源长什么样：写回之前要核对它有没有被改过或删掉。
+	var startedWith adblock.Source
+	if source := working.FindSource(sourceID); source != nil {
+		startedWith = *source
+	}
+
 	refreshErr := s.refresher.Refresh(ctx, &working, sourceID)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if indexOfSource(&s.state, sourceID) < 0 {
+	index := indexOfSource(&s.state, sourceID)
+	if index < 0 {
+		// 抓取期间来源被删了：刚写进去的缓存没人清理，会留下孤儿文件。
+		// 删掉它，并当作失败处理。
+		if err := s.store.DeleteCache(sourceID); err != nil {
+			return fmt.Errorf("%w: it was removed while it was being refreshed (and its cache could not be deleted: %v)", ErrSourceNotFound, err)
+		}
+		s.syncIssues = s.engine.Sync(s.store, s.state)
 		return fmt.Errorf("%w: it was removed while it was being refreshed", ErrSourceNotFound)
+	}
+	if current := s.state.Sources[index]; current.URL != startedWith.URL || current.Format != startedWith.Format {
+		// 抓取期间用户换了地址或格式：抓到的规则属于旧来源，不能冒充新
+		// 来源的规则生效 —— 否则用户以为换到了新列表，拦的还是旧列表，
+		// 而界面上显示「刚刚抓取成功」。
+		if err := s.store.DeleteCache(sourceID); err != nil {
+			return fmt.Errorf("the source was changed while it was being refreshed, and the fetched rules could not be discarded: %w", err)
+		}
+		message := "the source was changed while it was being refreshed; the fetched rules were discarded"
+		failedAt := s.now().UTC()
+		next := cloneState(s.state)
+		next.Sources[index].LastError = &message
+		next.Sources[index].LastRefreshFailedAt = &failedAt
+		if err := s.store.Save(next); err == nil {
+			s.state = next
+		}
+		s.syncIssues = s.engine.Sync(s.store, s.state)
+		return errors.New(message)
 	}
 	next := cloneState(s.state)
 	fetched := working.FindSource(sourceID)
@@ -449,7 +504,7 @@ func (s *Service) autoRefreshLoop(ctx context.Context) {
 
 		wait := s.idle
 		if enabled && hours > 0 {
-			wait = s.tick(hours)
+			wait = s.tick(clampAutoRefreshHours(hours))
 		}
 		timer := time.NewTimer(wait)
 		select {
@@ -520,6 +575,18 @@ func normalizeSourceInput(input SourceInput) (SourceInput, error) {
 		)
 	}
 	return normalized, nil
+}
+
+// clampAutoRefreshHours 把小时数夹进 [1, maxAutoRefreshHours]：下界防住
+// 「0 小时 = 不停抓取」，上界防住 time.Duration 溢出。
+func clampAutoRefreshHours(hours int) int {
+	if hours < 1 {
+		return 1
+	}
+	if hours > maxAutoRefreshHours {
+		return maxAutoRefreshHours
+	}
+	return hours
 }
 
 func indexOfSource(state *adblock.State, sourceID string) int {

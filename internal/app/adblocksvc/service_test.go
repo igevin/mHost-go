@@ -537,6 +537,142 @@ func TestRefreshKeepsConcurrentConfigChanges(t *testing.T) {
 	}
 }
 
+// TestRefreshDiscardsRulesWhenTheSourceChangedDuringTheFetch 抓取期间用户把
+// 来源换成了另一个地址：抓到的规则属于旧地址，不能冒充新来源的规则生效
+// （AI Review：否则用户以为换到了新列表，拦的还是旧列表，而界面显示「刚
+// 抓取成功」）。
+func TestRefreshDiscardsRulesWhenTheSourceChangedDuringTheFetch(t *testing.T) {
+	url, started, release := blockingServer(t)
+	service := newService(t)
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	source := addSourceFor(t, service, url)
+
+	done := make(chan error, 1)
+	go func() { done <- service.Refresh(context.Background(), source.ID) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		release()
+		t.Fatal("the refresh never reached the server")
+	}
+	if err := service.UpdateSource(source.ID, SourceInput{
+		Name: "list", URL: url + "-other",
+		Response: adblock.ResponseZeroAddress, Format: adblock.FormatHosts,
+	}); err != nil {
+		release()
+		t.Fatalf("update: %v", err)
+	}
+	release()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("the refresh must report that its rules were discarded")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the refresh did not finish after the server responded")
+	}
+
+	if action := service.Engine().Check("ads.example.com"); action != adblock.ActionNone {
+		t.Fatalf("action = %v, want the stale rules discarded", action)
+	}
+	cache := filepath.Join(service.Directory(), "adblock-cache", source.ID+".txt")
+	if _, err := os.Stat(cache); !os.IsNotExist(err) {
+		t.Fatalf("the cache written for the old URL survived: %v", err)
+	}
+	after := service.State().Sources[0]
+	if after.RuleCount != 0 || after.LastFetchedAt != nil {
+		t.Fatalf("source = %+v, want no record of a successful fetch", after)
+	}
+	if after.LastError == nil || !strings.Contains(*after.LastError, "changed") {
+		t.Fatalf("source = %+v, want the reason recorded", after)
+	}
+}
+
+// TestRefreshDiscardsRulesWhenTheSourceWasRemovedDuringTheFetch 抓取期间来源
+// 被删掉：写进去的缓存没人清理，会留下永远占着磁盘的孤儿文件。
+func TestRefreshDiscardsRulesWhenTheSourceWasRemovedDuringTheFetch(t *testing.T) {
+	url, started, release := blockingServer(t)
+	service := newService(t)
+	source := addSourceFor(t, service, url)
+
+	done := make(chan error, 1)
+	go func() { done <- service.Refresh(context.Background(), source.ID) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		release()
+		t.Fatal("the refresh never reached the server")
+	}
+	if err := service.RemoveSource(source.ID); err != nil {
+		release()
+		t.Fatalf("remove: %v", err)
+	}
+	release()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("the refresh must report that the source is gone")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the refresh did not finish after the server responded")
+	}
+
+	cache := filepath.Join(service.Directory(), "adblock-cache", source.ID+".txt")
+	if _, err := os.Stat(cache); !os.IsNotExist(err) {
+		t.Fatalf("an orphan cache file was left behind: %v", err)
+	}
+	if len(service.State().Sources) != 0 {
+		t.Fatalf("sources = %+v", service.State().Sources)
+	}
+}
+
+// TestAutoRefreshIntervalIsBounded 间隔没有上限的话，足够大的小时数会让
+// time.Duration 溢出成负值 —— time.NewTimer(负值) 立刻触发，自动刷新变成
+// 不停抓取的忙循环（AI Review）。
+func TestAutoRefreshIntervalIsBounded(t *testing.T) {
+	if err := newService(t).SetAutoRefresh(true, maxAutoRefreshHours+1); err == nil {
+		t.Fatal("an interval beyond the maximum must be rejected")
+	}
+
+	var body atomic.Value
+	body.Store("0.0.0.0 ads.example.com\n")
+	server, hits := blocklistServer(t, &body)
+	// 磁盘上的间隔是手工写进去的天文数字：读进来之后自动刷新必须被夹住，
+	// 不能变成忙循环。
+	dir := t.TempDir()
+	document := `{
+  "enabled": true,
+  "sources": [],
+  "whitelist": [],
+  "auto_refresh_enabled": true,
+  "refresh_interval_hours": 8000000
+}`
+	if err := os.WriteFile(statePath(dir), []byte(document), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	// 不注入 tick：默认换算是 hours * time.Hour，8,000,000 小时会溢出成
+	// 负值 —— 那正是要防的忙循环。
+	service, err := New(dir)
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	t.Cleanup(service.Close)
+	if issue := findIssue(service.Issues(), "refresh_interval_too_large"); issue == nil {
+		t.Fatalf("issues = %+v, want the oversized interval reported", service.Issues())
+	}
+	addSourceFor(t, service, server.URL+"/hosts")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	service.StartAutoRefresh(ctx)
+	time.Sleep(200 * time.Millisecond)
+	if hits.Load() != 0 {
+		t.Fatalf("hits = %d, want no fetch: the interval must stay clamped", hits.Load())
+	}
+}
+
 func TestRefreshAllSkipsDisabledSources(t *testing.T) {
 	var body atomic.Value
 	body.Store("0.0.0.0 ads.example.com\n")

@@ -510,9 +510,6 @@ func (r *Runtime) Rules() *dnsrule.RuleSet {
 	return r.rules
 }
 
-// SetRules 换掉规则集（热加载用）。
-//
-// 规则版本变了，引擎会把缓存整块作废 —— 规则优先于缓存。
 // SetAdBlock 换掉广告屏蔽引擎（热加载用）。传 nil 表示不接广告屏蔽。
 //
 // 运行中：立刻换到本地 DNS server 上。还没开：留给下一次 Start。
@@ -526,6 +523,9 @@ func (r *Runtime) SetAdBlock(engine *adblock.Engine) {
 	}
 }
 
+// SetRules 换掉规则集（热加载用）。
+//
+// 规则版本变了，引擎会把缓存整块作废 —— 规则优先于缓存。
 func (r *Runtime) SetRules(rules *dnsrule.RuleSet) {
 	r.mu.Lock()
 	previous := r.rules
