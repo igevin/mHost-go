@@ -64,10 +64,13 @@ func (s *Store) StatePath() string {
 //   - 文件读不出来（权限等）：返回错误。调用方要能看到「配置读不了」，
 //     而不是拿到一份默认状态然后把用户的配置覆盖掉。
 //
-// 读进来的状态还会被检查一遍：非 UUID 的来源 id、不认识的枚举值、负数、
-// 空 URL 都会作为问题报出来（条目本身原样保留 —— 读的时候不该丢用户
-// 配置）。白名单的非法条目**不在这里报**，由 CompileRules / Sync 报（它
-// 才是决定引擎行为的那一次），避免界面显示重复的警告。
+// 读进来的状态还会被检查一遍：**结构性问题**（非 UUID 的来源 id、不认识
+// 的枚举值、负数）作为问题报出来，条目本身原样保留 —— 读的时候不该丢用户
+// 配置。
+//
+// 「加载规则时才发现」的问题（来源没有缓存、缓存里没有规则、白名单条目
+// 非法、来源没有 URL）**不在这里报**，由 CompileRules / Sync 报：它才是
+// 决定引擎行为的那一次，两边都报会让界面显示重复的警告。
 func (s *Store) Load() (State, []Issue, error) {
 	data, err := os.ReadFile(s.StatePath())
 	if err != nil {
@@ -166,14 +169,8 @@ func normalizeLoadedState(state *State) []Issue {
 			})
 			source.RuleCount = 0
 		}
-		if strings.TrimSpace(source.URL) == "" {
-			issues = append(issues, Issue{
-				Code:     "source_without_url",
-				Severity: SeverityWarning,
-				Message:  fmt.Sprintf("source %q has no URL; it can never be fetched and blocks nothing", source.Name),
-				Detail:   "edit the source and give it a blocklist URL, or remove it",
-			})
-		}
+		// 空 URL 不在这里报：它影响的是「加载规则」，由 CompileRules / Sync
+		// 报（与白名单同一口径，避免界面显示重复的警告）。
 		if !isUUID(source.ID) {
 			issues = append(issues, Issue{
 				Code:     "invalid_source_id",

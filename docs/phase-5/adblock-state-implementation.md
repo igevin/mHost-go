@@ -183,7 +183,7 @@ RFC 1123 校验（字符集、标签结构、标签 ≤ 63、整体 ≤ 253、�
   损坏处理」的判定不一致；
 - 负数的 `refresh_interval_hours` / `rule_count` 被接受（源项目是 u32 /
   usize，负数是解析错误）；现在夹到 0 并报 warning；
-- 来源 URL 为空在加载时不报，只有刷新时才失败；
+- 来源 URL 为空只有刷新时才失败；现在由 `CompileRules` / `Sync` 报；
 - 白名单非法条目在 `Load` 与 `CompileRules` 各报一次；现在只由
   `CompileRules` / `Sync` 报（它才是决定引擎行为的那一次）；
 - 原子写的临时文件在崩溃后没人清：新增 `Store.SweepTemporaries`，**待 #109
@@ -191,6 +191,20 @@ RFC 1123 校验（字符集、标签结构、标签 ≤ 63、整体 ≤ 253、�
   （`.adblock.json.tmp-*` 与 `.<来源 id>.txt.tmp-*`）；
 - `Refresher` / `CompileRules` 的并发约定写进注释：**不加锁，调用方负责
   串行化对同一个 State 的读写**。
+
+### 告警的口径（AI Review 第二轮收口）
+
+一个来源的问题只报一次。分工：
+
+| 归谁报 | 问题 |
+| --- | --- |
+| `Store.Load`（结构性问题） | 文件损坏、非 UUID 的来源 id、不认识的枚举值、负数 |
+| `CompileRules` / `Sync`（加载规则时才发现） | 来源没有缓存、缓存里没有规则、缓存有坏行、来源没有 URL、白名单条目非法 |
+
+`CompileRules` 对结构性问题**只管行为**（非 UUID 的 id 跳过不读缓存、
+不认识的应答类型按「继续拦」兜底），不再重复报 —— 两边都报会让界面对
+同一个来源显示两条一样的警告。`TestLoadAndCompileRulesDoNotDuplicateIssues`
+按「问题码 + 消息」判重，并确认每个问题都有人报（去重不能变成漏报）。
 
 ## 测试
 

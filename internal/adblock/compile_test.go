@@ -130,9 +130,10 @@ func TestCompileRulesReportsASourceWithoutCache(t *testing.T) {
 	}
 }
 
-// TestCompileRulesRejectsAnInvalidSourceID 非 UUID 的来源 id：报出来，
-// 不读它的缓存（#117 的教训：拼路径之前必须是 UUID）。
-func TestCompileRulesRejectsAnInvalidSourceID(t *testing.T) {
+// TestCompileRulesSkipsAnInvalidSourceID 非 UUID 的来源 id：不读它的缓存
+// （#117 的教训：拼路径之前必须是 UUID）。**不报** —— 结构性问题由 Load 报，
+// 两边都报会让界面显示两条一样的警告。
+func TestCompileRulesSkipsAnInvalidSourceID(t *testing.T) {
 	store := NewStore(t.TempDir())
 	state := stateWithSources(t, Source{
 		ID:       "../../etc/passwd",
@@ -144,13 +145,13 @@ func TestCompileRulesRejectsAnInvalidSourceID(t *testing.T) {
 	if len(rules.ZeroAddress) != 0 {
 		t.Fatalf("rules = %+v", rules)
 	}
-	if len(issues) != 1 || issues[0].Code != "invalid_source_id" || issues[0].Severity != SeverityError {
-		t.Fatalf("issues = %+v", issues)
+	if len(issues) != 0 {
+		t.Fatalf("issues = %+v, want none: Load reports structural problems", issues)
 	}
 }
 
-// TestCompileRulesFallsBackToBlockingForAnUnknownResponse 不认识的应答
-// 类型：报出来，并按「继续拦」兜底（zero_address）。
+// TestCompileRulesFallsBackToBlockingForAnUnknownResponse 不认识的应答类型：
+// 按「继续拦」兜底（zero_address），**不报**（Load 报）。
 func TestCompileRulesFallsBackToBlockingForAnUnknownResponse(t *testing.T) {
 	store := NewStore(t.TempDir())
 	id := "11111111-1111-4111-8111-111111111111"
@@ -163,7 +164,27 @@ func TestCompileRulesFallsBackToBlockingForAnUnknownResponse(t *testing.T) {
 	if len(rules.ZeroAddress) != 1 {
 		t.Fatalf("rules = %+v, want the fallback to still block", rules)
 	}
-	if len(issues) != 1 || issues[0].Code != "unknown_response" {
+	if len(issues) != 0 {
+		t.Fatalf("issues = %+v, want none: Load reports unknown enums", issues)
+	}
+}
+
+// TestCompileRulesFallsBackWhileDisabled 开关关着时兜底行为一样：不装屏蔽
+// 规则，也不报结构性问题。
+func TestCompileRulesFallsBackWhileDisabled(t *testing.T) {
+	store := NewStore(t.TempDir())
+	id := "11111111-1111-4111-8111-111111111111"
+	if err := store.WriteCache(id, []byte("0.0.0.0 ads.example.com")); err != nil {
+		t.Fatalf("write cache: %v", err)
+	}
+	state := stateWithSources(t, Source{ID: id, Name: "weird", Enabled: true, Response: Response("sinkhole")})
+	state.Enabled = false
+
+	rules, issues := CompileRules(store, state)
+	if len(rules.ZeroAddress) != 0 {
+		t.Fatalf("block rules must stay empty while disabled: %+v", rules)
+	}
+	if len(issues) != 0 {
 		t.Fatalf("issues = %+v", issues)
 	}
 }
@@ -300,26 +321,6 @@ func TestCompileRulesReportsAnEmptyCache(t *testing.T) {
 	}
 }
 
-// TestCompileRulesReportsAnUnknownResponseWhileDisabled 配置的问题不该等到
-// 用户打开开关才显形：关着的时候也要报。
-func TestCompileRulesReportsAnUnknownResponseWhileDisabled(t *testing.T) {
-	store := NewStore(t.TempDir())
-	id := "11111111-1111-4111-8111-111111111111"
-	if err := store.WriteCache(id, []byte("0.0.0.0 ads.example.com")); err != nil {
-		t.Fatalf("write cache: %v", err)
-	}
-	state := stateWithSources(t, Source{ID: id, Name: "weird", Enabled: true, Response: Response("sinkhole")})
-	state.Enabled = false
-
-	rules, issues := CompileRules(store, state)
-	if len(rules.ZeroAddress) != 0 {
-		t.Fatalf("block rules must stay empty while disabled: %+v", rules)
-	}
-	if len(issues) != 1 || issues[0].Code != "unknown_response" {
-		t.Fatalf("issues = %+v", issues)
-	}
-}
-
 // TestCompileRulesWithoutAStore 没有存储目录时报错，而不是空指针崩溃。
 func TestCompileRulesWithoutAStore(t *testing.T) {
 	state := Default()
@@ -350,5 +351,57 @@ func TestCompileRulesReportsASourceWithoutURL(t *testing.T) {
 	}
 	if len(issues) != 1 || issues[0].Code != "source_without_url" {
 		t.Fatalf("issues = %+v", issues)
+	}
+}
+
+// TestLoadAndCompileRulesDoNotDuplicateIssues 同一个问题不会被报两次：
+// 结构性问题归 Load，加载规则时发现的问题归 CompileRules / Sync。界面把
+// 两边的 issues 一起显示时，同一个来源不该出现两条一样的警告。
+func TestLoadAndCompileRulesDoNotDuplicateIssues(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+	document := `{
+  "enabled": true,
+  "sources": [
+    {"source_id": "../../etc/passwd", "name": "bad id", "url": "",
+     "enabled": true, "response": "zero_address", "format": "hosts", "rule_count": 0},
+    {"source_id": "11111111-1111-4111-8111-111111111111", "name": "no cache", "url": "",
+     "enabled": true, "response": "sinkhole", "format": "hosts", "rule_count": -3}
+  ],
+  "whitelist": ["*.wildcard.example.com"],
+  "auto_refresh_enabled": true,
+  "refresh_interval_hours": -5
+}`
+	if err := os.WriteFile(store.StatePath(), []byte(document), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	state, loadIssues, err := store.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	_, compileIssues := CompileRules(store, state)
+
+	// 判重按「问题码 + 消息」：两个来源都缺 URL 是两条**不同**的警告，不是
+	// 重复；同一条警告在 Load 与 CompileRules 各出现一次才算重复。
+	seen := map[string]int{}
+	codes := map[string]int{}
+	for _, issue := range append(append([]Issue{}, loadIssues...), compileIssues...) {
+		seen[issue.Code+"\n"+issue.Message]++
+		codes[issue.Code]++
+	}
+	for key, count := range seen {
+		if count > 1 {
+			t.Fatalf("the same issue was reported %d times: %s\n(load = %+v\ncompile = %+v)", count, key, loadIssues, compileIssues)
+		}
+	}
+	// 每个问题都有人报：不能因为去重而漏报。
+	for _, code := range []string{
+		"invalid_source_id", "unknown_response", "negative_rule_count", "negative_refresh_interval",
+		"source_without_url", "source_without_cache", "invalid_whitelist_entry",
+	} {
+		if codes[code] == 0 {
+			t.Fatalf("nobody reported %q (load = %+v, compile = %+v)", code, loadIssues, compileIssues)
+		}
 	}
 }

@@ -19,16 +19,20 @@ import (
 // 照常编译 —— 白名单是用户配置，不该因为关着就丢。引擎的开关与规则在
 // `Apply` 里一起换，所以「关着」与「没有规则」不会分叉。
 //
-// 需要用户知道的事都作为 Issue 返回，一条都不静默：
+// 需要用户知道的事都作为 Issue 返回，一条都不静默。
 //
-//   - 来源 id 不是 UUID（error）：它的缓存路径拼不出来；
+// **只报「加载规则时才发现」的问题**；结构性问题（来源 id 不是 UUID、枚举
+// 不认识、负数、文件损坏）由 `Store.Load` 报。两边都报会让界面对同一个
+// 来源显示两条一样的警告 —— 白名单的非法条目也是这个口径。
+//
 //   - 来源没有缓存（warning）：从没抓过，或者缓存被删了 —— 这个来源现在
 //     一条规则都没有；
 //   - 缓存里一条规则都没有（warning）：刷新不会写出这样的缓存，多半是
 //     被手工清空或被别的程序改写；
 //   - 缓存里有解析不了的行（warning）：缓存本该是规范化文本，出现坏行说明
 //     有人手工改过它；
-//   - 来源的应答类型不认识（error）：按「继续拦」兜底成 zero_address；
+//   - 缓存里一条规则都没有（warning）：刷新不会写出这样的缓存；
+//   - 来源没有 URL（warning）：它永远抓不到东西（已有的缓存规则照常加载）；
 //   - 白名单条目非法（warning）：其余条目照常生效。
 func CompileRules(store *Store, state State) (Rules, []Issue) {
 	if store == nil {
@@ -54,15 +58,9 @@ func CompileRules(store *Store, state State) (Rules, []Issue) {
 			})
 		}
 		if !isUUID(source.ID) {
-			issues = append(issues, Issue{
-				Code:     "invalid_source_id",
-				Severity: SeverityError,
-				Message: fmt.Sprintf(
-					"source %q has an id that is not a UUID (%q); its rules are not loaded",
-					source.Name, source.ID,
-				),
-				Detail: "remove and re-add the source on the Ad Blocking page",
-			})
+			// 结构性问题由 Load 报（`invalid_source_id`）。这里只管行为：不读
+			// 它的缓存 —— id 拼不出路径（#117）。不重复报，是为了让界面不会对
+			// 同一个来源显示两条一样的警告。
 			continue
 		}
 		cache, ok, err := store.ReadCache(source.ID)
@@ -111,19 +109,10 @@ func CompileRules(store *Store, state State) (Rules, []Issue) {
 			})
 		}
 
-		// 应答类型不认识：报出来并按「继续拦」兜底。开关关着时也要报 ——
-		// 配置的问题不该等到用户打开开关才显形。
+		// 应答类型不认识：按「继续拦」兜底。Load 会把它报出来并改成
+		// zero_address；这里再兜一次，是为了让直接传进来的状态也不会漏拦。
 		response := source.Response
 		if response != ResponseZeroAddress && response != ResponseNXDomain {
-			issues = append(issues, Issue{
-				Code:     "unknown_response",
-				Severity: SeverityError,
-				Message: fmt.Sprintf(
-					"source %q uses an unknown response %q; its rules are loaded as %q",
-					source.Name, source.Response, ResponseZeroAddress,
-				),
-				Detail: "the file was probably written by a newer version of the app",
-			})
 			response = ResponseZeroAddress
 		}
 

@@ -761,9 +761,10 @@ func TestLoadReportsNegativeNumbers(t *testing.T) {
 	}
 }
 
-// TestLoadReportsASourceWithoutAURL URL 为空的来源永远抓不到东西：加载时
-// 就要报出来，不能等到用户点刷新才失败。
-func TestLoadReportsASourceWithoutAURL(t *testing.T) {
+// TestLoadDoesNotReportASourceWithoutAURL URL 为空的来源：Load **不报** ——
+// 它影响的是「加载规则」，由 CompileRules / Sync 报（与白名单同一口径，
+// 避免界面显示重复的警告）。
+func TestLoadDoesNotReportASourceWithoutAURL(t *testing.T) {
 	store := NewStore(t.TempDir())
 	document := `{
   "enabled": true,
@@ -778,12 +779,15 @@ func TestLoadReportsASourceWithoutAURL(t *testing.T) {
 	if err := os.WriteFile(store.StatePath(), []byte(document), 0o600); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	_, issues, err := store.Load()
+	state, issues, err := store.Load()
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if len(issues) != 1 || issues[0].Code != "source_without_url" || issues[0].Severity != SeverityWarning {
-		t.Fatalf("issues = %+v, want one source_without_url warning", issues)
+	if len(issues) != 0 {
+		t.Fatalf("issues = %+v, want none: CompileRules reports it", issues)
+	}
+	if len(state.Sources) != 1 || state.Sources[0].URL != "" {
+		t.Fatalf("sources = %+v, want the entry kept as written", state.Sources)
 	}
 }
 
