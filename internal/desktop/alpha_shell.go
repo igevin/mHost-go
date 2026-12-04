@@ -37,6 +37,11 @@ type AlphaModel struct {
 	Async    func(func()) // worker 侧执行（默认 goroutine）
 	Dispatch func(func()) // 主线程合并（App 注入 window.Update）
 
+	// AdBlock 是广告屏蔽页面（#109），DNS 模式的二级入口。
+	AdBlock *AdBlockModel
+	// adBlockLoaded 避免每帧都从服务读一遍快照。
+	adBlockLoaded bool
+
 	SelectedNav int
 	Boot        *alphaboot.Result
 	dnsLoaded   bool
@@ -112,6 +117,15 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 		Boot:     boot,
 		Async:    func(fn func()) { go fn() },
 		Dispatch: func(fn func()) { fn() },
+	}
+	// 广告屏蔽：服务起不来时也要有页面，页面上说明原因 —— 入口藏起来
+	// 用户就找不到开关，也不知道为什么。
+	model.AdBlock = NewAdBlockModel(boot.AdBlock)
+	model.AdBlock.DNSRunning = func() bool {
+		return model.DNS != nil && model.DNS.Runtime != nil && model.DNS.Runtime.Running()
+	}
+	if boot.AdBlock == nil {
+		model.AdBlock.UnavailableReason = adBlockUnavailableReason(boot.Issues)
 	}
 	if boot.DNS != nil {
 		dns := NewDNSWorkbenchModel(boot.DNS)
@@ -395,7 +409,7 @@ func (m *AlphaModel) dnsLight() lightState {
 // 二级入口）。
 func (m *AlphaModel) selectedMode() int {
 	switch m.SelectedNav {
-	case navDNS:
+	case navDNS, navAdBlock:
 		return navDNS
 	case navHosts, navHistory, navSystemHosts:
 		return navHosts
@@ -423,6 +437,10 @@ func modeSecondaryEntries(mode int) []secondaryEntry {
 		return []secondaryEntry{
 			{index: navHistory, label: "History"},
 			{index: navSystemHosts, label: "System Hosts"},
+		}
+	case navDNS:
+		return []secondaryEntry{
+			{index: navAdBlock, label: "Ad Blocking"},
 		}
 	default:
 		return nil
@@ -512,6 +530,8 @@ func (m *AlphaModel) View(c *ui.Context) {
 		switch m.SelectedNav {
 		case navDNS:
 			m.dnsView(c)
+		case navAdBlock:
+			m.adBlockView(c)
 		case navHistory:
 			m.historyView(c)
 		case navSystemHosts:
@@ -536,6 +556,29 @@ func (m *AlphaModel) View(c *ui.Context) {
 
 // dnsView 渲染 DNS 模式的 Profile 页。首次进入时才加载列表：DNS 页
 // 不是默认页，没必要在启动时多读一遍磁盘。
+// adBlockUnavailableReason 从启动 issue 里找出广告屏蔽不可用的原因。
+func adBlockUnavailableReason(issues []app.StorageIssue) string {
+	for _, issue := range issues {
+		if issue.Code == "adblock_unavailable" {
+			return issue.Detail
+		}
+	}
+	return ""
+}
+
+// adBlockView 是广告屏蔽页面（DNS 模式的二级入口）。
+func (m *AlphaModel) adBlockView(c *ui.Context) {
+	if m.AdBlock == nil {
+		m.comingSoonView(c, "Ad Blocking")
+		return
+	}
+	if !m.adBlockLoaded {
+		m.adBlockLoaded = true
+		m.AdBlock.Load()
+	}
+	m.AdBlock.View(c)
+}
+
 func (m *AlphaModel) dnsView(c *ui.Context) {
 	if m.DNS == nil {
 		m.comingSoonView(c, "DNS")
@@ -637,13 +680,17 @@ func (m *AlphaModel) shellNotifications() []Notification {
 		items = append(items, *notice)
 	}
 	switch m.SelectedNav {
-	case 0:
+	case navHosts:
 		if m.Hosts != nil {
 			items = append(items, m.Hosts.Notifications()...)
 		}
-	case 1:
+	case navDNS:
 		if m.DNS != nil {
 			items = append(items, m.DNS.Notifications()...)
+		}
+	case navAdBlock:
+		if m.AdBlock != nil {
+			items = append(items, m.AdBlock.Notifications()...)
 		}
 	}
 	return items

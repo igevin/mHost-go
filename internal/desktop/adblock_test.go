@@ -1,0 +1,524 @@
+package desktop
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/igevin/mHost-go/internal/adblock"
+	app "github.com/igevin/mHost-go/internal/app"
+	"github.com/igevin/mHost-go/internal/app/adblocksvc"
+	"github.com/igevin/mHost-go/internal/app/alphaboot"
+)
+
+// 广告屏蔽页面（#109 PR-B）。
+//
+// 这一层只做两件事：把服务的状态翻译成用户能懂的话，以及把用户的操作
+// 交给服务。规则、缓存、抓取都在服务里，页面不碰。
+
+// newAdBlockModel 用临时目录里的真实服务建一个页面模型。
+func newAdBlockModel(t *testing.T, dnsRunning bool) (*AdBlockModel, *adblocksvc.Service) {
+	t.Helper()
+	service, err := adblocksvc.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	t.Cleanup(service.Close)
+	model := NewAdBlockModel(service)
+	model.DNSRunning = func() bool { return dnsRunning }
+	// 测试里同步跑：异步只会让断言变得不确定。
+	model.Async = func(fn func()) { fn() }
+	model.Dispatch = func(fn func()) { fn() }
+	model.Load()
+	return model, service
+}
+
+func TestAdBlockModelStartsFromTheServiceState(t *testing.T) {
+	model, _ := newAdBlockModel(t, true)
+	if model.State.Enabled || len(model.State.Sources) != 0 {
+		t.Fatalf("state = %+v", model.State)
+	}
+	if model.Rules.Enabled || model.Stats.HitsZeroAddress != 0 {
+		t.Fatalf("rules = %+v stats = %+v", model.Rules, model.Stats)
+	}
+	if model.NewResponse != adblock.ResponseZeroAddress || model.NewFormat != adblock.FormatHosts {
+		t.Fatalf("defaults = %q / %q", model.NewResponse, model.NewFormat)
+	}
+}
+
+func TestAdBlockModelToggleAndAutoRefresh(t *testing.T) {
+	model, service := newAdBlockModel(t, true)
+
+	model.SetEnabled(true)
+	if model.Problem != nil {
+		t.Fatalf("problem = %+v", model.Problem)
+	}
+	if !model.State.Enabled || !model.Rules.Enabled || !service.State().Enabled {
+		t.Fatalf("state = %+v rules = %+v", model.State, model.Rules)
+	}
+
+	model.SetAutoRefresh(false, 6)
+	if model.State.AutoRefreshEnabled || model.State.RefreshIntervalHours != 6 {
+		t.Fatalf("state = %+v", model.State)
+	}
+	// 超限的间隔要被拒绝，并且让用户看见原因。
+	model.SetAutoRefresh(true, 100000)
+	if model.Problem == nil {
+		t.Fatal("an interval beyond the limit must be reported")
+	}
+	if model.State.AutoRefreshEnabled || model.State.RefreshIntervalHours != 6 {
+		t.Fatalf("state = %+v, want it unchanged after a rejected change", model.State)
+	}
+}
+
+func TestAdBlockModelAddsAndValidatesSources(t *testing.T) {
+	model, service := newAdBlockModel(t, true)
+
+	model.NewName = "  Easy List "
+	model.NewURL = " https://example.com/hosts "
+	model.NewResponse = adblock.ResponseNXDomain
+	model.NewFormat = adblock.FormatDomains
+	model.AddSource()
+
+	if model.Problem != nil {
+		t.Fatalf("problem = %+v", model.Problem)
+	}
+	if len(model.State.Sources) != 1 {
+		t.Fatalf("sources = %+v", model.State.Sources)
+	}
+	source := model.State.Sources[0]
+	if source.Name != "Easy List" || source.URL != "https://example.com/hosts" {
+		t.Fatalf("source = %+v", source)
+	}
+	if source.Response != adblock.ResponseNXDomain || source.Format != adblock.FormatDomains {
+		t.Fatalf("source = %+v", source)
+	}
+	// 提交成功后表单清空：连点两次不会加出两个一样的来源。
+	if model.NewName != "" || model.NewURL != "" {
+		t.Fatalf("form = %q / %q, want it cleared", model.NewName, model.NewURL)
+	}
+
+	model.NewName = "broken"
+	model.NewURL = "ftp://example.com/hosts"
+	model.AddSource()
+	if model.Problem == nil || !strings.Contains(strings.ToLower(model.Problem.Message), "url") {
+		t.Fatalf("problem = %+v, want it to mention the url", model.Problem)
+	}
+	if len(service.State().Sources) != 1 {
+		t.Fatalf("sources = %+v, want the rejected source not added", service.State().Sources)
+	}
+	// 失败时表单留着：用户改一个字符就能重试。
+	if model.NewURL != "ftp://example.com/hosts" {
+		t.Fatalf("form url = %q, want it kept", model.NewURL)
+	}
+}
+
+func TestAdBlockModelTogglesAndRemovesSources(t *testing.T) {
+	model, _ := newAdBlockModel(t, true)
+	model.NewName = "list"
+	model.NewURL = "https://example.com/hosts"
+	model.AddSource()
+	id := model.State.Sources[0].ID
+
+	model.SetSourceEnabled(id, false)
+	if model.State.Sources[0].Enabled {
+		t.Fatalf("source = %+v, want disabled", model.State.Sources[0])
+	}
+	model.RemoveSource(id)
+	if len(model.State.Sources) != 0 {
+		t.Fatalf("sources = %+v", model.State.Sources)
+	}
+	if model.Problem != nil {
+		t.Fatalf("problem = %+v", model.Problem)
+	}
+
+	// 不存在的来源：报错而不是静默。
+	model.RemoveSource("11111111-1111-4111-8111-111111111111")
+	if model.Problem == nil {
+		t.Fatal("removing an unknown source must be reported")
+	}
+}
+
+func TestAdBlockModelWhitelist(t *testing.T) {
+	model, _ := newAdBlockModel(t, true)
+
+	model.WhitelistInput = "  Example.COM. "
+	model.AddWhitelist()
+	if model.Problem != nil {
+		t.Fatalf("problem = %+v", model.Problem)
+	}
+	if got := model.State.Whitelist; len(got) != 1 || got[0] != "example.com" {
+		t.Fatalf("whitelist = %+v", got)
+	}
+	if model.WhitelistInput != "" {
+		t.Fatalf("input = %q, want it cleared", model.WhitelistInput)
+	}
+
+	model.WhitelistInput = "*.example.com"
+	model.AddWhitelist()
+	if model.Problem == nil || !strings.Contains(model.Problem.Message, "wildcard") {
+		t.Fatalf("problem = %+v, want the wildcard explained", model.Problem)
+	}
+	if len(model.State.Whitelist) != 1 {
+		t.Fatalf("whitelist = %+v", model.State.Whitelist)
+	}
+	// 失败时输入留着：用户改一个字符就能重试。
+	if model.WhitelistInput != "*.example.com" {
+		t.Fatalf("input = %q, want it kept after a rejected entry", model.WhitelistInput)
+	}
+
+	model.RemoveWhitelist("EXAMPLE.com")
+	if model.Problem != nil || len(model.State.Whitelist) != 0 {
+		t.Fatalf("problem = %+v whitelist = %+v", model.Problem, model.State.Whitelist)
+	}
+}
+
+func TestAdBlockModelRefreshReportsFailureAndKeepsTheOldRules(t *testing.T) {
+	model, _ := newAdBlockModel(t, true)
+	model.NewName = "list"
+	// 端口 1 上没有人监听：抓取立刻失败。
+	model.NewURL = "http://127.0.0.1:1/hosts"
+	model.AddSource()
+	id := model.State.Sources[0].ID
+
+	model.RefreshSource(id)
+	if model.Problem == nil {
+		t.Fatal("a failed refresh must be reported")
+	}
+	if model.BusyLabel != "" {
+		t.Fatalf("busy label = %q, want it cleared", model.BusyLabel)
+	}
+	source := model.State.Sources[0]
+	if source.LastError == nil {
+		t.Fatalf("source = %+v, want the failure recorded", source)
+	}
+	// 失败原因要进统一通知位（#92），不另起横幅。
+	found := false
+	for _, item := range model.Notifications() {
+		if item.Scope == "Ad Blocking" && strings.Contains(item.Message, "list") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("notifications = %+v, want the source failure visible", model.Notifications())
+	}
+}
+
+func TestAdBlockModelRefreshAllMarksProgressAndClearsIt(t *testing.T) {
+	model, _ := newAdBlockModel(t, true)
+	model.NewName = "list"
+	model.NewURL = "http://127.0.0.1:1/hosts"
+	model.AddSource()
+
+	// 异步执行时，界面要能看出「正在刷新」而不是像卡死。
+	release := make(chan struct{})
+	model.Async = func(fn func()) {
+		go func() {
+			<-release
+			fn()
+		}()
+	}
+	model.RefreshAll()
+	if model.BusyLabel == "" {
+		t.Fatal("a refresh in progress must show progress")
+	}
+	close(release)
+	deadline := time.Now().Add(3 * time.Second)
+	for model.BusyLabel != "" && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if model.BusyLabel != "" {
+		t.Fatalf("busy label = %q, want it cleared", model.BusyLabel)
+	}
+}
+
+func TestAdBlockModelUnavailableShowsTheReason(t *testing.T) {
+	model := NewAdBlockModel(nil)
+	model.UnavailableReason = "adblock.json: permission denied"
+	model.Load()
+
+	if model.Service != nil {
+		t.Fatalf("service = %+v", model.Service)
+	}
+	// 不可用时不能静默：状态行与通知都要说得出原因。
+	if !strings.Contains(model.StatusLine(), "unavailable") {
+		t.Fatalf("status = %q", model.StatusLine())
+	}
+	if model.DependencyNotice() == "" {
+		t.Fatal("the dependency notice must always be there")
+	}
+	items := model.Notifications()
+	if len(items) == 0 || !strings.Contains(items[0].Detail, "permission denied") {
+		t.Fatalf("notifications = %+v", items)
+	}
+}
+
+// —— 纯函数：把状态翻译成用户能懂的话 ——
+
+func TestAdBlockStatusLine(t *testing.T) {
+	cases := []struct {
+		name       string
+		state      adblock.State
+		view       adblock.View
+		dnsRunning bool
+		want       string
+	}{
+		{
+			name:  "off",
+			state: adblock.State{Enabled: false},
+			want:  "Off",
+		},
+		{
+			name:       "on but dns mode is off",
+			state:      adblock.State{Enabled: true},
+			view:       adblock.View{Enabled: true, ZeroAddress: 10},
+			dnsRunning: false,
+			want:       "On, but DNS mode is off, so nothing is being blocked",
+		},
+		{
+			name:       "on without rules",
+			state:      adblock.State{Enabled: true, Sources: []adblock.Source{{}, {}}},
+			view:       adblock.View{Enabled: true},
+			dnsRunning: true,
+			want:       "On, but no rules are loaded",
+		},
+		{
+			name:       "on",
+			state:      adblock.State{Enabled: true, Sources: []adblock.Source{{}, {}}},
+			view:       adblock.View{Enabled: true, ZeroAddress: 1200, NXDomain: 300},
+			dnsRunning: true,
+			want:       "On · 1,500 rules from 2 sources",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			got := adBlockStatusLine(testCase.state, testCase.view, testCase.dnsRunning)
+			if got != testCase.want {
+				t.Fatalf("status = %q, want %q", got, testCase.want)
+			}
+		})
+	}
+}
+
+func TestAdBlockDependencyNotice(t *testing.T) {
+	// 依赖关系必须在界面上有一句明确的话（#109 验收标准）。
+	if got := adBlockDependencyNotice(true); !strings.Contains(got, "DNS mode") {
+		t.Fatalf("notice = %q", got)
+	}
+	if got := adBlockDependencyNotice(false); !strings.Contains(got, "DNS mode") || !strings.Contains(got, "Turn DNS mode on") {
+		t.Fatalf("notice = %q, want it to say what to do", got)
+	}
+}
+
+func TestAdBlockSourceLine(t *testing.T) {
+	fetched := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	failure := "HTTP 500"
+	cases := []struct {
+		name   string
+		source adblock.Source
+		want   []string
+	}{
+		{
+			name:   "never fetched",
+			source: adblock.Source{Name: "Easy List", Enabled: true},
+			want:   []string{"Easy List", "not fetched yet"},
+		},
+		{
+			name:   "fetched",
+			source: adblock.Source{Name: "Easy List", Enabled: true, RuleCount: 12345, LastFetchedAt: &fetched},
+			want:   []string{"Easy List", "12,345 rules"},
+		},
+		{
+			name:   "failed",
+			source: adblock.Source{Name: "Easy List", Enabled: true, LastError: &failure},
+			want:   []string{"Easy List", "HTTP 500"},
+		},
+		{
+			name:   "disabled",
+			source: adblock.Source{Name: "Easy List", Enabled: false},
+			want:   []string{"Easy List", "Paused"},
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			got := adBlockSourceLine(testCase.source)
+			for _, want := range testCase.want {
+				if !strings.Contains(got, want) {
+					t.Fatalf("line = %q, want it to contain %q", got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestAdBlockStatsLine(t *testing.T) {
+	line := adBlockStatsLine(adblock.Stats{HitsZeroAddress: 1234, HitsNXDomain: 34, HitsWhitelist: 7, Misses: 89000})
+	for _, want := range []string{"1,234", "34", "7", "89,000"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("line = %q, want it to contain %q", line, want)
+		}
+	}
+}
+
+// 界面不出现内部术语（#109 验收标准）：blocklist 源、快照、trie 之类。
+func TestAdBlockTextHasNoInternalJargon(t *testing.T) {
+	texts := []string{
+		adBlockStatusLine(adblock.State{Enabled: true, Sources: []adblock.Source{{}}}, adblock.View{Enabled: true, ZeroAddress: 1}, true),
+		adBlockDependencyNotice(false),
+		adBlockSourceLine(adblock.Source{Name: "list", Enabled: true}),
+		adBlockStatsLine(adblock.Stats{}),
+		adBlockResponseLabel(adblock.ResponseZeroAddress),
+		adBlockResponseLabel(adblock.ResponseNXDomain),
+		adBlockFormatLabel(adblock.FormatHosts),
+		adBlockFormatLabel(adblock.FormatDomains),
+	}
+	banned := []string{"blocklist", "snapshot", "trie", "rule set", "ruleset", "adblock.json", "engine", "cache"}
+	for _, text := range texts {
+		lower := strings.ToLower(text)
+		for _, word := range banned {
+			if strings.Contains(lower, word) {
+				t.Fatalf("text %q leaks the internal term %q", text, word)
+			}
+		}
+	}
+}
+
+func TestAdBlockNotificationsCarrySeverityAndScope(t *testing.T) {
+	model, _ := newAdBlockModel(t, true)
+	model.NewName = "list"
+	model.NewURL = "https://example.com/hosts"
+	model.AddSource()
+
+	items := model.Notifications()
+	if len(items) == 0 {
+		t.Fatal("a source that was never fetched must raise a notification")
+	}
+	for _, item := range items {
+		if item.Scope != "Ad Blocking" {
+			t.Fatalf("notification = %+v, want the page scope", item)
+		}
+		if item.Severity != SeverityWarning && item.Severity != SeverityError {
+			t.Fatalf("notification = %+v, want a warning or an error", item)
+		}
+	}
+}
+
+func TestAdBlockModelProblemBecomesANotification(t *testing.T) {
+	model, _ := newAdBlockModel(t, true)
+	model.Problem = &app.UIError{Message: "Ad blocking is unavailable", Detail: "adblock.json: permission denied"}
+
+	items := model.Notifications()
+	if len(items) == 0 || items[0].Message != "Ad blocking is unavailable" {
+		t.Fatalf("notifications = %+v", items)
+	}
+	if items[0].Severity != SeverityError {
+		t.Fatalf("notification = %+v, want an error", items[0])
+	}
+}
+
+func TestAdBlockModelKeepsWorkingWithoutADNSRuntime(t *testing.T) {
+	// DNS 模式在这个构建里不可用：广告屏蔽页面照样能管来源与白名单，
+	// 只是要说清楚「不会生效」。
+	service, err := adblocksvc.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	t.Cleanup(service.Close)
+	model := NewAdBlockModel(service)
+	model.DNSRunning = nil
+	model.Load()
+	model.SetEnabled(true)
+	if model.Problem != nil {
+		t.Fatalf("problem = %+v", model.Problem)
+	}
+	if !strings.Contains(model.StatusLine(), "DNS mode is off") {
+		t.Fatalf("status = %q", model.StatusLine())
+	}
+	if !strings.Contains(model.DependencyNotice(), "Turn DNS mode on") {
+		t.Fatalf("notice = %q", model.DependencyNotice())
+	}
+}
+
+var _ = context.Background // 保留 context 依赖（刷新操作用）
+
+// —— 壳层接线：DNS 的二级入口 ——
+
+func TestAdBlockingIsASecondaryEntryOfDNSMode(t *testing.T) {
+	entries := modeSecondaryEntries(navDNS)
+	if len(entries) != 1 || entries[0].index != navAdBlock || entries[0].label != "Ad Blocking" {
+		t.Fatalf("entries = %+v, want the Ad Blocking entry", entries)
+	}
+	// 顶级导航仍然只有 Hosts / DNS 两种模式。
+	if got := modeSecondaryEntries(navHosts); len(got) != 2 {
+		t.Fatalf("hosts entries = %+v", got)
+	}
+}
+
+func TestAdBlockingBelongsToDNSMode(t *testing.T) {
+	model := &AlphaModel{SelectedNav: navAdBlock}
+	if model.selectedMode() != navDNS {
+		t.Fatalf("selected mode = %d, want DNS", model.selectedMode())
+	}
+}
+
+func TestShellNotificationsIncludeAdBlockingOnlyOnItsPage(t *testing.T) {
+	service, err := adblocksvc.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	t.Cleanup(service.Close)
+	adBlock := NewAdBlockModel(service)
+	adBlock.Load()
+	// 造一条问题：来源从没抓过。
+	adBlock.NewName = "list"
+	adBlock.NewURL = "https://example.com/hosts"
+	adBlock.AddSource()
+
+	model := &AlphaModel{AdBlock: adBlock, Boot: &alphaboot.Result{}}
+	model.SelectedNav = navDNS
+	if items := model.shellNotifications(); len(items) != 0 {
+		t.Fatalf("notifications on the DNS page = %+v, want none", items)
+	}
+	model.SelectedNav = navAdBlock
+	items := model.shellNotifications()
+	if len(items) == 0 {
+		t.Fatal("the Ad Blocking page must raise its own notifications")
+	}
+	for _, item := range items {
+		if item.Scope != "Ad Blocking" {
+			t.Fatalf("notification = %+v, want the page scope", item)
+		}
+	}
+}
+
+func TestNewAlphaModelWiresAdBlockAndItsReason(t *testing.T) {
+	service, err := adblocksvc.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	t.Cleanup(service.Close)
+	hostsService, _ := newRealHostsService(t)
+	model := NewAlphaModel(&alphaboot.Result{Service: hostsService, AdBlock: service}, nil)
+	if model.AdBlock == nil || model.AdBlock.Service != service {
+		t.Fatalf("ad block = %+v", model.AdBlock)
+	}
+
+	// 服务不可用时，壳层要把原因交给页面，而不是把入口藏起来。
+	unavailable := NewAlphaModel(&alphaboot.Result{
+		Service: hostsService,
+		Issues: []app.StorageIssue{{
+			Code: "adblock_unavailable", Severity: app.SeverityWarning,
+			Message: "Ad blocking is unavailable", Detail: "adblock.json: permission denied",
+		}},
+	}, nil)
+	if unavailable.AdBlock == nil || unavailable.AdBlock.Service != nil {
+		t.Fatalf("ad block = %+v", unavailable.AdBlock)
+	}
+	if !strings.Contains(unavailable.AdBlock.UnavailableReason, "permission denied") {
+		t.Fatalf("reason = %q", unavailable.AdBlock.UnavailableReason)
+	}
+	if entries := modeSecondaryEntries(navDNS); len(entries) != 1 {
+		t.Fatalf("the entry must stay visible when ad blocking is unavailable: %+v", entries)
+	}
+}

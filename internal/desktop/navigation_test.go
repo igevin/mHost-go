@@ -104,8 +104,8 @@ func TestLightTooltip(t *testing.T) {
 	}
 }
 
-// TestModeSecondaryEntries DNS 暂时没有二级入口：不为将来的 Rules /
-// Ad Blocking 摆空占位。
+// TestModeSecondaryEntries DNS 的二级入口现在只有 Ad Blocking（#109）；
+// 仍然不为将来的 Rules 之类摆空占位。
 func TestModeSecondaryEntries(t *testing.T) {
 	hosts := modeSecondaryEntries(navHosts)
 	if len(hosts) == 0 {
@@ -118,7 +118,8 @@ func TestModeSecondaryEntries(t *testing.T) {
 	if !labels["History"] || !labels["System Hosts"] {
 		t.Fatalf("hosts secondary entries = %+v", hosts)
 	}
-	if entries := modeSecondaryEntries(navDNS); len(entries) != 0 {
-		t.Fatalf("the dns mode shows empty placeholders: %+v", entries)
+	dns := modeSecondaryEntries(navDNS)
+	if len(dns) != 1 || dns[0].label != "Ad Blocking" || dns[0].index != navAdBlock {
+		t.Fatalf("dns secondary entries = %+v, want only Ad Blocking", dns)
 	}
 }
