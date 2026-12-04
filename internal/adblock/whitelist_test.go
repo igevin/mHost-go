@@ -3,6 +3,8 @@ package adblock
 import (
 	"strings"
 	"testing"
+
+	"github.com/igevin/mHost-go/internal/hostsfile"
 )
 
 // 白名单条目的校验按 RFC 1123：标签结构、长度、去尾点、转小写。
@@ -106,5 +108,55 @@ func TestNormalizeWhitelistOnEmptyInput(t *testing.T) {
 	}
 	if len(normalized) != 0 || len(issues) != 0 {
 		t.Fatalf("normalized = %v, issues = %+v", normalized, issues)
+	}
+}
+
+// TestCheckDomainAgreesWithTheHostsFileValidator 域名校验只有一套口径。
+//
+// checkDomain 是 adblock 自己的单趟扫描实现（引擎装规则时要用它，几十万条
+// 规则不能每条都分配内存）；hostsfile.IsValidDomain 是 hosts 解析器用的
+// 校验器。两个必须对同一个输入给出同一个答案，否则「界面说合法的域名」
+// 与「运行时认的域名」就会分叉。
+//
+// 唯一的**有意**差别是长度：adblock 按 RFC 1123 拒掉超过 63 字符的标签与
+// 超过 253 字符的域名，hostsfile 不管长度（它解析的是用户自己写的 hosts
+// 文件，那里没有「必须合法」的要求）。超长的标签在 DNS 协议里根本不可能
+// 出现，引擎丢掉这样的规则不会漏拦任何真实查询。
+func TestCheckDomainAgreesWithTheHostsFileValidator(t *testing.T) {
+	inputs := []string{
+		"example.com", "EXAMPLE.com", "a.b.c.example.com", "localhost", "a",
+		"analytics.163.com", "1.2.3.4", "127.0.0.1", "999.999.999.999",
+		"123", "1a.2b", "a1-b2.example.com", "-example.com", "example-.com",
+		"a.-b.com", "a.b-.com", "exa_mple.com", "exa mple.com", "*.example.com",
+		"example.com/ads", `example.com\ads`, "https://example.com", "example.com:8080",
+		"example.com.", ".example.com", "example..com", "..", ".", "",
+		"ad-.example.com", "xn--bcher-kva.example.com", "a.b.c.d.e.f.g.h",
+		strings.Repeat("a", 63) + ".com",
+		"café.example.com", "exam\tple.com", "example.com\n",
+	}
+	for _, input := range inputs {
+		normalized := strings.ToLower(strings.TrimSpace(input))
+		normalized = strings.TrimSuffix(normalized, ".")
+		ours := checkDomain(normalized) == nil
+		theirs := hostsfile.IsValidDomain(normalized)
+		if ours != theirs {
+			t.Fatalf("checkDomain(%q) ok=%v, hostsfile.IsValidDomain ok=%v", normalized, ours, theirs)
+		}
+	}
+}
+
+// TestCheckDomainIsStricterOnLength 超长标签与超长域名只有 adblock 拒。
+func TestCheckDomainIsStricterOnLength(t *testing.T) {
+	tests := []string{
+		strings.Repeat("a", 64) + ".com",
+		strings.Repeat("abcdefghij.", 26) + "com",
+	}
+	for _, input := range tests {
+		if checkDomain(input) == nil {
+			t.Fatalf("checkDomain(%q) should reject an over-long name", input)
+		}
+		if !hostsfile.IsValidDomain(input) {
+			t.Fatalf("hostsfile.IsValidDomain(%q) is expected to ignore length", input)
+		}
 	}
 }

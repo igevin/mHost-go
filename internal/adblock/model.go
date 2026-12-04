@@ -34,12 +34,11 @@ package adblock
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/igevin/mHost-go/internal/hostsfile"
 )
 
 // Response 是命中屏蔽规则时的应答类型。
@@ -336,39 +335,99 @@ const maxLabelLength = 63
 func NormalizeDomain(raw string) (string, error) {
 	domain := strings.ToLower(strings.TrimSpace(raw))
 	domain = strings.TrimSuffix(domain, ".")
-	if domain == "" {
-		return "", fmt.Errorf("domain is empty")
-	}
-	if len(domain) > MaxDomainLength {
-		return "", fmt.Errorf("domain length %d exceeds the limit %d", len(domain), MaxDomainLength)
-	}
-	if strings.ContainsAny(domain, "*") {
-		return "", fmt.Errorf("domain %q contains a wildcard; subdomains are matched automatically", raw)
-	}
-	if strings.ContainsAny(domain, "/\\") {
-		return "", fmt.Errorf("domain %q looks like a URL or path", raw)
-	}
-	if strings.ContainsAny(domain, " \t\r\n") {
-		return "", fmt.Errorf("domain %q contains whitespace", raw)
-	}
-	for _, label := range strings.Split(domain, ".") {
-		if label == "" {
-			return "", fmt.Errorf("domain %q has an empty label", raw)
-		}
-		if len(label) > maxLabelLength {
-			return "", fmt.Errorf("domain %q has a label longer than %d characters", raw, maxLabelLength)
-		}
-		if strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
-			return "", fmt.Errorf("domain %q has a label starting or ending with '-'", raw)
-		}
-	}
-	// 字符集与「不能是纯数字 IP 外形」交给 hostsfile：界面说合法的域名，
-	// hosts 解析器认不认必须是同一套口径。
-	if !hostsfile.IsValidDomain(domain) {
-		return "", fmt.Errorf("domain %q is not a valid domain name", raw)
+	if err := checkDomain(domain); err != nil {
+		return "", fmt.Errorf("domain %q %w", raw, err)
 	}
 	return domain, nil
 }
+
+// checkDomain 校验一个**已经规范化**（小写、无空白、无尾点）的域名。
+//
+// 单趟扫描、不分配内存：引擎装规则时要对几十万条域名各查一遍，这里的开销
+// 直接决定重建规则集要多久。
+//
+// 错误信息里说的是「这个域名怎么了」，调用方自己决定要不要带上原始输入。
+func checkDomain(domain string) error {
+	if domain == "" {
+		return errDomainEmpty
+	}
+	if len(domain) > MaxDomainLength {
+		return fmt.Errorf("length %d exceeds the limit %d", len(domain), MaxDomainLength)
+	}
+
+	labelLength := 0
+	labelStartsWithDash := false
+	previousWasDash := false
+	hasNonNumeric := false
+	for index := 0; index < len(domain); index++ {
+		character := domain[index]
+		switch {
+		case character == '*':
+			return errDomainWildcard
+		case character == '/' || character == '\\' || character == ':':
+			// ':' 只会出现在 URL（scheme）或 host:port 里，都不是域名。
+			return errDomainPath
+		case character == ' ' || character == '\t' || character == '\r' || character == '\n':
+			return errDomainWhitespace
+		case character == '.':
+			if labelLength == 0 {
+				return errDomainEmptyLabel
+			}
+			if previousWasDash {
+				return errDomainLabelDash
+			}
+			labelLength = 0
+			labelStartsWithDash = false
+			previousWasDash = false
+		case character == '-':
+			if labelLength == 0 {
+				labelStartsWithDash = true
+			}
+			previousWasDash = true
+			labelLength++
+			hasNonNumeric = true
+		case character >= '0' && character <= '9':
+			previousWasDash = false
+			labelLength++
+		case character >= 'a' && character <= 'z':
+			previousWasDash = false
+			labelLength++
+			hasNonNumeric = true
+		default:
+			return errDomainInvalid
+		}
+		if labelLength > maxLabelLength {
+			return fmt.Errorf("has a label longer than %d characters", maxLabelLength)
+		}
+		if labelStartsWithDash && labelLength > 1 {
+			// 标签开头是 '-'：只在这一位上判，避免与「标签以 '-' 结尾」混淆。
+			return errDomainLabelDash
+		}
+	}
+	if labelLength == 0 {
+		return errDomainEmptyLabel
+	}
+	if previousWasDash {
+		return errDomainLabelDash
+	}
+	if !hasNonNumeric {
+		// 纯数字加点的外形是 IP 地址，不是域名（与 hostsfile.IsValidDomain
+		// 的口径一致）。
+		return errDomainInvalid
+	}
+	return nil
+}
+
+// 校验失败的固定原因。错误信息是给人看的，测试也按它们断言。
+var (
+	errDomainEmpty      = errors.New("is empty")
+	errDomainWildcard   = errors.New("contains a wildcard; subdomains are matched automatically")
+	errDomainPath       = errors.New("looks like a URL or path")
+	errDomainWhitespace = errors.New("contains whitespace")
+	errDomainEmptyLabel = errors.New("has an empty label")
+	errDomainLabelDash  = errors.New("has a label starting or ending with '-'")
+	errDomainInvalid    = errors.New("is not a valid domain name")
+)
 
 // NormalizeWhitelist 校验整份白名单。
 //

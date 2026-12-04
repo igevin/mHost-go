@@ -1,0 +1,478 @@
+package adblock
+
+import (
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// 拦截引擎的语义逐条对齐源项目（src-tauri/crates/mhost-dns/src/adblock.rs）：
+//
+//	白名单 → NXDOMAIN → 0.0.0.0 → 放行
+//
+// 这一层是查询路径：每一条查询都要过它，所以语义必须精确。
+
+// rulesOf 是测试里拼规则的小帮手。
+func rulesOf(zero, nxdomain, whitelist []string) Rules {
+	return Rules{ZeroAddress: zero, NXDomain: nxdomain, Whitelist: whitelist}
+}
+
+// newEnabledEngine 建一个已启用、带规则的引擎。
+func newEnabledEngine(rules Rules) *Engine {
+	engine := NewEngine()
+	engine.Apply(rules, true)
+	return engine
+}
+
+// TestEmptyEngineLetsEverythingThrough 空引擎什么都不拦。
+func TestEmptyEngineLetsEverythingThrough(t *testing.T) {
+	engine := NewEngine()
+	if action := engine.Check("anything.example.com"); action != ActionNone {
+		t.Fatalf("action = %v, want none", action)
+	}
+	if engine.RuleCount() != 0 {
+		t.Fatalf("rule count = %d", engine.RuleCount())
+	}
+}
+
+// TestEngineSemantics 是核心语义表：每行一个场景。
+func TestEngineSemantics(t *testing.T) {
+	tests := []struct {
+		name  string
+		rules Rules
+		query string
+		want  Action
+	}{
+		{
+			name:  "zero address exact hit",
+			rules: rulesOf([]string{"ad.example.com"}, nil, nil),
+			query: "ad.example.com",
+			want:  ActionZeroAddress,
+		},
+		{
+			name:  "nxdomain exact hit",
+			rules: rulesOf(nil, []string{"tracker.example.com"}, nil),
+			query: "tracker.example.com",
+			want:  ActionNXDomain,
+		},
+		{
+			name:  "suffix match: subdomain hits the parent rule",
+			rules: rulesOf([]string{"example.com"}, nil, nil),
+			query: "ad.example.com",
+			want:  ActionZeroAddress,
+		},
+		{
+			name:  "suffix match: deep subdomain",
+			rules: rulesOf([]string{"example.com"}, nil, nil),
+			query: "a.b.c.example.com",
+			want:  ActionZeroAddress,
+		},
+		{
+			name:  "suffix match must respect label boundaries",
+			rules: rulesOf([]string{"example.com"}, nil, nil),
+			query: "notexample.com",
+			want:  ActionNone,
+		},
+		{
+			name:  "different TLD is untouched",
+			rules: rulesOf([]string{"example.com"}, nil, nil),
+			query: "example.org",
+			want:  ActionNone,
+		},
+		{
+			name:  "TLD rule matches every subdomain",
+			rules: rulesOf([]string{"com"}, nil, nil),
+			query: "anything.anything.com",
+			want:  ActionZeroAddress,
+		},
+		{
+			name:  "whitelist exact hit wins over both block sets",
+			rules: rulesOf([]string{"ad.example.com"}, []string{"ad.example.com"}, []string{"ad.example.com"}),
+			query: "ad.example.com",
+			want:  ActionNone,
+		},
+		{
+			name:  "whitelist suffix hit wins over a more specific block rule",
+			rules: rulesOf([]string{"ad.example.com"}, nil, []string{"example.com"}),
+			query: "ad.example.com",
+			want:  ActionNone,
+		},
+		{
+			name:  "whitelist does not cover a sibling",
+			rules: rulesOf([]string{"ad.example.com"}, nil, []string{"good.example.com"}),
+			query: "ad.example.com",
+			want:  ActionZeroAddress,
+		},
+		{
+			name:  "nxdomain wins when a domain is in both block sets",
+			rules: rulesOf([]string{"both.example.com"}, []string{"both.example.com"}, nil),
+			query: "both.example.com",
+			want:  ActionNXDomain,
+		},
+		{
+			name:  "parent nxdomain beats a more specific zero address rule",
+			rules: rulesOf([]string{"specific.ad.example.com"}, []string{"ad.example.com"}, nil),
+			query: "specific.ad.example.com",
+			want:  ActionNXDomain,
+		},
+		{
+			name:  "zero address still applies where the nxdomain parent does not reach",
+			rules: rulesOf([]string{"specific.ad.other.com"}, []string{"ad.example.com"}, nil),
+			query: "specific.ad.other.com",
+			want:  ActionZeroAddress,
+		},
+		{
+			name:  "zero address parent with an nxdomain child",
+			rules: rulesOf([]string{"example.com"}, []string{"ad.example.com"}, nil),
+			query: "ad.example.com",
+			want:  ActionNXDomain,
+		},
+		{
+			name:  "each tier classifies its own domains",
+			rules: rulesOf([]string{"za-only.example.com"}, []string{"nx-only.example.com"}, []string{"wl-only.example.com"}),
+			query: "nx-only.example.com",
+			want:  ActionNXDomain,
+		},
+		{
+			name:  "query is matched case insensitively",
+			rules: rulesOf([]string{"ad.example.com"}, nil, nil),
+			query: "AD.Example.COM",
+			want:  ActionZeroAddress,
+		},
+		{
+			name:  "query with a trailing dot",
+			rules: rulesOf([]string{"ad.example.com"}, nil, nil),
+			query: "ad.example.com.",
+			want:  ActionZeroAddress,
+		},
+		{
+			name:  "rule with a trailing dot still matches",
+			rules: rulesOf([]string{"ad.example.com."}, nil, nil),
+			query: "ad.example.com",
+			want:  ActionZeroAddress,
+		},
+		{
+			name:  "uppercase rule still matches",
+			rules: rulesOf([]string{"AD.Example.com"}, nil, nil),
+			query: "ad.example.com",
+			want:  ActionZeroAddress,
+		},
+		{
+			name:  "empty query",
+			rules: rulesOf([]string{"ad.example.com"}, nil, nil),
+			query: "",
+			want:  ActionNone,
+		},
+		{
+			name:  "root query",
+			rules: rulesOf([]string{"ad.example.com"}, nil, nil),
+			query: ".",
+			want:  ActionNone,
+		},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			engine := newEnabledEngine(testCase.rules)
+			if got := engine.Check(testCase.query); got != testCase.want {
+				t.Fatalf("Check(%q) = %v, want %v", testCase.query, got, testCase.want)
+			}
+		})
+	}
+}
+
+// TestDisabledEngineLetsEverythingThrough 广告屏蔽关闭：什么都不拦，
+// 计数器一个都不动。
+func TestDisabledEngineLetsEverythingThrough(t *testing.T) {
+	engine := NewEngine()
+	engine.Apply(rulesOf([]string{"ad.example.com"}, []string{"tracker.example.com"}, []string{"good.example.com"}), false)
+	for _, domain := range []string{"ad.example.com", "tracker.example.com", "good.example.com", "untouched.example.org"} {
+		if action := engine.Check(domain); action != ActionNone {
+			t.Fatalf("Check(%q) = %v, want none while disabled", domain, action)
+		}
+	}
+	stats := engine.Stats()
+	if stats != (Stats{}) {
+		t.Fatalf("stats = %+v, want all zero while disabled", stats)
+	}
+	if engine.Enabled() {
+		t.Fatal("Enabled() must report false")
+	}
+}
+
+// TestApplyReplacesTheWholeRuleSet 重建是整块替换：旧规则一条都不剩。
+func TestApplyReplacesTheWholeRuleSet(t *testing.T) {
+	engine := newEnabledEngine(rulesOf([]string{"a.example.com"}, nil, nil))
+	if engine.RuleCount() != 1 {
+		t.Fatalf("rule count = %d", engine.RuleCount())
+	}
+	engine.Apply(Rules{}, true)
+	if engine.RuleCount() != 0 {
+		t.Fatalf("rule count = %d after an empty rebuild", engine.RuleCount())
+	}
+	if action := engine.Check("a.example.com"); action != ActionNone {
+		t.Fatalf("action = %v after an empty rebuild", action)
+	}
+}
+
+// TestApplyDropsInvalidRules 规则里的坏条目被丢掉，不影响其他条目
+// （blocklist 解析与白名单校验都拦过一遍，这里是引擎自己的兜底）。
+func TestApplyDropsInvalidRules(t *testing.T) {
+	engine := newEnabledEngine(rulesOf(
+		[]string{"good.example.com", "", ".leading.example.com", "empty..label.example.com", "*.wildcard.example.com"},
+		nil,
+		nil,
+	))
+	if got := engine.View().ZeroAddress; got != 1 {
+		t.Fatalf("zero address rules = %d, want only the valid one", got)
+	}
+	if action := engine.Check("good.example.com"); action != ActionZeroAddress {
+		t.Fatalf("action = %v", action)
+	}
+	if action := engine.Check("leading.example.com"); action != ActionNone {
+		t.Fatalf("an invalid rule must not match: %v", action)
+	}
+}
+
+// TestDuplicateRulesCollapse 重复的规则算一条（规则数是去重后的）。
+func TestDuplicateRulesCollapse(t *testing.T) {
+	engine := newEnabledEngine(rulesOf(
+		[]string{"ad.example.com", "ad.example.com", "AD.example.com."},
+		[]string{"ad.example.com"},
+		[]string{"good.example.com", "good.example.com"},
+	))
+	view := engine.View()
+	if view.ZeroAddress != 1 || view.NXDomain != 1 || view.Whitelist != 1 {
+		t.Fatalf("view = %+v, want one rule per set", view)
+	}
+	if engine.RuleCount() != 3 {
+		t.Fatalf("rule count = %d, want 3", engine.RuleCount())
+	}
+}
+
+// TestCounterAccounting 四类计数器：每次裁决只推进一个。
+func TestCounterAccounting(t *testing.T) {
+	engine := newEnabledEngine(rulesOf(
+		[]string{"ad.example.com"},
+		[]string{"tracker.example.com"},
+		[]string{"good.example.com"},
+	))
+	for i := 0; i < 2; i++ {
+		engine.Check("ad.example.com")
+		engine.Check("tracker.example.com")
+	}
+	for i := 0; i < 3; i++ {
+		engine.Check("good.example.com")
+		engine.Check("api.good.example.com")
+		engine.Check("good.example.com")
+	}
+	for i := 0; i < 5; i++ {
+		engine.Check("untouched.example.org")
+	}
+	stats := engine.Stats()
+	want := Stats{HitsZeroAddress: 2, HitsNXDomain: 2, HitsWhitelist: 9, Misses: 5}
+	if stats != want {
+		t.Fatalf("stats = %+v, want %+v", stats, want)
+	}
+}
+
+// TestWhitelistHitIsNotAMiss 白名单命中不能算未命中。
+func TestWhitelistHitIsNotAMiss(t *testing.T) {
+	engine := newEnabledEngine(rulesOf(nil, nil, []string{"safe.example.com"}))
+	for i := 0; i < 10; i++ {
+		engine.Check("safe.example.com")
+	}
+	stats := engine.Stats()
+	if stats.HitsWhitelist != 10 || stats.Misses != 0 {
+		t.Fatalf("stats = %+v", stats)
+	}
+	if stats.HitsZeroAddress != 0 || stats.HitsNXDomain != 0 {
+		t.Fatalf("stats = %+v", stats)
+	}
+}
+
+// TestNoBlockRulesMeansNoMiss 开着但一条屏蔽规则都没有：不算未命中。
+//
+// 「没有规则」时的「没匹配上」是空答案，不是「本该拦却没拦」的信号。
+func TestNoBlockRulesMeansNoMiss(t *testing.T) {
+	engine := newEnabledEngine(rulesOf(nil, nil, nil))
+	for i := 0; i < 5; i++ {
+		engine.Check("anything.example.com")
+	}
+	if stats := engine.Stats(); stats != (Stats{}) {
+		t.Fatalf("stats = %+v, want all zero", stats)
+	}
+}
+
+// TestCountersAreSafeUnderConcurrency 计数器在并发查询下不能丢数
+// （配合 -race 一起跑）。
+func TestCountersAreSafeUnderConcurrency(t *testing.T) {
+	engine := newEnabledEngine(rulesOf([]string{"ad.example.com"}, []string{"tracker.example.com"}, []string{"good.example.com"}))
+	const workers = 8
+	const perWorker = 500
+	var wait sync.WaitGroup
+	for worker := 0; worker < workers; worker++ {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			for i := 0; i < perWorker; i++ {
+				engine.Check("ad.example.com")
+				engine.Check("tracker.example.com")
+				engine.Check("good.example.com")
+				engine.Check("untouched.example.org")
+				_ = engine.Stats()
+				_ = engine.View()
+			}
+		}()
+	}
+	wait.Wait()
+	stats := engine.Stats()
+	total := stats.HitsZeroAddress + stats.HitsNXDomain + stats.HitsWhitelist + stats.Misses
+	if total != workers*perWorker*4 {
+		t.Fatalf("total = %d, want %d (every check advances exactly one counter)", total, workers*perWorker*4)
+	}
+	if stats.HitsZeroAddress != workers*perWorker || stats.HitsNXDomain != workers*perWorker {
+		t.Fatalf("stats = %+v", stats)
+	}
+	if stats.HitsWhitelist != workers*perWorker || stats.Misses != workers*perWorker {
+		t.Fatalf("stats = %+v", stats)
+	}
+}
+
+// TestApplyIsAtomic 热加载是原子的：并发读者看到的要么是完整的一套旧
+// 规则，要么是完整的一套新规则，绝不混搭。
+//
+// 判定方式：`View()` 一次读出「开关 + 三套规则的条数」。如果实现是分几步
+// 换入的（先换规则再换开关，或者三套规则各换一次），读者就会读到旧规则
+// 数与新规则数的组合 —— 源项目 issue #132 的 0→N 泄漏就是这么来的。
+//
+// 这个测试必须**有界**：实现坏掉时要立刻失败，而不是空转到超时（曾经
+// 出现过「读者出错后提前返回、读数永远到不了阈值、主循环死等」的情况）。
+func TestApplyIsAtomic(t *testing.T) {
+	first := View{Enabled: true, ZeroAddress: 2, NXDomain: 3, Whitelist: 1}
+	second := View{Enabled: false, ZeroAddress: 5, NXDomain: 7, Whitelist: 11}
+	firstRules := rulesOf(
+		[]string{"a1.example.com", "a2.example.com"},
+		[]string{"n1.example.com", "n2.example.com", "n3.example.com"},
+		[]string{"w1.example.com"},
+	)
+	secondRules := rulesOf(
+		[]string{"b1.example.com", "b2.example.com", "b3.example.com", "b4.example.com", "b5.example.com"},
+		[]string{"m1.example.com", "m2.example.com", "m3.example.com", "m4.example.com", "m5.example.com", "m6.example.com", "m7.example.com"},
+		[]string{"x1.example.com", "x2.example.com", "x3.example.com", "x4.example.com", "x5.example.com", "x6.example.com", "x7.example.com", "x8.example.com", "x9.example.com", "x10.example.com", "x11.example.com"},
+	)
+
+	engine := NewEngine()
+	engine.Apply(firstRules, true)
+
+	var stop atomic.Bool
+	var mixed atomic.Int64
+	var reads atomic.Int64
+	var wait sync.WaitGroup
+
+	// 写者：在两套规则之间来回换。
+	wait.Add(1)
+	go func() {
+		defer wait.Done()
+		for i := 0; !stop.Load(); i++ {
+			if i%2 == 0 {
+				engine.Apply(secondRules, false)
+			} else {
+				engine.Apply(firstRules, true)
+			}
+		}
+	}()
+
+	// 读者：每次读出的 View 必须是两套之一；出错就记数并继续（不提前退出，
+	// 免得主循环等不到读数）。
+	for reader := 0; reader < 4; reader++ {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			for !stop.Load() {
+				view := engine.View()
+				reads.Add(1)
+				if view != first && view != second {
+					mixed.Add(1)
+				}
+				// 顺带查一个域名：动作也必须是两套规则之一给出的。
+				action := engine.Check("a1.example.com")
+				if action != ActionZeroAddress && action != ActionNone {
+					mixed.Add(1)
+				}
+			}
+		}()
+	}
+
+	// 有界等待：读够次数或者超时都停。
+	deadline := time.Now().Add(2 * time.Second)
+	for reads.Load() < 20000 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	stop.Store(true)
+	wait.Wait()
+
+	if mixed.Load() != 0 {
+		t.Fatalf("saw %d mixed views or actions in %d reads", mixed.Load(), reads.Load())
+	}
+	if reads.Load() == 0 {
+		t.Fatal("the readers never ran")
+	}
+}
+
+// TestCheckSeesAConsistentSnapshot 单次 Check 内部只读一次快照：规则与
+// 开关一起读，不会出现「开着但规则还是旧的」这种半新半旧的组合。
+func TestCheckSeesAConsistentSnapshot(t *testing.T) {
+	// 第一套：拦 a.example.com；第二套：什么都不拦且关闭。
+	blocking := rulesOf([]string{"a.example.com"}, nil, nil)
+	engine := NewEngine()
+	engine.Apply(blocking, true)
+
+	var stop atomic.Bool
+	var wait sync.WaitGroup
+	wait.Add(1)
+	go func() {
+		defer wait.Done()
+		for !stop.Load() {
+			engine.Apply(blocking, true)
+			engine.Apply(Rules{}, false)
+		}
+	}()
+	for reader := 0; reader < 4; reader++ {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			for !stop.Load() {
+				// 两种合法结果：拦（第一套）或放行（第二套）。
+				if action := engine.Check("a.example.com"); action != ActionZeroAddress && action != ActionNone {
+					t.Errorf("unexpected action %v", action)
+					return
+				}
+			}
+		}()
+	}
+	// 让读写都跑一会儿。
+	for i := 0; i < 200000; i++ {
+		_ = engine.Check("a.example.com")
+	}
+	stop.Store(true)
+	wait.Wait()
+}
+
+// TestActionString 动作有可读的名字（界面与日志用）。
+func TestActionString(t *testing.T) {
+	tests := []struct {
+		action Action
+		want   string
+	}{
+		{action: ActionNone, want: "none"},
+		{action: ActionZeroAddress, want: "zero_address"},
+		{action: ActionNXDomain, want: "nxdomain"},
+		{action: Action(99), want: "unknown"},
+	}
+	for _, testCase := range tests {
+		if got := testCase.action.String(); got != testCase.want {
+			t.Fatalf("Action(%d).String() = %q, want %q", testCase.action, got, testCase.want)
+		}
+	}
+}

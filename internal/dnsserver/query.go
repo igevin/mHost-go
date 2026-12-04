@@ -2,6 +2,7 @@ package dnsserver
 
 import (
 	"fmt"
+	"net/netip"
 	"strings"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -45,6 +46,12 @@ func familyForType(queryType dnsmessage.Type) (dnsrule.Family, bool) {
 
 // synthesizeRuleAnswer 按规则生成应答报文。
 func synthesizeRuleAnswer(query parsedQuery, rule dnsrule.Rule, ttl uint32) ([]byte, error) {
+	return synthesizeAddressAnswer(query, rule.IP, ttl)
+}
+
+// synthesizeAddressAnswer 按一个地址生成应答报文（规则应答与广告屏蔽的
+// 0.0.0.0 应答共用）。
+func synthesizeAddressAnswer(query parsedQuery, ip netip.Addr, ttl uint32) ([]byte, error) {
 	message := dnsmessage.Message{
 		Header: dnsmessage.Header{
 			ID:                 query.Header.ID,
@@ -55,7 +62,7 @@ func synthesizeRuleAnswer(query parsedQuery, rule dnsrule.Rule, ttl uint32) ([]b
 		},
 		Questions: []dnsmessage.Question{query.Question},
 	}
-	address := rule.IP.Unmap()
+	address := ip.Unmap()
 	switch {
 	case address.Is4():
 		message.Answers = []dnsmessage.Resource{{
@@ -78,7 +85,35 @@ func synthesizeRuleAnswer(query parsedQuery, rule dnsrule.Rule, ttl uint32) ([]b
 			Body: &dnsmessage.AAAAResource{AAAA: address.As16()},
 		}}
 	default:
-		return nil, fmt.Errorf("rule %s has no usable address", rule.ID)
+		return nil, fmt.Errorf("address %s has no usable family", ip)
+	}
+	packet, err := message.Pack()
+	if err != nil {
+		return nil, fmt.Errorf("pack DNS response: %w", err)
+	}
+	if query.EDNS != nil {
+		packet, err = appendOPT(packet, query.EDNS)
+		if err != nil {
+			return nil, fmt.Errorf("append EDNS0 record: %w", err)
+		}
+	}
+	return packet, nil
+}
+
+// nxdomainResponse 生成 NXDOMAIN 应答。
+//
+// 广告屏蔽的 NXDOMAIN 来源、AAAA 查询命中 IPv4 规则都走这里。
+func nxdomainResponse(query parsedQuery) ([]byte, error) {
+	message := dnsmessage.Message{
+		Header: dnsmessage.Header{
+			ID:                 query.Header.ID,
+			Response:           true,
+			Authoritative:      true,
+			RecursionDesired:   query.Header.RecursionDesired,
+			RecursionAvailable: true,
+			RCode:              dnsmessage.RCodeNameError,
+		},
+		Questions: []dnsmessage.Question{query.Question},
 	}
 	packet, err := message.Pack()
 	if err != nil {
