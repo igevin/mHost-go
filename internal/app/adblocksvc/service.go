@@ -113,6 +113,10 @@ type Service struct {
 
 	autoMu     sync.Mutex
 	autoCancel context.CancelFunc
+	// settingsChanged 在自动刷新的设置变了的时候被通知（缓冲 1，非阻塞）。
+	// 等待期间必须能被打断：否则用户把间隔从 24 小时改成 1 小时，实际还要
+	// 等最多 24 小时才按新间隔抓取，看起来就像设置没生效。
+	settingsChanged chan struct{}
 }
 
 // New 打开 dataDir 下的 adblock.json 与 adblock-cache/。
@@ -122,12 +126,13 @@ type Service struct {
 // 状态去覆盖用户的配置。
 func New(dataDir string, options ...Option) (*Service, error) {
 	service := &Service{
-		store:  adblock.NewStore(dataDir),
-		engine: adblock.NewEngine(),
-		now:    time.Now,
-		newID:  newUUID,
-		tick:   func(hours int) time.Duration { return time.Duration(hours) * time.Hour },
-		idle:   defaultAutoRefreshIdle,
+		store:           adblock.NewStore(dataDir),
+		engine:          adblock.NewEngine(),
+		now:             time.Now,
+		newID:           newUUID,
+		tick:            func(hours int) time.Duration { return time.Duration(hours) * time.Hour },
+		idle:            defaultAutoRefreshIdle,
+		settingsChanged: make(chan struct{}, 1),
 	}
 	for _, option := range options {
 		option(service)
@@ -225,11 +230,32 @@ func (s *Service) SetAutoRefresh(enabled bool, intervalHours int) error {
 			maxAutoRefreshHours, intervalHours,
 		)
 	}
-	return s.commit(func(state *adblock.State) error {
+	if err := s.commit(func(state *adblock.State) error {
 		state.AutoRefreshEnabled = enabled
 		state.RefreshIntervalHours = intervalHours
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	// 让后台循环重新计时：旧的那次等待可能还很长（最多一年）。
+	s.notifySettingsChanged()
+	return nil
+}
+
+// notifySettingsChanged 通知后台循环「设置变了」。非阻塞：通道里已经有一
+// 个通知就够了。
+func (s *Service) notifySettingsChanged() {
+	select {
+	case s.settingsChanged <- struct{}{}:
+	default:
+	}
+}
+
+// autoRefreshActive 报告自动刷新现在是不是开着且有间隔。
+func (s *Service) autoRefreshActive() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state.AutoRefreshEnabled && s.state.RefreshIntervalHours > 0
 }
 
 // AddSource 添加一个来源。新来源默认启用。
@@ -260,36 +286,57 @@ func (s *Service) AddSource(input SourceInput) (adblock.Source, error) {
 // UpdateSource 改一个来源的名称、地址、应答方式与格式。
 //
 // 地址或格式变了，旧缓存里的规则就不再是这个来源的规则了 —— 留着它，
-// 用户会以为新列表已经在拦。删掉缓存，界面因此显示「还没有抓取过」。
+// 用户会以为新列表已经在拦。
+//
+// **先删缓存、再改状态。** 反过来（先落盘新地址、再删缓存）在删失败时会
+// 留下「新地址 + 旧规则」这种自相矛盾的状态：用户以为换了列表，拦的还是
+// 旧的。删不掉就整个更新不做 —— 来源仍然指向旧地址，旧规则仍然属于它。
 func (s *Service) UpdateSource(sourceID string, input SourceInput) error {
 	normalized, err := normalizeSourceInput(input)
 	if err != nil {
 		return err
 	}
-	var dropCache bool
-	err = s.commit(func(state *adblock.State) error {
+
+	s.mu.Lock()
+	index := indexOfSource(&s.state, sourceID)
+	if index < 0 {
+		s.mu.Unlock()
+		return ErrSourceNotFound
+	}
+	current := s.state.Sources[index]
+	s.mu.Unlock()
+
+	dropCache := current.URL != normalized.URL || current.Format != normalized.Format
+	if dropCache {
+		if err := s.store.DeleteCache(sourceID); err != nil {
+			return fmt.Errorf(
+				"the old cache of this source could not be removed, so the source was left unchanged: %w",
+				err,
+			)
+		}
+	}
+
+	if err := s.commit(func(state *adblock.State) error {
 		index := indexOfSource(state, sourceID)
 		if index < 0 {
 			return ErrSourceNotFound
 		}
 		source := &state.Sources[index]
-		dropCache = source.URL != normalized.URL || source.Format != normalized.Format
 		source.Name = normalized.Name
 		source.URL = normalized.URL
 		source.Response = normalized.Response
 		source.Format = normalized.Format
 		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if dropCache {
-		if err := s.store.DeleteCache(sourceID); err != nil {
-			return fmt.Errorf("the source was updated but its old cache could not be removed: %w", err)
+	}); err != nil {
+		if !dropCache {
+			return err
 		}
+		// 缓存已经删了、状态没改成：引擎要跟磁盘一致（旧规则不能继续在
+		// 引擎里冒充「当前来源的规则」）。
 		s.mu.Lock()
 		s.syncIssues = s.engine.Sync(s.store, s.state)
 		s.mu.Unlock()
+		return fmt.Errorf("the old cache was removed but the source could not be updated: %w", err)
 	}
 	return nil
 }
@@ -411,6 +458,10 @@ func (s *Service) Refresh(ctx context.Context, sourceID string) error {
 		next := cloneState(s.state)
 		next.Sources[index].LastError = &message
 		next.Sources[index].LastRefreshFailedAt = &failedAt
+		// 缓存已经删了：上一次成功抓取的规则数与时间没有对应物，留着会让
+		// 界面同时显示「N 条规则」和「还没有缓存」两条互相矛盾的信息。
+		next.Sources[index].RuleCount = 0
+		next.Sources[index].LastFetchedAt = nil
 		if err := s.store.Save(next); err == nil {
 			s.state = next
 		}
@@ -507,19 +558,25 @@ func (s *Service) autoRefreshLoop(ctx context.Context) {
 			wait = s.tick(clampAutoRefreshHours(hours))
 		}
 		timer := time.NewTimer(wait)
+		interrupted := false
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-s.settingsChanged:
+			// 设置变了：重新读一遍、重新计时，不抓取。
+			interrupted = true
 		case <-timer.C:
+		}
+		timer.Stop()
+		if interrupted {
+			continue
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		s.mu.Lock()
-		active := s.state.AutoRefreshEnabled && s.state.RefreshIntervalHours > 0
-		s.mu.Unlock()
-		if active {
+		// 到期时再确认一次：等待期间用户可能已经把它关掉了。
+		if s.autoRefreshActive() {
 			s.RefreshAll(ctx)
 		}
 	}

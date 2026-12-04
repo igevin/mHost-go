@@ -540,31 +540,53 @@ func TestRefreshKeepsConcurrentConfigChanges(t *testing.T) {
 // TestRefreshDiscardsRulesWhenTheSourceChangedDuringTheFetch 抓取期间用户把
 // 来源换成了另一个地址：抓到的规则属于旧地址，不能冒充新来源的规则生效
 // （AI Review：否则用户以为换到了新列表，拦的还是旧列表，而界面显示「刚
-// 抓取成功」）。
+// 抓取成功」）。旧的「N 条规则 / 上次抓取时间」也要一起清掉 —— 缓存都不在
+// 了，界面不能同时显示「N 条规则」和「还没有缓存」。
 func TestRefreshDiscardsRulesWhenTheSourceChangedDuringTheFetch(t *testing.T) {
-	url, started, release := blockingServer(t)
+	var requests atomic.Int64
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			// 第一次立刻返回：让来源先有一条成功记录。
+			_, _ = w.Write([]byte("0.0.0.0 ads.example.com\n"))
+			return
+		}
+		once.Do(func() { close(started) })
+		<-release
+		_, _ = w.Write([]byte("0.0.0.0 ads.example.com\n"))
+	}))
+	t.Cleanup(server.Close)
+
 	service := newService(t)
 	if err := service.SetEnabled(true); err != nil {
 		t.Fatalf("enable: %v", err)
 	}
-	source := addSourceFor(t, service, url)
+	source := addSourceFor(t, service, server.URL+"/hosts")
+	if err := service.Refresh(context.Background(), source.ID); err != nil {
+		t.Fatalf("first refresh: %v", err)
+	}
+	if service.State().Sources[0].RuleCount != 1 {
+		t.Fatalf("source = %+v, want a successful fetch first", service.State().Sources[0])
+	}
 
 	done := make(chan error, 1)
 	go func() { done <- service.Refresh(context.Background(), source.ID) }()
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
-		release()
-		t.Fatal("the refresh never reached the server")
+		close(release)
+		t.Fatal("the second refresh never reached the server")
 	}
 	if err := service.UpdateSource(source.ID, SourceInput{
-		Name: "list", URL: url + "-other",
+		Name: "list", URL: server.URL + "/other",
 		Response: adblock.ResponseZeroAddress, Format: adblock.FormatHosts,
 	}); err != nil {
-		release()
+		close(release)
 		t.Fatalf("update: %v", err)
 	}
-	release()
+	close(release)
 	select {
 	case err := <-done:
 		if err == nil {
@@ -583,10 +605,58 @@ func TestRefreshDiscardsRulesWhenTheSourceChangedDuringTheFetch(t *testing.T) {
 	}
 	after := service.State().Sources[0]
 	if after.RuleCount != 0 || after.LastFetchedAt != nil {
-		t.Fatalf("source = %+v, want no record of a successful fetch", after)
+		t.Fatalf("source = %+v, want the stale success record cleared", after)
 	}
 	if after.LastError == nil || !strings.Contains(*after.LastError, "changed") {
 		t.Fatalf("source = %+v, want the reason recorded", after)
+	}
+	if issue := findIssue(service.Issues(), "source_without_cache"); issue == nil {
+		t.Fatalf("issues = %+v, want source_without_cache", service.Issues())
+	}
+}
+
+// TestUpdateSourceKeepsTheSourceWhenTheOldCacheCannotBeRemoved 旧缓存删不掉
+// 时整个更新不做：来源仍然指向旧地址，旧规则仍然属于它。反过来（先落盘
+// 新地址、再删缓存）会留下「新地址 + 旧规则」—— 用户以为换了列表，拦的
+// 还是旧的（AI Review）。
+func TestUpdateSourceKeepsTheSourceWhenTheOldCacheCannotBeRemoved(t *testing.T) {
+	var body atomic.Value
+	body.Store("0.0.0.0 ads.example.com\n")
+	server, _ := blocklistServer(t, &body)
+	service := newService(t)
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	source := addSourceFor(t, service, server.URL+"/hosts")
+	if err := service.Refresh(context.Background(), source.ID); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+
+	// 把缓存文件换成一个非空目录：os.Remove 删不掉它。
+	cache := filepath.Join(service.Directory(), "adblock-cache", source.ID+".txt")
+	if err := os.Remove(cache); err != nil {
+		t.Fatalf("remove cache: %v", err)
+	}
+	if err := os.Mkdir(cache, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cache, "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	err := service.UpdateSource(source.ID, SourceInput{
+		Name: "renamed", URL: server.URL + "/other",
+		Response: adblock.ResponseZeroAddress, Format: adblock.FormatHosts,
+	})
+	if err == nil {
+		t.Fatal("UpdateSource must report that the old cache could not be removed")
+	}
+	if !strings.Contains(err.Error(), "left unchanged") {
+		t.Fatalf("error = %v, want it to say the source was left unchanged", err)
+	}
+	after := service.State().Sources[0]
+	if after.URL != server.URL+"/hosts" || after.Name != "list" {
+		t.Fatalf("source = %+v, want it unchanged", after)
 	}
 }
 
@@ -883,6 +953,43 @@ func TestAutoRefreshTicksAndStops(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if hits.Load() != settled {
 		t.Fatalf("the automatic refresh kept running after cancel: %d -> %d", settled, hits.Load())
+	}
+}
+
+// TestAutoRefreshPicksUpAnIntervalChange 改了间隔要立刻重新计时，而不是把
+// 旧的那次等待睡完（AI Review：24 小时改成 1 小时，实际还要等最多 24
+// 小时，看起来就像设置没生效）。
+func TestAutoRefreshPicksUpAnIntervalChange(t *testing.T) {
+	var body atomic.Value
+	body.Store("0.0.0.0 ads.example.com\n")
+	server, hits := blocklistServer(t, &body)
+	service := newService(t, WithAutoRefreshTick(func(hours int) time.Duration {
+		if hours >= 24 {
+			return 10 * time.Second
+		}
+		return 20 * time.Millisecond
+	}))
+	addSourceFor(t, service, server.URL+"/hosts")
+	if err := service.SetAutoRefresh(true, 24); err != nil {
+		t.Fatalf("set auto refresh: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	service.StartAutoRefresh(ctx)
+	time.Sleep(100 * time.Millisecond)
+	if hits.Load() != 0 {
+		t.Fatalf("hits = %d, want the long interval not to have fired yet", hits.Load())
+	}
+
+	if err := service.SetAutoRefresh(true, 1); err != nil {
+		t.Fatalf("change interval: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for service.State().Sources[0].RuleCount != 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := service.State().Sources[0].RuleCount; got != 1 {
+		t.Fatalf("rule count = %d, want the new interval to be picked up without waiting out the old one", got)
 	}
 }
 

@@ -60,7 +60,18 @@
 它用户会以为新列表已经在拦；删掉之后界面显示「还没有抓取过」
 （`source_without_cache`）。只改名称不动缓存。
 
+顺序是**先删缓存、再改状态**：反过来（先落盘新地址、再删缓存）在删失败时
+会留下「新地址 + 旧规则」这种自相矛盾的状态 —— 用户以为换了列表，拦的
+还是旧的。删不掉就整个更新不做：来源仍然指向旧地址，旧规则仍然属于它
+（AI Review 第二轮）。
+
 删除来源时连缓存一起删（删不掉会报错，不静默）。
+
+### 丢弃抓取结果时清掉旧的成功记录（AI Review 第二轮）
+
+「抓取期间来源被改」那一支除了删缓存，还要把 `rule_count` 与
+`last_fetched_at` 归零：缓存都不在了，上一次成功的数字没有对应物，留着会
+让界面同时显示「N 条规则」和「还没有缓存」两条互相矛盾的信息。
 
 ### 刷新与配置变更的竞态（AI Review 第一轮）
 
@@ -94,6 +105,12 @@
 - 开着且间隔 > 0：等一个间隔，然后 `RefreshAll`（只刷启用的来源）；
 - 关着或间隔为 0：等一个 `idle`（默认 1 分钟）再复查 —— 用户随时可能再
   打开它。
+
+**设置改了要立刻重新计时**（AI Review 第二轮）。循环原来在开头读一次
+设置然后一睡到底：用户把间隔从 24 小时改成 1 小时，实际还要等最多 24
+小时，看起来就像设置没生效。现在等待期间监听 `settingsChanged`，被通知后
+重新读设置、重新计时（不抓取）；到期时再确认一次开关，等待期间用户可能
+已经把它关掉了。
 
 `Close()` 有两道独立的停止：取消循环的 context，以及 `closed` 原子量让
 `Refresh` 直接报错（后到的那次抓取也不会再写文件）。`Close` **不抢状态
@@ -156,6 +173,10 @@
 | `SetAutoRefresh` 不设上限 | `TestAutoRefreshIntervalIsBounded` 失败 |
 | 读进来的超大间隔不报 | `TestAutoRefreshIntervalIsBounded` 失败 |
 | 导入不搬 `adblock-cache/` | `TestImportEntriesCarryTheAdBlockCache` 失败 |
+| 设置变了不重新计时 | `TestAutoRefreshPicksUpAnIntervalChange` 失败 |
+| 丢弃抓取结果时不清旧的成功记录 | `TestRefreshDiscardsRulesWhenTheSourceChangedDuringTheFetch` 失败 |
+| 删缓存失败仍然继续改状态 | `TestUpdateSourceKeepsTheSourceWhenTheOldCacheCannotBeRemoved` 失败 |
+| 改回「先落盘、后删缓存」 | 上面两条都失败 |
 
 「`Close` 不取消自动刷新」这一条**测不出来**：`closed` 门禁已经让抓取直接
 报错，循环还在转但不会再发请求。行为上是对的（两道停止互为兜底），只是
