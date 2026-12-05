@@ -61,18 +61,37 @@ func ParseBlocklist(content string, format Format) (ParseResult, error) {
 // 行、行内注释、多个域名一行、非法 IP 与非法域名的分类都一样。hosts 解析器
 // 只管「这一行是不是一条合法规则」，行首的 IP 是 0.0.0.0 还是 127.0.0.1 不
 // 影响结果 —— 命中后怎么应答由来源的 Response 决定。
+//
+// **域名再过一遍 NormalizeDomain**：hosts 解析器只查字符集与标签形态，不查
+// 长度；读缓存的 parseCanonicalCache 按 RFC 1123 查（标签 ≤ 63、整体 ≤ 253）。
+// 两侧口径不一致时，超长域名会被写进缓存、读回时整行丢掉 —— 界面上写着
+// 「N rules」，实际少拦一条（#139）。这里统一成读回侧的口径：非法域名所在
+// 的**整行**算一个错误、不产出域名（与缓存读取器一致）。
 func ParseHostsBlocklist(content string) ParseResult {
 	parsed := hostsfile.ParseRules(content)
 	domains := make([]string, 0, len(parsed.Rules))
+	errorCount := len(parsed.Errors)
 	for _, rule := range parsed.Rules {
 		if !rule.Enabled {
 			continue
 		}
+		normalized := make([]string, 0, len(rule.Domains))
+		valid := true
 		for _, domain := range rule.Domains {
-			domains = append(domains, strings.ToLower(domain))
+			checked, err := NormalizeDomain(domain)
+			if err != nil {
+				valid = false
+				break
+			}
+			normalized = append(normalized, checked)
 		}
+		if !valid {
+			errorCount++
+			continue
+		}
+		domains = append(domains, normalized...)
 	}
-	return ParseResult{Domains: domains, ErrorCount: len(parsed.Errors)}
+	return ParseResult{Domains: domains, ErrorCount: errorCount}
 }
 
 // ParseDomainsBlocklist 解析「一行一个裸域名」的 blocklist（anti-AD 的
@@ -124,6 +143,39 @@ func ParseWarning(result ParseResult) string {
 		"%d lines failed to parse (%d rules kept); if this looks wrong, check the source format setting (hosts vs domains)",
 		result.ErrorCount, len(result.Domains),
 	)
+}
+
+// verifyCacheRoundTrip 自检：这些域名写进缓存之后，读回来必须一字不差。
+//
+// 抓取侧与读回侧是两套解析器，任何一侧的口径变了都可能造成「抓到了、写了
+// 缓存、读回来少几条」的静默丢失。刷新器在写缓存**之前**过这一关：过不了
+// 就让这次刷新失败（缓存保持原样），而不是写一份自己读不回来的缓存。
+func verifyCacheRoundTrip(domains []string) error {
+	if len(domains) == 0 {
+		return nil
+	}
+	readBack := parseCanonicalCache(RenderCache(domains))
+	if readBack.ErrorCount > 0 {
+		return fmt.Errorf(
+			"the rules could not be written to the cache in a form this app can read back: %d of %d lines would be dropped",
+			readBack.ErrorCount, len(domains),
+		)
+	}
+	if len(readBack.Domains) != len(domains) {
+		return fmt.Errorf(
+			"the rules could not be written to the cache in a form this app can read back: wrote %d rules, would read %d",
+			len(domains), len(readBack.Domains),
+		)
+	}
+	for index := range domains {
+		if readBack.Domains[index] != domains[index] {
+			return fmt.Errorf(
+				"the rules could not be written to the cache in a form this app can read back: rule %d would read back as %q",
+				index, readBack.Domains[index],
+			)
+		}
+	}
+	return nil
 }
 
 // RenderCache 把域名列表写成规范化的 hosts 文本（缓存文件的全部内容）。

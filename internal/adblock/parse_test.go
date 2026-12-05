@@ -221,3 +221,92 @@ func TestParseHostsBlocklistIgnoresDisabledRules(t *testing.T) {
 		t.Fatalf("domains = %v", result.Domains)
 	}
 }
+
+// —— 抓取侧与读回侧的域名校验必须同一口径（#139）——
+
+// TestParseHostsBlocklistRejectsOverLongLabels 抓取侧以前只查字符集与标签
+// 形态、不查长度：超长标签被写进缓存，读回时被判坏行整行丢掉 —— 规则
+// 静默消失（#139）。
+func TestParseHostsBlocklistRejectsOverLongLabels(t *testing.T) {
+	input := "0.0.0.0 " + strings.Repeat("a", 64) + ".example.com\n0.0.0.0 normal.example.com\n"
+	result := ParseHostsBlocklist(input)
+	if result.ErrorCount != 1 {
+		t.Fatalf("error count = %d, want 1", result.ErrorCount)
+	}
+	if len(result.Domains) != 1 || result.Domains[0] != "normal.example.com" {
+		t.Fatalf("domains = %v, want only the valid one", result.Domains)
+	}
+}
+
+// TestParseHostsBlocklistRejectsOverLongDomains 整体超过 253 字符同样算坏行。
+func TestParseHostsBlocklistRejectsOverLongDomains(t *testing.T) {
+	label := strings.Repeat("a", 60)
+	domain := strings.Join([]string{label, label, label, label, "example.com"}, ".")
+	if len(domain) <= MaxDomainLength {
+		t.Fatalf("test setup: domain length = %d, want more than %d", len(domain), MaxDomainLength)
+	}
+	result := ParseHostsBlocklist("0.0.0.0 " + domain + "\n")
+	if result.ErrorCount != 1 || len(result.Domains) != 0 {
+		t.Fatalf("result = %+v, want one bad line and no domains", result)
+	}
+}
+
+// TestParseHostsBlocklistDropsTheWholeLineWithABadDomain 一行里任何一个域名
+// 非法，整行算错、不产出域名 —— 与缓存读取器一致。
+func TestParseHostsBlocklistDropsTheWholeLineWithABadDomain(t *testing.T) {
+	input := "0.0.0.0 good.example.com " + strings.Repeat("b", 64) + ".example.com\n"
+	result := ParseHostsBlocklist(input)
+	if result.ErrorCount != 1 || len(result.Domains) != 0 {
+		t.Fatalf("result = %+v, want one bad line and no domains", result)
+	}
+}
+
+// TestFetchedRulesAlwaysSurviveTheCacheRoundTrip 抓取解析出的每一条规则，写进
+// 缓存再读回来必须一字不差 —— 这是「抓到了但没拦住」这类问题的总闸门。
+func TestFetchedRulesAlwaysSurviveTheCacheRoundTrip(t *testing.T) {
+	inputs := []string{
+		"0.0.0.0 ads.example.com\n0.0.0.0 tracker.example.com\n",
+		"0.0.0.0 a.example.com b.example.com\n",
+		"127.0.0.1 MiXed.ExAmPlE.com\n",
+		"0.0.0.0 xn--bcher-kva.example.com\n",
+		"0.0.0.0 " + strings.Repeat("a", 64) + ".example.com\n0.0.0.0 ok.example.com\n",
+		"ads.example.com\ntracker.example.com\n",
+		"banner.example.com\n" + strings.Repeat("c", 64) + ".example.com\n",
+	}
+	for _, input := range inputs {
+		for _, format := range []Format{FormatHosts, FormatDomains} {
+			parsed, err := ParseBlocklist(input, format)
+			if err != nil {
+				t.Fatalf("ParseBlocklist(%q, %q): %v", input, format, err)
+			}
+			readBack := parseCanonicalCache(RenderCache(parsed.Domains))
+			if readBack.ErrorCount != 0 {
+				t.Fatalf("input %q (%s): %d lines could not be read back", input, format, readBack.ErrorCount)
+			}
+			if len(readBack.Domains) != len(parsed.Domains) {
+				t.Fatalf("input %q (%s): wrote %d rules, read back %d", input, format, len(parsed.Domains), len(readBack.Domains))
+			}
+			for index := range parsed.Domains {
+				if readBack.Domains[index] != parsed.Domains[index] {
+					t.Fatalf("input %q (%s): rule %d = %q, want %q", input, format, index, readBack.Domains[index], parsed.Domains[index])
+				}
+			}
+		}
+	}
+}
+
+// TestVerifyCacheRoundTripRejectsRulesTheReaderWouldDrop 刷新器写缓存前的自检：
+// 写出去读不回来的规则必须让刷新失败，而不是写进去然后悄悄少拦。
+func TestVerifyCacheRoundTripRejectsRulesTheReaderWouldDrop(t *testing.T) {
+	err := verifyCacheRoundTrip([]string{"ads.example.com", strings.Repeat("a", 64) + ".example.com"})
+	if err == nil {
+		t.Fatal("a rule the cache reader would drop must fail the refresh")
+	}
+	if err := verifyCacheRoundTrip([]string{"ads.example.com", "tracker.example.com"}); err != nil {
+		t.Fatalf("valid rules must pass: %v", err)
+	}
+	// 条数一样但内容不一样也不行：缓存读回来的必须就是写进去的那一条。
+	if err := verifyCacheRoundTrip([]string{"ADS.example.com"}); err == nil {
+		t.Fatal("a rule that reads back differently must fail the check")
+	}
+}

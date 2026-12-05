@@ -429,3 +429,39 @@ func TestLoadAndCompileRulesDoNotDuplicateIssues(t *testing.T) {
 		}
 	}
 }
+
+// TestCacheParseErrorIssueSaysWhoChangedTheCache 坏行只可能来自缓存被改过：
+// 刷新器写之前会自检，不会写出自己读不回来的行。文案要说清这一点，否则
+// 排查方向会被带偏（#139）。
+func TestCacheParseErrorIssueSaysWhoChangedTheCache(t *testing.T) {
+	store := NewStore(t.TempDir())
+	state := Default()
+	state.Enabled = true
+	state.Sources = append(state.Sources, Source{
+		ID:       testSourceID,
+		Name:     "probe",
+		URL:      "https://example.com/list.txt",
+		Enabled:  true,
+		Response: ResponseZeroAddress,
+		Format:   FormatHosts,
+	})
+	if err := store.WriteCache(testSourceID, []byte("0.0.0.0 ok.example.com\n0.0.0.0 bad..example.com\n")); err != nil {
+		t.Fatalf("write cache: %v", err)
+	}
+	_, issues := CompileRules(store, state)
+	var found *Issue
+	for index := range issues {
+		if issues[index].Code == "cache_parse_errors" {
+			found = &issues[index]
+		}
+	}
+	if found == nil {
+		t.Fatalf("issues = %+v, want a cache_parse_errors issue", issues)
+	}
+	if !strings.Contains(found.Message, "by hand or by another program") {
+		t.Fatalf("message = %q, want it to name who could have changed the cache", found.Message)
+	}
+	if !strings.Contains(found.Detail, "not written by a refresh") {
+		t.Fatalf("detail = %q, want it to say a refresh never writes such lines", found.Detail)
+	}
+}

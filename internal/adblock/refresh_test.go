@@ -2,6 +2,7 @@ package adblock
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -574,5 +575,84 @@ func TestRefreshSkipsTheConditionalRequestWithoutACache(t *testing.T) {
 	cache, ok, err := store.ReadCache(testSourceID)
 	if err != nil || !ok || cache != "0.0.0.0 ads.example.com" {
 		t.Fatalf("cache = %q ok=%v err=%v", cache, ok, err)
+	}
+}
+
+// TestRuleCountMatchesTheRulesInTheEngine 抓取 N 条，引擎里就必须有 N 条：
+// 界面上写着「N rules」却少拦一条，是最不该出现的情况（#139）。
+func TestRuleCountMatchesTheRulesInTheEngine(t *testing.T) {
+	// 一条超长标签 + 两条正常域名：超长那条必须在校验时就出局，而不是
+	// 写进缓存之后被读回侧丢掉。
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("0.0.0.0 " + strings.Repeat("a", 64) + ".example.com\n" +
+			"0.0.0.0 ads.example.com\n0.0.0.0 tracker.example.com\n"))
+	}))
+	defer server.Close()
+
+	store, state := newRefreshFixture(t, FormatHosts)
+	state.Sources[0].URL = server.URL
+	refresher := NewRefresher(store, NewFetcher())
+
+	if err := refresher.Refresh(context.Background(), state, testSourceID); err != nil {
+		t.Fatalf("Refresh(): %v", err)
+	}
+	if state.Sources[0].RuleCount != 2 {
+		t.Fatalf("rule count = %d, want 2 (the over-long line must not be counted)", state.Sources[0].RuleCount)
+	}
+
+	state.Enabled = true
+	rules, issues := CompileRules(store, *state)
+	for _, issue := range issues {
+		if issue.Code == "cache_parse_errors" {
+			t.Fatalf("the cache we just wrote must not report parse errors: %+v", issue)
+		}
+	}
+	if len(rules.ZeroAddress) != state.Sources[0].RuleCount {
+		t.Fatalf("engine rules = %d, want the %d the source reports", len(rules.ZeroAddress), state.Sources[0].RuleCount)
+	}
+}
+
+// TestRefreshRefusesToWriteRulesItCannotReadBack 写缓存前的自检必须真的在写
+// 之前生效：过不了就失败，旧缓存与旧规则数原封不动（#139）。
+func TestRefreshRefusesToWriteRulesItCannotReadBack(t *testing.T) {
+	store, state := newRefreshFixture(t, FormatHosts)
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("0.0.0.0 ads.example.com\n"))
+	}))
+	defer first.Close()
+	state.Sources[0].URL = first.URL
+	if err := NewRefresher(store, NewFetcher()).Refresh(context.Background(), state, testSourceID); err != nil {
+		t.Fatalf("first refresh: %v", err)
+	}
+	previousCache, _, err := store.ReadCache(testSourceID)
+	if err != nil {
+		t.Fatalf("read cache: %v", err)
+	}
+
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("0.0.0.0 ads.example.com\n0.0.0.0 tracker.example.com\n"))
+	}))
+	defer second.Close()
+	state.Sources[0].URL = second.URL
+	refresher := NewRefresherWithOptions(store, NewFetcher(), RefresherOptions{
+		VerifyRules: func([]string) error { return errors.New("would not read back") },
+	})
+	if err := refresher.Refresh(context.Background(), state, testSourceID); err == nil {
+		t.Fatal("the refresh must fail when the rules could not be read back")
+	}
+
+	cache, _, err := store.ReadCache(testSourceID)
+	if err != nil {
+		t.Fatalf("read cache: %v", err)
+	}
+	if cache != previousCache {
+		t.Fatalf("cache = %q, want the previous one kept", cache)
+	}
+	source := state.Sources[0]
+	if source.RuleCount != 1 {
+		t.Fatalf("rule count = %d, want the previous 1", source.RuleCount)
+	}
+	if source.LastError == nil || !strings.Contains(*source.LastError, "would not read back") {
+		t.Fatalf("last error = %v, want the reason recorded", source.LastError)
 	}
 }

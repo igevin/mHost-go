@@ -29,6 +29,14 @@ type RefresherOptions struct {
 	AbsoluteMaxRules int
 	// Now 是时钟（测试里可以换）；nil 用 time.Now。
 	Now func() time.Time
+	// VerifyRules 是写缓存之前的自检；nil 用默认实现（写出去必须读得回来，
+	// 见 verifyCacheRoundTrip）。
+	//
+	// 平时用不到：解析出的域名已经过了与读回侧同一套校验。自检是最后一道
+	// 闸门 —— 哪天 RenderCache 或两侧解析器的口径又走岔了，宁可这次刷新失败
+	// （旧规则继续生效），也不能写一份自己读不回来的缓存。测试用它来验证
+	// 这道闸门真的在写之前生效。
+	VerifyRules func(domains []string) error
 }
 
 // Refresher 刷新来源：抓取 → 解析 → 校验 → 写缓存 → 更新来源记录。
@@ -63,6 +71,9 @@ func NewRefresherWithOptions(store *Store, fetcher *Fetcher, options RefresherOp
 	}
 	if options.Now == nil {
 		options.Now = time.Now
+	}
+	if options.VerifyRules == nil {
+		options.VerifyRules = verifyCacheRoundTrip
 	}
 	return &Refresher{store: store, fetcher: fetcher, options: options}
 }
@@ -162,6 +173,12 @@ func (r *Refresher) refresh(ctx context.Context, source *Source) error {
 			)
 		}
 		return fmt.Errorf("the source returned no rules (0 rules parsed); the previous rules are still in use")
+	}
+
+	// 写之前自检：写出去读不回来的规则宁可让这次刷新失败，也不能写进去
+	// 然后悄悄少拦（#139）。
+	if err := r.options.VerifyRules(parsed.Domains); err != nil {
+		return err
 	}
 
 	if err := r.store.WriteCache(source.ID, []byte(RenderCache(parsed.Domains))); err != nil {
