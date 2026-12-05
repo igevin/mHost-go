@@ -29,8 +29,9 @@ import (
 //     一条规则都没有；
 //   - 缓存里一条规则都没有（warning）：刷新不会写出这样的缓存，多半是
 //     被手工清空或被别的程序改写；
-//   - 缓存里有解析不了的行（warning）：缓存本该是规范化文本，出现坏行说明
-//     有人手工改过它；
+//   - 缓存里有解析不了的行（warning）：缓存本该是规范化文本，而且刷新器写
+//     之前会自检「写出去读得回来」，出现坏行说明它被手工改过或被别的程序
+//     改写过；
 //   - 缓存里一条规则都没有（warning）：刷新不会写出这样的缓存；
 //   - 来源没有 URL（warning）：它永远抓不到东西（已有的缓存规则照常加载）；
 //   - 白名单条目非法（warning）：其余条目照常生效。
@@ -93,10 +94,10 @@ func CompileRules(store *Store, state State) (Rules, []Issue) {
 				Code:     "cache_parse_errors",
 				Severity: SeverityWarning,
 				Message: fmt.Sprintf(
-					"source %q: %d lines in its cache could not be parsed (%d rules kept); the cache file was probably edited by hand",
+					"source %q: %d lines in its cache could not be parsed (%d rules kept); the cache file was changed by hand or by another program",
 					source.Name, parsed.ErrorCount, len(parsed.Domains),
 				),
-				Detail: "refresh the source to rewrite the cache",
+				Detail: "this app only ever writes rules it can read back, so these lines were not written by a refresh; refresh the source to rewrite the cache",
 			})
 		}
 		if len(parsed.Domains) == 0 {

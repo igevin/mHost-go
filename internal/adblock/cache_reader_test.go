@@ -43,6 +43,9 @@ func TestCacheReaderMatchesTheHostsParser(t *testing.T) {
 		"0.0.0.0 -dash.example.com\n0.0.0.0 dash-.example.com\n",
 		"0.0.0.0 .leading.example.com\n0.0.0.0 trailing.example.com.\n",
 		"0.0.0.0 xn--bcher-kva.example.com\n",
+		// 长度：两侧都必须判坏行（#139 之前只有缓存读取器判）。
+		"0.0.0.0 " + strings.Repeat("a", 64) + ".example.com\n",
+		"0.0.0.0 ok.example.com " + strings.Repeat("b", 64) + ".example.com\n",
 	}
 	for _, input := range inputs {
 		want := ParseHostsBlocklist(input)
@@ -61,8 +64,11 @@ func TestCacheReaderMatchesTheHostsParser(t *testing.T) {
 	}
 }
 
-// TestCacheReaderIsStricterWhereItShouldBe 两处有意的收紧：出现时必须是
+// TestCacheReaderIsStricterWhereItShouldBe 一处有意的收紧：出现时必须是
 // 「报出解析错误」，而不是被悄悄接受。
+//
+// 域名长度（标签 ≤ 63、整体 ≤ 253）**不再是**两侧的差异：抓取侧现在也按
+// RFC 1123 校验（#139），否则超长域名会被写进缓存、读回时整行丢掉。
 func TestCacheReaderIsStricterWhereItShouldBe(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -71,10 +77,6 @@ func TestCacheReaderIsStricterWhereItShouldBe(t *testing.T) {
 		{
 			name:  "non-ASCII whitespace is not a separator",
 			input: "0.0.0.0\u00a0ads.example.com\n",
-		},
-		{
-			name:  "over-long label",
-			input: "0.0.0.0 " + strings.Repeat("a", 64) + ".example.com\n",
 		},
 	}
 	for _, testCase := range tests {

@@ -148,6 +148,12 @@ UUID（`isUUID`，口径与 `internal/storage`、`internal/legacyprobe` 一致�
 RFC 1123 校验（字符集、标签结构、标签 ≤ 63、整体 ≤ 253、拒绝通配符与
 路径）。
 
+blocklist 的解析也走同一套校验（#139）：`ParseDomainsBlocklist` 一直用
+`NormalizeDomain`；`ParseHostsBlocklist` 以前只靠 hosts 解析器（不查长度），
+现在每个域名再过一遍 `NormalizeDomain`，非法域名所在的整行算一个错误、不
+产出域名 —— 与读缓存的 `parseCanonicalCache` 完全一致。刷新器写缓存之前
+还会自检「写出去读得回来」，过不了就让刷新失败（旧缓存继续生效）。
+
 去尾点而不是拒绝（源项目 issue #196 是拒绝）：DNS 里带尾点是合法的 FQDN
 写法，用户照着 `dig` 的输出抄一个 `example.com.` 进来很自然；引擎是字面
 匹配，带尾点的条目永远匹配不上 —— 与其让用户困惑「我明明加进白名单了」，
