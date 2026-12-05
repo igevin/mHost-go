@@ -1104,3 +1104,158 @@ func TestCloseStopsTheAutoRefresh(t *testing.T) {
 		t.Fatalf("the automatic refresh kept running after Close: %d -> %d", settled, hits.Load())
 	}
 }
+
+// —— 增量同步与锁外编译（#138）——
+
+// newServiceWithRules 建一个带缓存规则的服务（一个来源，N 条规则）。
+func newServiceWithRules(t *testing.T, ruleCount int, opts ...Option) (*Service, string) {
+	t.Helper()
+	directory := t.TempDir()
+	var builder strings.Builder
+	for index := 0; index < ruleCount; index++ {
+		fmt.Fprintf(&builder, "0.0.0.0 ads%d.example.com\n", index)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(builder.String()))
+	}))
+	t.Cleanup(server.Close)
+
+	service, err := New(directory, opts...)
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	t.Cleanup(func() { service.Close() })
+	source, err := service.AddSource(SourceInput{
+		Name:     "probe",
+		URL:      server.URL,
+		Response: adblock.ResponseZeroAddress,
+		Format:   adblock.FormatHosts,
+	})
+	if err != nil {
+		t.Fatalf("add source: %v", err)
+	}
+	if err := service.Refresh(context.Background(), source.ID); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	return service, source.ID
+}
+
+// TestWhitelistChangeDoesNotReadTheCaches 改白名单不能重读缓存：把缓存文件
+// 删掉再改白名单，引擎里的规则一条都不能少，也不能冒出「没有缓存」的
+// 问题（#138）。
+func TestWhitelistChangeDoesNotReadTheCaches(t *testing.T) {
+	service, sourceID := newServiceWithRules(t, 3)
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	before := service.View()
+
+	cachePath, err := adblock.NewStore(service.Directory()).CachePath(sourceID)
+	if err != nil {
+		t.Fatalf("cache path: %v", err)
+	}
+	if err := os.Remove(cachePath); err != nil {
+		t.Fatalf("remove cache: %v", err)
+	}
+
+	if err := service.AddWhitelist("ads1.example.com"); err != nil {
+		t.Fatalf("add whitelist: %v", err)
+	}
+	if err := service.RemoveWhitelist("ads1.example.com"); err != nil {
+		t.Fatalf("remove whitelist: %v", err)
+	}
+
+	after := service.View()
+	if after.ZeroAddress != before.ZeroAddress {
+		t.Fatalf("zero address rules = %d, want %d: 改白名单不能重读缓存", after.ZeroAddress, before.ZeroAddress)
+	}
+	for _, issue := range service.Issues() {
+		if issue.Code == "source_without_cache" || issue.Code == "source_without_rules" {
+			t.Fatalf("issue = %+v, want no cache-related issue: 改白名单没有读缓存", issue)
+		}
+	}
+}
+
+// TestTogglingDoesNotReadTheCaches 切开关同样不能重读缓存。
+func TestTogglingDoesNotReadTheCaches(t *testing.T) {
+	service, sourceID := newServiceWithRules(t, 3)
+	before := service.View()
+	cachePath, err := adblock.NewStore(service.Directory()).CachePath(sourceID)
+	if err != nil {
+		t.Fatalf("cache path: %v", err)
+	}
+	if err := os.Remove(cachePath); err != nil {
+		t.Fatalf("remove cache: %v", err)
+	}
+
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	if err := service.SetEnabled(false); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable again: %v", err)
+	}
+	if after := service.View(); after.ZeroAddress != before.ZeroAddress {
+		t.Fatalf("zero address rules = %d, want %d: 切开关不能重读缓存", after.ZeroAddress, before.ZeroAddress)
+	}
+	if service.Engine().Check("ads1.example.com") != adblock.ActionZeroAddress {
+		t.Fatal("the rules must still be in the engine after toggling")
+	}
+}
+
+// TestStateIsReadableWhileTheEngineIsBeingRebuilt 编译在状态锁之外做：编译
+// 卡住的时候界面照样能读状态（#138：自动刷新期间界面不卡）。
+func TestStateIsReadableWhileTheEngineIsBeingRebuilt(t *testing.T) {
+	compiling := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	// 只有被测的那次编译才卡住：构造服务时的首次同步不能卡。
+	var block atomic.Bool
+	service, sourceID := newServiceWithRules(t, 2, withCompiler(func(store *adblock.Store, state adblock.State) (adblock.Rules, []adblock.Issue) {
+		if block.Load() {
+			select {
+			case compiling <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+		return adblock.CompileRules(store, state)
+	}))
+
+	block.Store(true)
+	done := make(chan error, 1)
+	go func() {
+		done <- service.SetSourceEnabled(sourceID, false)
+	}()
+	select {
+	case <-compiling:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the compiler was never called")
+	}
+
+	read := make(chan struct{})
+	go func() {
+		_ = service.State()
+		_ = service.Issues()
+		close(read)
+	}()
+	select {
+	case <-read:
+	case <-time.After(2 * time.Second):
+		t.Fatal("State()/Issues() blocked while the engine was being rebuilt")
+	}
+
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("set source enabled: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the operation did not finish after the compiler was released")
+	}
+}

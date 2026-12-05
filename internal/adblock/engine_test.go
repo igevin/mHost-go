@@ -476,3 +476,113 @@ func TestActionString(t *testing.T) {
 		}
 	}
 }
+
+// —— 增量换入（#138）——
+
+// TestEngineSetEnabledKeepsTheRules 切开关不重建规则集：屏蔽规则与白名单
+// 原样沿用，裁决与全量 Apply 完全一样。
+func TestEngineSetEnabledKeepsTheRules(t *testing.T) {
+	rules := Rules{
+		ZeroAddress: []string{"ads.example.com", "tracker.example.net"},
+		NXDomain:    []string{"banner.example.org"},
+		Whitelist:   []string{"ads.example.com"},
+	}
+	queries := []string{"ads.example.com", "sub.ads.example.com", "banner.example.org", "other.example.com", ""}
+
+	incremental := NewEngine()
+	incremental.Apply(rules, false)
+	incremental.SetEnabled(true)
+	full := NewEngine()
+	full.Apply(rules, true)
+
+	for _, query := range queries {
+		if got, want := incremental.Check(query), full.Check(query); got != want {
+			t.Fatalf("query %q: incremental = %v, full = %v", query, got, want)
+		}
+	}
+	if incremental.View() != full.View() {
+		t.Fatalf("view = %+v, want %+v", incremental.View(), full.View())
+	}
+	if incremental.Stats() != full.Stats() {
+		t.Fatalf("stats = %+v, want %+v", incremental.Stats(), full.Stats())
+	}
+
+	// 关掉再打开，规则一条都不能少。
+	incremental.SetEnabled(false)
+	if incremental.Check("tracker.example.net") != ActionNone {
+		t.Fatal("a disabled engine must let everything through")
+	}
+	incremental.SetEnabled(true)
+	if incremental.Check("tracker.example.net") != ActionZeroAddress {
+		t.Fatal("re-enabling must not lose the rules")
+	}
+}
+
+// TestEngineSetWhitelistMatchesFullApply 换白名单不重建屏蔽规则：与全量
+// Apply 的裁决、计数器、View 完全一致（差分断言）。
+func TestEngineSetWhitelistMatchesFullApply(t *testing.T) {
+	rules := Rules{
+		ZeroAddress: []string{"ads.example.com", "tracker.example.net", "a.b.example.com"},
+		NXDomain:    []string{"banner.example.org", "ads.example.com"},
+	}
+	whitelists := [][]string{
+		nil,
+		{"ads.example.com"},
+		{"example.com"},
+		{"tracker.example.net", "banner.example.org"},
+		{"ADS.Example.COM."},
+		{"not-a-rule.example"},
+	}
+	queries := []string{
+		"ads.example.com", "sub.ads.example.com", "tracker.example.net", "banner.example.org",
+		"a.b.example.com", "b.example.com", "example.com", "other.example", "", ".",
+	}
+	for _, whitelist := range whitelists {
+		incremental := NewEngine()
+		incremental.Apply(rules, true)
+		incremental.SetWhitelist(whitelist)
+		full := NewEngine()
+		full.Apply(Rules{ZeroAddress: rules.ZeroAddress, NXDomain: rules.NXDomain, Whitelist: whitelist}, true)
+
+		for _, query := range queries {
+			if got, want := incremental.Check(query), full.Check(query); got != want {
+				t.Fatalf("whitelist %v, query %q: incremental = %v, full = %v", whitelist, query, got, want)
+			}
+		}
+		if incremental.View() != full.View() {
+			t.Fatalf("whitelist %v: view = %+v, want %+v", whitelist, incremental.View(), full.View())
+		}
+		if incremental.Stats() != full.Stats() {
+			t.Fatalf("whitelist %v: stats = %+v, want %+v", whitelist, incremental.Stats(), full.Stats())
+		}
+	}
+}
+
+// TestEngineIncrementalSwapsAreAtomic 增量换入与全量换入并发时，查询永远看
+// 到一套完整的规则与开关（要么旧的、要么新的）。
+func TestEngineIncrementalSwapsAreAtomic(t *testing.T) {
+	engine := NewEngine()
+	engine.Apply(Rules{ZeroAddress: []string{"ads.example.com"}}, true)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for index := 0; index < 2000; index++ {
+			engine.SetEnabled(index%2 == 0)
+			engine.SetWhitelist([]string{"ads.example.com"})
+		}
+	}()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case <-done:
+			return
+		case <-deadline:
+			t.Fatal("the incremental swaps did not finish in time")
+		default:
+		}
+		view := engine.View()
+		if view.ZeroAddress != 1 {
+			t.Fatalf("zero address rules = %d, want 1 at every moment", view.ZeroAddress)
+		}
+	}
+}

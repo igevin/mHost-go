@@ -51,3 +51,34 @@ func benchSync(b *testing.B, n int) {
 
 func BenchmarkSync100k(b *testing.B) { benchSync(b, 100_000) }
 func BenchmarkSync500k(b *testing.B) { benchSync(b, 500_000) }
+
+// benchRuleDomains 造 n 条规则域名。
+func benchRuleDomains(n int) []string {
+	domains := make([]string, 0, n)
+	for index := 0; index < n; index++ {
+		domains = append(domains, fmt.Sprintf("ad%d.tracker%d.example.com", index%97, index))
+	}
+	return domains
+}
+
+// BenchmarkSetWhitelist500k 增量换白名单：50 万条屏蔽规则原样沿用，只换
+// 白名单集合（#138）。对比 BenchmarkSync500k 的全量重建。
+func BenchmarkSetWhitelist500k(b *testing.B) {
+	engine := NewEngine()
+	engine.Apply(Rules{ZeroAddress: benchRuleDomains(500_000)}, true)
+	whitelist := []string{"ads1.example.com", "ads2.example.com"}
+	b.ResetTimer()
+	for index := 0; index < b.N; index++ {
+		engine.SetWhitelist(whitelist)
+	}
+}
+
+// BenchmarkSetEnabled500k 增量切开关：同样不碰规则集。
+func BenchmarkSetEnabled500k(b *testing.B) {
+	engine := NewEngine()
+	engine.Apply(Rules{ZeroAddress: benchRuleDomains(500_000)}, true)
+	b.ResetTimer()
+	for index := 0; index < b.N; index++ {
+		engine.SetEnabled(index%2 == 0)
+	}
+}

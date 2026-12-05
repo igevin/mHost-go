@@ -75,11 +75,19 @@ func TestCompileRulesWithoutTheMasterSwitch(t *testing.T) {
 	if len(issues) != 0 {
 		t.Fatalf("issues = %+v", issues)
 	}
-	if len(rules.ZeroAddress) != 0 || len(rules.NXDomain) != 0 {
-		t.Fatalf("block rules must be empty while disabled: %+v", rules)
+	// 关着也照样编译屏蔽规则（#138）：这样打开开关不需要重读缓存。关着
+	// 的时候引擎第一步就放行，规则只是留在内存里。
+	if len(rules.ZeroAddress) != 1 {
+		t.Fatalf("block rules must still be compiled while disabled: %+v", rules)
 	}
 	if len(rules.Whitelist) != 1 {
 		t.Fatalf("whitelist = %v", rules.Whitelist)
+	}
+
+	engine := NewEngine()
+	engine.Apply(rules, state.Enabled)
+	if action := engine.Check("ads.example.com"); action != ActionNone {
+		t.Fatalf("action = %v, want none while disabled", action)
 	}
 }
 
@@ -181,8 +189,9 @@ func TestCompileRulesFallsBackWhileDisabled(t *testing.T) {
 	state.Enabled = false
 
 	rules, issues := CompileRules(store, state)
-	if len(rules.ZeroAddress) != 0 {
-		t.Fatalf("block rules must stay empty while disabled: %+v", rules)
+	// 不认识的应答方式按「继续拦」兜底，关着也照样编译（#138）。
+	if len(rules.ZeroAddress) != 1 {
+		t.Fatalf("block rules must still be compiled while disabled: %+v", rules)
 	}
 	if len(issues) != 0 {
 		t.Fatalf("issues = %+v", issues)
@@ -264,11 +273,18 @@ func TestEngineSyncAppliesStateAtomically(t *testing.T) {
 	if engine.Enabled() {
 		t.Fatal("the engine must be disabled")
 	}
-	if engine.View().ZeroAddress != 0 {
-		t.Fatalf("view = %+v, want no block rules while disabled", engine.View())
+	// 规则留在引擎里（切开关不重读缓存，#138），但关着就是什么都不拦。
+	if engine.View().ZeroAddress != 2 {
+		t.Fatalf("view = %+v, want the rules kept while disabled", engine.View())
 	}
 	if action := engine.Check("ads.example.com"); action != ActionNone {
 		t.Fatalf("action = %v while disabled", action)
+	}
+
+	// 打开开关走增量路径：规则原样沿用，裁决立刻恢复。
+	engine.SetEnabled(true)
+	if action := engine.Check("ads.example.com"); action != ActionZeroAddress {
+		t.Fatalf("action = %v after re-enabling", action)
 	}
 }
 
@@ -463,5 +479,67 @@ func TestCacheParseErrorIssueSaysWhoChangedTheCache(t *testing.T) {
 	}
 	if !strings.Contains(found.Detail, "not written by a refresh") {
 		t.Fatalf("detail = %q, want it to say a refresh never writes such lines", found.Detail)
+	}
+}
+
+// TestCompileBlockRulesAndWhitelistSplit 拆成两个入口之后，合起来必须与
+// CompileRules 完全一致（#138：改白名单只编译白名单，不重读缓存）。
+func TestCompileBlockRulesAndWhitelistSplit(t *testing.T) {
+	store := NewStore(t.TempDir())
+	state := Default()
+	state.Enabled = true
+	state.Sources = append(state.Sources, Source{
+		ID:       testSourceID,
+		Name:     "probe",
+		URL:      "https://example.com/list.txt",
+		Enabled:  true,
+		Response: ResponseZeroAddress,
+		Format:   FormatHosts,
+	})
+	if err := store.WriteCache(testSourceID, []byte("0.0.0.0 ads.example.com\n0.0.0.0 tracker.example.net")); err != nil {
+		t.Fatalf("write cache: %v", err)
+	}
+	state.Whitelist = []string{"ads.example.com", "not a domain", "tracker.example.net"}
+
+	wantRules, wantIssues := CompileRules(store, state)
+
+	blockRules, blockIssues := CompileBlockRules(store, state)
+	whitelist, whitelistIssues := CompileWhitelist(state)
+	if len(blockRules.ZeroAddress) != len(wantRules.ZeroAddress) {
+		t.Fatalf("zero address = %v, want %v", blockRules.ZeroAddress, wantRules.ZeroAddress)
+	}
+	if len(whitelist) != len(wantRules.Whitelist) {
+		t.Fatalf("whitelist = %v, want %v", whitelist, wantRules.Whitelist)
+	}
+	combined := append(append([]Issue{}, blockIssues...), whitelistIssues...)
+	if len(combined) != len(wantIssues) {
+		t.Fatalf("issues = %+v, want %+v", combined, wantIssues)
+	}
+	for index := range wantIssues {
+		if combined[index].Code != wantIssues[index].Code || combined[index].Message != wantIssues[index].Message {
+			t.Fatalf("issue %d = %+v, want %+v", index, combined[index], wantIssues[index])
+		}
+	}
+}
+
+// TestCompileBlockRulesLoadsRulesEvenWhenDisabled 关着的时候也把屏蔽规则编译
+// 出来：这样打开开关不需要重读缓存（#138）。内存换「切开关不卡」。
+func TestCompileBlockRulesLoadsRulesEvenWhenDisabled(t *testing.T) {
+	store := NewStore(t.TempDir())
+	state := Default()
+	state.Sources = append(state.Sources, Source{
+		ID:       testSourceID,
+		Name:     "probe",
+		URL:      "https://example.com/list.txt",
+		Enabled:  true,
+		Response: ResponseZeroAddress,
+		Format:   FormatHosts,
+	})
+	if err := store.WriteCache(testSourceID, []byte("0.0.0.0 ads.example.com")); err != nil {
+		t.Fatalf("write cache: %v", err)
+	}
+	rules, _ := CompileBlockRules(store, state)
+	if len(rules.ZeroAddress) != 1 {
+		t.Fatalf("zero address = %v, want the rules loaded even while disabled", rules.ZeroAddress)
 	}
 }
