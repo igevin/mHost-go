@@ -4,7 +4,7 @@
 
 本项目计划使用 Go 和 [MyGo](https://github.com/egoist/mygo) 构建原生桌面应用。在延续源项目核心功能、数据兼容要求和安全边界的同时，重新设计视觉、信息架构与交互，不复刻旧版中不合理的 UI 和操作逻辑。
 
-> **当前状态：Phase 4 完成，DNS 模式可用。** 应用有两个工作台：Hosts（Profile 管理 + 改写 `/etc/hosts`，带预览、备份、读回验证与回滚）与 DNS（Profile 管理 + 域名 → IP 规则 + 启停 DNS 模式）。DNS 模式开启时接管系统 DNS（提权 proxy 转发 53 端口），未配置进 Profile 的域名照常透传给原来的上游 DNS —— **DNS 规则是补充，不是取代**。广告屏蔽（adblock）尚未实现。
+> **当前状态：Phase 4 完成、Phase 5 广告屏蔽已实现。** 应用有两个工作台：Hosts（Profile 管理 + 改写 `/etc/hosts`，带预览、备份、读回验证与回滚）与 DNS（Profile 管理 + 域名 → IP 规则 + 启停 DNS 模式 + **Ad Blocking**）。DNS 模式开启时接管系统 DNS（提权 proxy 转发 53 端口），未配置进 Profile 的域名照常透传给原来的上游 DNS —— **DNS 规则是补充，不是取代**。广告屏蔽绑定在 DNS 模式上：**只有 DNS 模式开着才生效**。
 >
 > 下载与安装见 [Releases](https://github.com/igevin/mHost-go/releases)；产物是 ad-hoc 自签名、未公证的包，首次启动 Gatekeeper 会拦一下（放行方式见 Release 说明）。
 
@@ -14,7 +14,7 @@
 
 - ✅ Hosts Profile 管理、导入导出、快照、Apply 和 Rollback。
 - ✅ DNS Profile、DNS 服务启停与系统 DNS 接管/恢复。
-- ⬜ 广告屏蔽（adblock）：源项目有，本项目计划绑定到 DNS 模式，尚未实现。
+- ✅ 广告屏蔽（adblock）：绑定 DNS 模式，blocklist 来源管理、白名单、自动刷新与统计。
 - ⬜ 托盘、窗口生命周期、设置和更新检查的部分收尾。
 - ✅ 兼容源项目的代表性存储格式，并保留关键默认值语义。
 
@@ -48,10 +48,27 @@ Phase 4 由 #68（DNS 内核）→ #69（提权 proxy 与系统 DNS 生命周期
 
 > ⚠️ **域名语义与源项目不同**：源项目里 `example.com` 含整棵子树；本项目 `example.com` 只匹配域名本身，要管子树请写 `.example.com` 或 `*.example.com`。迁移说明见 [DNS UI 文档](docs/phase-4/dns-ui-implementation.md#与源项目-mhost-的语义差异迁移必读)。
 
+## Phase 5：广告屏蔽（AdBlock）
+
+广告屏蔽绑定在 DNS 模式上：**DNS 模式没开时它一条也不拦**（页面会明说）。入口在 **DNS 页状态卡下面的「Ad Blocking」卡**（状态灯 + 一行状态 + Manage Ad Blocking 按钮），二级导航里也有同名入口，带同一套状态灯：灰=关、黄=开着但没在拦、绿=在拦。
+
+- **来源**：自己加 blocklist 地址，显式选格式（hosts / 一行一个域名）与应答方式（回 `0.0.0.0` 或 NXDOMAIN）；刷新失败保留旧规则并说明原因，「0 条规则」算失败，规则超限整份拒绝不截断；
+- **白名单最高优先**，其次 NXDOMAIN，再次 `0.0.0.0`，其余走上游；只拦 A/AAAA；
+- **查询顺序**：广告 → 本地 DNS 规则 → 缓存 → 上游。广告检查排在缓存之前，所以打开开关立刻生效，关掉立刻恢复（广告应答不进缓存）；
+- **与源项目兼容**：`adblock.json` 字段与缓存格式一致，两个应用共用同一个存储目录时互通。
+
+实现文档见 [Phase 5 文档](docs/phase-5/)：
+
+- [状态、来源与抓取](docs/phase-5/adblock-state-implementation.md)
+- [拦截引擎与 DNS server 接线](docs/phase-5/adblock-engine-implementation.md)
+- [服务层](docs/phase-5/adblock-service-implementation.md)
+- [UI](docs/phase-5/adblock-ui-implementation.md)
+
 ## 下一阶段
 
-- [#86：产品化减法](https://github.com/igevin/mHost-go/issues/86) —— 统一 Hosts / DNS 双模式体验，收敛工程复杂度（#91 → #95）。
-- 广告屏蔽（adblock）：绑定 DNS 模式，尚未实现。
+- [#109：AdBlock UI 与真机验收](https://github.com/igevin/mHost-go/issues/109) —— 真机验收清单与 6 条真机矩阵；
+- [#112：布局重排](https://github.com/igevin/mHost-go/issues/112)；
+- 托盘、窗口生命周期、设置和更新检查的收尾。
 
 Phase 0 已完成技术验证和行为基线，报告见 [Phase 0 报告](docs/phase-0/report.md)。
 
