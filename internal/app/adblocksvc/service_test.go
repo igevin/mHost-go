@@ -1259,3 +1259,251 @@ func TestStateIsReadableWhileTheEngineIsBeingRebuilt(t *testing.T) {
 		t.Fatal("the operation did not finish after the compiler was released")
 	}
 }
+
+// —— 增量改动不能被进行中的全量编译覆盖（#143 Review 🔴）——
+
+// blockingCompiler 造一个「第 N 次调用会卡住」的编译器。
+func blockingCompiler(blockOnCall int) (compile func(*adblock.Store, adblock.State) (adblock.Rules, []adblock.Issue), compiling chan struct{}, release func()) {
+	compiling = make(chan struct{}, 1)
+	released := make(chan struct{})
+	var once sync.Once
+	var calls atomic.Int32
+	compile = func(store *adblock.Store, state adblock.State) (adblock.Rules, []adblock.Issue) {
+		if int(calls.Add(1)) == blockOnCall {
+			select {
+			case compiling <- struct{}{}:
+			default:
+			}
+			<-released
+		}
+		return adblock.CompileRules(store, state)
+	}
+	release = func() { once.Do(func() { close(released) }) }
+	return compile, compiling, release
+}
+
+// TestTogglingSurvivesACompileInFlight 编译期间用户打开开关：编译结束后引擎
+// 必须还是开的。旧实现会把编译开始时那份旧快照（关）换进去，磁盘显示已
+// 开启、引擎却是关的。
+func TestTogglingSurvivesACompileInFlight(t *testing.T) {
+	compile, compiling, release := blockingCompiler(4)
+	t.Cleanup(release)
+	service, sourceID := newServiceWithRules(t, 2, withCompiler(compile))
+
+	// 第 4 次编译 = 这次全量同步（构造 1 次 + 加来源 1 次 + 刷新 1 次）。
+	// 用「来源保持启用」触发全量同步：规则不会因此消失。
+	full := make(chan error, 1)
+	go func() { full <- service.SetSourceEnabled(sourceID, true) }()
+	select {
+	case <-compiling:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the compiler was never called")
+	}
+
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+
+	release()
+	select {
+	case err := <-full:
+		if err != nil {
+			t.Fatalf("set source enabled: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the full sync did not finish")
+	}
+
+	if !service.Engine().Enabled() {
+		t.Fatal("the engine must stay enabled: 编译期间的开关改动不能被旧快照覆盖")
+	}
+	if service.Engine().Check("ads1.example.com") != adblock.ActionZeroAddress {
+		t.Fatal("the rules must still block after the compile")
+	}
+}
+
+// TestWhitelistChangeSurvivesACompileInFlight 编译期间加的白名单同样不能被
+// 编译结束时的旧白名单盖掉。
+func TestWhitelistChangeSurvivesACompileInFlight(t *testing.T) {
+	compile, compiling, release := blockingCompiler(4)
+	t.Cleanup(release)
+	service, sourceID := newServiceWithRules(t, 2, withCompiler(compile))
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+
+	full := make(chan error, 1)
+	go func() { full <- service.SetSourceEnabled(sourceID, true) }()
+	select {
+	case <-compiling:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the compiler was never called")
+	}
+
+	if err := service.AddWhitelist("ads1.example.com"); err != nil {
+		t.Fatalf("add whitelist: %v", err)
+	}
+
+	release()
+	select {
+	case err := <-full:
+		if err != nil {
+			t.Fatalf("set source enabled: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the full sync did not finish")
+	}
+
+	if got := service.Engine().View().Whitelist; got != 1 {
+		t.Fatalf("whitelist in the engine = %d, want 1: 编译期间的改动不能被覆盖", got)
+	}
+	if service.Engine().Check("ads1.example.com") != adblock.ActionNone {
+		t.Fatal("the whitelisted domain must not be blocked")
+	}
+}
+
+// TestConcurrentTogglesLeaveTheEngineMatchingTheDisk 并发切开关之后，引擎与
+// 落盘状态必须一致（#143 Review 🟡）。
+func TestConcurrentTogglesLeaveTheEngineMatchingTheDisk(t *testing.T) {
+	service, _ := newServiceWithRules(t, 2)
+	var group sync.WaitGroup
+	for index := 0; index < 16; index++ {
+		group.Add(1)
+		go func(even bool) {
+			defer group.Done()
+			for round := 0; round < 20; round++ {
+				if err := service.SetEnabled(even); err != nil {
+					t.Errorf("set enabled: %v", err)
+					return
+				}
+			}
+		}(index%2 == 0)
+	}
+	group.Wait()
+
+	if service.Engine().Enabled() != service.State().Enabled {
+		t.Fatalf("engine enabled = %v, state enabled = %v: 引擎必须跟磁盘一致",
+			service.Engine().Enabled(), service.State().Enabled)
+	}
+}
+
+// pauseFirstEngineApply 让「读完状态 → 写引擎」这段窗口在第一次调用时卡住，
+// 并把每次调用都记到通道里：测试据此判断「另一次调用有没有在窗口里挤进
+// 来」。
+func pauseFirstEngineApply(t *testing.T, service *Service) (calls <-chan struct{}, release func()) {
+	t.Helper()
+	signals := make(chan struct{}, 16)
+	released := make(chan struct{})
+	var releaseOnce sync.Once
+	var blockOnce sync.Once
+	service.beforeEngineApply = func() {
+		select {
+		case signals <- struct{}{}:
+		default:
+		}
+		blockOnce.Do(func() { <-released })
+	}
+	t.Cleanup(func() { releaseOnce.Do(func() { close(released) }) })
+	return signals, func() { releaseOnce.Do(func() { close(released) }) }
+}
+
+// TestEngineUpdatesAreSerializedAndUseTheLatestState 引擎更新必须串行，且每次
+// 写引擎用的都是**最新**状态：把「读完状态 → 写引擎」之间的窗口撑开，让
+// 另一次调用在窗口里把状态改掉（#143 Review 🔴/🟡）。
+func TestEngineUpdatesAreSerializedAndUseTheLatestState(t *testing.T) {
+	service, _ := newServiceWithRules(t, 2)
+	calls, release := pauseFirstEngineApply(t, service)
+
+	first := make(chan error, 1)
+	go func() { first <- service.SetEnabled(true) }()
+	select {
+	case <-calls:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the engine update did not go through the serialized path")
+	}
+
+	// 窗口里另一次调用把状态改成 false。
+	second := make(chan error, 1)
+	go func() { second <- service.SetEnabled(false) }()
+	waitFor(t, func() bool { return !service.State().Enabled }, "the second call never committed its state")
+
+	// 第一次调用还没写引擎：第二次调用**不能**挤到写引擎那一步。
+	select {
+	case <-calls:
+		t.Fatal("the second update reached the engine while the first one was still in flight: 引擎更新没有串行化")
+	case <-time.After(500 * time.Millisecond):
+	}
+
+	release()
+	for _, done := range []chan error{first, second} {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("set enabled: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("an engine update never finished")
+		}
+	}
+
+	if service.Engine().Enabled() != service.State().Enabled {
+		t.Fatalf("engine enabled = %v, state enabled = %v: 引擎必须跟最新状态一致",
+			service.Engine().Enabled(), service.State().Enabled)
+	}
+	if service.Engine().Enabled() {
+		t.Fatal("the later change (off) must win")
+	}
+}
+
+// TestWhitelistUpdatesAreSerialized 白名单的引擎更新同样要串行。
+func TestWhitelistUpdatesAreSerialized(t *testing.T) {
+	service, _ := newServiceWithRules(t, 2)
+	calls, release := pauseFirstEngineApply(t, service)
+
+	first := make(chan error, 1)
+	go func() { first <- service.AddWhitelist("ads1.example.com") }()
+	select {
+	case <-calls:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the whitelist update did not go through the serialized path")
+	}
+
+	second := make(chan error, 1)
+	go func() { second <- service.RemoveWhitelist("ads1.example.com") }()
+	waitFor(t, func() bool { return len(service.State().Whitelist) == 0 }, "the second call never committed its state")
+
+	select {
+	case <-calls:
+		t.Fatal("the second whitelist update reached the engine while the first was still in flight")
+	case <-time.After(500 * time.Millisecond):
+	}
+
+	release()
+	for _, done := range []chan error{first, second} {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("whitelist update: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("a whitelist update never finished")
+		}
+	}
+
+	if got := service.Engine().View().Whitelist; got != 0 {
+		t.Fatalf("whitelist in the engine = %d, want 0 (the later removal must win)", got)
+	}
+}
+
+// waitFor 有界地等一个条件成立。
+func waitFor(t *testing.T, condition func() bool, message string) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for !condition() {
+		select {
+		case <-deadline:
+			t.Fatal(message)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}

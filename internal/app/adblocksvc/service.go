@@ -109,8 +109,20 @@ type Service struct {
 	blockIssues     []adblock.Issue
 	whitelistIssues []adblock.Issue
 	// compileMu 串行化编译。编译在状态锁**之外**做（几十万条规则要几百
-	// 毫秒，不能把界面读状态堵住），但必须串行，而且只让最新状态生效。
+	// 毫秒，不能把界面读状态堵住），但必须串行。
 	compileMu sync.Mutex
+	// engineMu 串行化「读最新状态 → 写引擎」这一小段。
+	//
+	// 全量编译很长，中间用户可能切了开关、改了白名单（走增量路径，不等
+	// 编译）。谁最后写引擎，谁读到的就必须是**最新**状态 —— 否则编译结束时
+	// 那份旧快照会把用户刚做的改动盖掉（磁盘说已开启、引擎却是关的）。
+	//
+	// 锁序：compileMu → engineMu → mu。增量路径只拿 engineMu → mu。
+	engineMu sync.Mutex
+	// beforeEngineApply 在「读完最新状态、准备写引擎」的那一刻被调用（持有
+	// engineMu）。只给测试用：把这段窗口撑开，才能确定性地验证「引擎内容
+	// 永远等于最新状态」这条并发不变量。生产里是 nil。
+	beforeEngineApply func()
 	// compile 编译规则；测试可以换成能卡住的实现，验证编译期间状态锁是
 	// 松的。
 	compile func(store *adblock.Store, state adblock.State) (adblock.Rules, []adblock.Issue)
@@ -209,13 +221,42 @@ func (s *Service) syncEngine() {
 	s.mu.Unlock()
 
 	rules, issues := s.compile(s.store, state)
-	s.engine.Apply(rules, state.Enabled)
+	blockIssues, _ := splitIssues(issues)
 
-	blockIssues, whitelistIssues := splitIssues(issues)
+	// 编译期间状态可能又变了：开关与白名单必须在**最新**状态上取，屏蔽规则
+	// 用这次编译的结果（缓存是这次编译读的；期间来源变了会有下一次编译跟
+	// 上）。
+	s.engineMu.Lock()
+	defer s.engineMu.Unlock()
 	s.mu.Lock()
+	current := s.state
+	enabled := current.Enabled
+	whitelist, whitelistIssues := adblock.CompileWhitelist(current)
 	s.blockIssues = blockIssues
 	s.whitelistIssues = whitelistIssues
 	s.mu.Unlock()
+
+	rules.Whitelist = whitelist
+	s.runBeforeEngineApply()
+	s.engine.Apply(rules, enabled)
+}
+
+// runBeforeEngineApply 跑测试钩子（生产里什么都不做）。
+func (s *Service) runBeforeEngineApply() {
+	if s.beforeEngineApply != nil {
+		s.beforeEngineApply()
+	}
+}
+
+// applyEnabled 把引擎的开关对齐到最新状态。
+func (s *Service) applyEnabled() {
+	s.engineMu.Lock()
+	defer s.engineMu.Unlock()
+	s.mu.Lock()
+	enabled := s.state.Enabled
+	s.mu.Unlock()
+	s.runBeforeEngineApply()
+	s.engine.SetEnabled(enabled)
 }
 
 // splitIssues 把编译问题拆成「与来源、缓存有关」和「白名单」两份。
@@ -279,7 +320,7 @@ func (s *Service) SetEnabled(enabled bool) error {
 	}); err != nil {
 		return err
 	}
-	s.engine.SetEnabled(enabled)
+	s.applyEnabled()
 	return nil
 }
 
@@ -451,18 +492,22 @@ func (s *Service) AddWhitelist(raw string) error {
 	}); err != nil {
 		return err
 	}
-	s.syncWhitelist()
+	s.applyWhitelist()
 	return nil
 }
 
-// syncWhitelist 只重算白名单：编译白名单、换进引擎、更新白名单那一份问题。
-// 不读缓存（#138）。
-func (s *Service) syncWhitelist() {
+// applyWhitelist 只重算白名单：编译白名单、换进引擎、更新白名单那一份
+// 问题。不读缓存（#138）。
+func (s *Service) applyWhitelist() {
+	s.engineMu.Lock()
+	defer s.engineMu.Unlock()
+
 	s.mu.Lock()
-	state := cloneState(s.state)
+	state := s.state
 	s.mu.Unlock()
 
 	whitelist, issues := adblock.CompileWhitelist(state)
+	s.runBeforeEngineApply()
 	s.engine.SetWhitelist(whitelist)
 
 	s.mu.Lock()
@@ -487,7 +532,7 @@ func (s *Service) RemoveWhitelist(raw string) error {
 	}); err != nil {
 		return err
 	}
-	s.syncWhitelist()
+	s.applyWhitelist()
 	return nil
 }
 
