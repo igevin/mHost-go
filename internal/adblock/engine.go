@@ -193,6 +193,58 @@ func (e *Engine) Apply(rules Rules, enabled bool) {
 	e.current.Store(next)
 }
 
+// SetEnabled 只换开关：屏蔽规则与白名单原样沿用（不重读缓存、不重建规则
+// 集）。
+//
+// 开关是用户最常点的按钮，规则可能有几十万条 —— 切一次开关重建一遍规则集
+// 会让界面顿一下（#138）。这里换的仍然是一个不可变快照：规则集指针直接
+// 复用，所以「开关与规则一起生效」的不变量不变。
+func (e *Engine) SetEnabled(enabled bool) {
+	for {
+		current := e.current.Load()
+		if current == nil {
+			return
+		}
+		if current.enabled == enabled {
+			return
+		}
+		next := &snapshot{
+			enabled:    enabled,
+			zeroAddr:   current.zeroAddr,
+			nxdomain:   current.nxdomain,
+			whitelist:  current.whitelist,
+			blockRules: current.blockRules,
+		}
+		if e.current.CompareAndSwap(current, next) {
+			return
+		}
+	}
+}
+
+// SetWhitelist 只换白名单：屏蔽规则原样沿用（不重读缓存、不重建规则集）。
+//
+// 白名单是个位数到几百条的量级，换它不需要动几十万条屏蔽规则（#138）。
+// 传入的域名会照常规范化、去重、丢掉非法条目 —— 与 Apply 同一套口径。
+func (e *Engine) SetWhitelist(domains []string) {
+	whitelist := newRuleSet(domains)
+	for {
+		current := e.current.Load()
+		if current == nil {
+			return
+		}
+		next := &snapshot{
+			enabled:    current.enabled,
+			zeroAddr:   current.zeroAddr,
+			nxdomain:   current.nxdomain,
+			whitelist:  whitelist,
+			blockRules: current.blockRules,
+		}
+		if e.current.CompareAndSwap(current, next) {
+			return
+		}
+	}
+}
+
 // Check 裁决一个域名。
 //
 // 域名会被规范化（转小写、去掉结尾的点），所以调用方不用先处理。

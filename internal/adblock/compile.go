@@ -15,9 +15,10 @@ import (
 // hosts 文本）解析出的域名，按来源的 `Response` 分到 0.0.0.0 或 NXDOMAIN
 // 两套规则里。白名单来自状态，规范化后使用。
 //
-// 开关关闭时不装屏蔽规则（省内存：几十万条规则留在内存里没有意义），白名单
-// 照常编译 —— 白名单是用户配置，不该因为关着就丢。引擎的开关与规则在
-// `Apply` 里一起换，所以「关着」与「没有规则」不会分叉。
+// 开关关闭时**照样**装屏蔽规则：这样打开开关不需要重读缓存（#138）。关着
+// 的时候引擎的 `Check` 第一步就放行，规则留在内存里只是占内存（50 万条约
+// 28MB），换来的是「切开关不卡」。引擎的开关与规则在 `Apply` 里一起换，
+// 所以「关着」与「没有规则」不会分叉。
 //
 // 需要用户知道的事都作为 Issue 返回，一条都不静默。
 //
@@ -36,6 +37,18 @@ import (
 //   - 来源没有 URL（warning）：它永远抓不到东西（已有的缓存规则照常加载）；
 //   - 白名单条目非法（warning）：其余条目照常生效。
 func CompileRules(store *Store, state State) (Rules, []Issue) {
+	rules, issues := CompileBlockRules(store, state)
+	whitelist, whitelistIssues := CompileWhitelist(state)
+	rules.Whitelist = whitelist
+	return rules, append(issues, whitelistIssues...)
+}
+
+// CompileBlockRules 只编译屏蔽规则与来源相关的问题（要读缓存）。
+//
+// 与 CompileWhitelist 分开，是为了让「改白名单」这类不碰屏蔽规则的改动
+// 不必重读全部缓存（#138）：白名单增删只走 CompileWhitelist + 引擎的
+// `SetWhitelist`。
+func CompileBlockRules(store *Store, state State) (Rules, []Issue) {
 	if store == nil {
 		return Rules{}, []Issue{{
 			Code:     "no_store",
@@ -119,10 +132,6 @@ func CompileRules(store *Store, state State) (Rules, []Issue) {
 			response = ResponseZeroAddress
 		}
 
-		// 开关关着时不装屏蔽规则（省内存）。
-		if !state.Enabled {
-			continue
-		}
 		if response == ResponseNXDomain {
 			rules.NXDomain = append(rules.NXDomain, parsed.Domains...)
 		} else {
@@ -130,10 +139,12 @@ func CompileRules(store *Store, state State) (Rules, []Issue) {
 		}
 	}
 
-	whitelist, whitelistIssues := NormalizeWhitelist(state.Whitelist)
-	rules.Whitelist = whitelist
-	issues = append(issues, whitelistIssues...)
 	return rules, issues
+}
+
+// CompileWhitelist 只编译白名单：不需要存储目录，不读任何缓存。
+func CompileWhitelist(state State) ([]string, []Issue) {
+	return NormalizeWhitelist(state.Whitelist)
 }
 
 // Sync 按状态重建引擎：编译规则并原子换入（规则与开关一起生效）。

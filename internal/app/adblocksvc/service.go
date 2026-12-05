@@ -99,11 +99,33 @@ type Service struct {
 	tick      func(hours int) time.Duration
 	idle      time.Duration
 
-	// mu 保护 state 与两份 issues。
+	// mu 保护 state 与三份 issues。
 	mu         sync.Mutex
 	state      adblock.State
 	loadIssues []adblock.Issue
-	syncIssues []adblock.Issue
+	// blockIssues 是上一次全量编译里与来源、缓存有关的问题；whitelistIssues
+	// 是白名单的问题。分开存：改白名单只重算白名单那一份，不重读缓存
+	// （#138）。
+	blockIssues     []adblock.Issue
+	whitelistIssues []adblock.Issue
+	// compileMu 串行化编译。编译在状态锁**之外**做（几十万条规则要几百
+	// 毫秒，不能把界面读状态堵住），但必须串行。
+	compileMu sync.Mutex
+	// engineMu 串行化「读最新状态 → 写引擎」这一小段。
+	//
+	// 全量编译很长，中间用户可能切了开关、改了白名单（走增量路径，不等
+	// 编译）。谁最后写引擎，谁读到的就必须是**最新**状态 —— 否则编译结束时
+	// 那份旧快照会把用户刚做的改动盖掉（磁盘说已开启、引擎却是关的）。
+	//
+	// 锁序：compileMu → engineMu → mu。增量路径只拿 engineMu → mu。
+	engineMu sync.Mutex
+	// beforeEngineApply 在「读完最新状态、准备写引擎」的那一刻被调用（持有
+	// engineMu）。只给测试用：把这段窗口撑开，才能确定性地验证「引擎内容
+	// 永远等于最新状态」这条并发不变量。生产里是 nil。
+	beforeEngineApply func()
+	// compile 编译规则；测试可以换成能卡住的实现，验证编译期间状态锁是
+	// 松的。
+	compile func(store *adblock.Store, state adblock.State) (adblock.Rules, []adblock.Issue)
 	// closed 用原子量而不是状态锁：退出清理不能被一次卡住的抓取拖住。
 	closed atomic.Bool
 
@@ -140,6 +162,9 @@ func New(dataDir string, options ...Option) (*Service, error) {
 	if service.fetcher == nil {
 		service.fetcher = adblock.NewFetcher()
 	}
+	if service.compile == nil {
+		service.compile = adblock.CompileRules
+	}
 	service.refresher = adblock.NewRefresherWithOptions(service.store, service.fetcher, adblock.RefresherOptions{
 		Now: service.now,
 	})
@@ -173,8 +198,80 @@ func New(dataDir string, options ...Option) (*Service, error) {
 	}
 	service.state = state
 	service.loadIssues = append(loadIssues, issues...)
-	service.syncIssues = service.engine.Sync(service.store, state)
+	service.syncEngine()
 	return service, nil
+}
+
+// withCompiler 换编译器（测试用：验证编译期间状态锁是松的）。
+func withCompiler(compile func(store *adblock.Store, state adblock.State) (adblock.Rules, []adblock.Issue)) Option {
+	return func(s *Service) { s.compile = compile }
+}
+
+// syncEngine 全量编译并换入引擎。
+//
+// 编译在状态锁之外做：锁内拷一份状态，锁外读缓存、建规则集，锁内只把
+// 问题存回去（#138）。compileMu 保证串行，且后进来的编译读到的是更新的
+// 状态 —— 最终生效的一定是最新状态。
+func (s *Service) syncEngine() {
+	s.compileMu.Lock()
+	defer s.compileMu.Unlock()
+
+	s.mu.Lock()
+	state := cloneState(s.state)
+	s.mu.Unlock()
+
+	rules, issues := s.compile(s.store, state)
+	blockIssues, _ := splitIssues(issues)
+
+	// 编译期间状态可能又变了：开关与白名单必须在**最新**状态上取，屏蔽规则
+	// 用这次编译的结果（缓存是这次编译读的；期间来源变了会有下一次编译跟
+	// 上）。
+	s.engineMu.Lock()
+	defer s.engineMu.Unlock()
+	s.mu.Lock()
+	current := s.state
+	enabled := current.Enabled
+	whitelist, whitelistIssues := adblock.CompileWhitelist(current)
+	s.blockIssues = blockIssues
+	s.whitelistIssues = whitelistIssues
+	s.mu.Unlock()
+
+	rules.Whitelist = whitelist
+	s.runBeforeEngineApply()
+	s.engine.Apply(rules, enabled)
+}
+
+// runBeforeEngineApply 跑测试钩子（生产里什么都不做）。
+func (s *Service) runBeforeEngineApply() {
+	if s.beforeEngineApply != nil {
+		s.beforeEngineApply()
+	}
+}
+
+// applyEnabled 把引擎的开关对齐到最新状态。
+func (s *Service) applyEnabled() {
+	s.engineMu.Lock()
+	defer s.engineMu.Unlock()
+	s.mu.Lock()
+	enabled := s.state.Enabled
+	s.mu.Unlock()
+	s.runBeforeEngineApply()
+	s.engine.SetEnabled(enabled)
+}
+
+// splitIssues 把编译问题拆成「与来源、缓存有关」和「白名单」两份。
+//
+// 白名单问题由 CompileWhitelist 单独算得出来；这里按问题码分，而不是按
+// 顺序切 —— 顺序会随编译器的实现变化而悄悄错位。
+func splitIssues(issues []adblock.Issue) (block, whitelist []adblock.Issue) {
+	for _, issue := range issues {
+		if issue.Code == "invalid_whitelist_entry" {
+			whitelist = append(whitelist, issue)
+			continue
+		}
+		block = append(block, issue)
+	}
+	return block, whitelist
 }
 
 // Directory 返回状态与缓存所在的目录。
@@ -205,18 +302,26 @@ func (s *Service) State() adblock.State {
 func (s *Service) Issues() []adblock.Issue {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	issues := make([]adblock.Issue, 0, len(s.loadIssues)+len(s.syncIssues))
+	issues := make([]adblock.Issue, 0, len(s.loadIssues)+len(s.blockIssues)+len(s.whitelistIssues))
 	issues = append(issues, s.loadIssues...)
-	issues = append(issues, s.syncIssues...)
+	issues = append(issues, s.blockIssues...)
+	issues = append(issues, s.whitelistIssues...)
 	return issues
 }
 
 // SetEnabled 开或关广告屏蔽。
+//
+// 走增量路径：只换引擎的开关，规则原样沿用（不重读缓存、不重建规则集，
+// #138）。开关是用户最常点的按钮，规则可能有几十万条。
 func (s *Service) SetEnabled(enabled bool) error {
-	return s.commit(func(state *adblock.State) error {
+	if err := s.commitState(func(state *adblock.State) error {
 		state.Enabled = enabled
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	s.applyEnabled()
+	return nil
 }
 
 // SetAutoRefresh 设置自动刷新开关与间隔（小时）。间隔 0 表示不自动刷新。
@@ -333,9 +438,7 @@ func (s *Service) UpdateSource(sourceID string, input SourceInput) error {
 		}
 		// 缓存已经删了、状态没改成：引擎要跟磁盘一致（旧规则不能继续在
 		// 引擎里冒充「当前来源的规则」）。
-		s.mu.Lock()
-		s.syncIssues = s.engine.Sync(s.store, s.state)
-		s.mu.Unlock()
+		s.syncEngine()
 		return fmt.Errorf("the old cache was removed but the source could not be updated: %w", err)
 	}
 	return nil
@@ -378,7 +481,7 @@ func (s *Service) AddWhitelist(raw string) error {
 	if err != nil {
 		return fmt.Errorf("invalid whitelist entry: %w", err)
 	}
-	return s.commit(func(state *adblock.State) error {
+	if err := s.commitState(func(state *adblock.State) error {
 		for _, existing := range state.Whitelist {
 			if existing == domain {
 				return fmt.Errorf("%q is already in the whitelist", domain)
@@ -386,7 +489,30 @@ func (s *Service) AddWhitelist(raw string) error {
 		}
 		state.Whitelist = append(state.Whitelist, domain)
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	s.applyWhitelist()
+	return nil
+}
+
+// applyWhitelist 只重算白名单：编译白名单、换进引擎、更新白名单那一份
+// 问题。不读缓存（#138）。
+func (s *Service) applyWhitelist() {
+	s.engineMu.Lock()
+	defer s.engineMu.Unlock()
+
+	s.mu.Lock()
+	state := s.state
+	s.mu.Unlock()
+
+	whitelist, issues := adblock.CompileWhitelist(state)
+	s.runBeforeEngineApply()
+	s.engine.SetWhitelist(whitelist)
+
+	s.mu.Lock()
+	s.whitelistIssues = issues
+	s.mu.Unlock()
 }
 
 // RemoveWhitelist 把一个域名从白名单里去掉。
@@ -395,7 +521,7 @@ func (s *Service) RemoveWhitelist(raw string) error {
 	if err != nil {
 		return fmt.Errorf("invalid whitelist entry: %w", err)
 	}
-	return s.commit(func(state *adblock.State) error {
+	if err := s.commitState(func(state *adblock.State) error {
 		for index, existing := range state.Whitelist {
 			if existing == domain {
 				state.Whitelist = append(state.Whitelist[:index], state.Whitelist[index+1:]...)
@@ -403,7 +529,11 @@ func (s *Service) RemoveWhitelist(raw string) error {
 			}
 		}
 		return fmt.Errorf("%q is not in the whitelist", domain)
-	})
+	}); err != nil {
+		return err
+	}
+	s.applyWhitelist()
+	return nil
 }
 
 // Refresh 刷新一个来源。
@@ -434,24 +564,46 @@ func (s *Service) Refresh(ctx context.Context, sourceID string) error {
 
 	refreshErr := s.refresher.Refresh(ctx, &working, sourceID)
 
+	outcome, saveErr := s.applyRefreshResult(sourceID, startedWith, working)
+	// 引擎跟磁盘走：缓存已经写好了，存不下状态也不能让规则和缓存对不上。
+	// 编译在状态锁之外做（#138）：几十万条规则要几百毫秒，不能把界面读
+	// 状态堵住。
+	s.syncEngine()
+	if outcome != nil {
+		return outcome
+	}
+	if refreshErr != nil {
+		return refreshErr
+	}
+	if saveErr != nil {
+		return fmt.Errorf("the rules were fetched but the state could not be saved: %w", saveErr)
+	}
+	return nil
+}
+
+// applyRefreshResult 在锁内把抓取结果写回状态。
+//
+// 返回两个错误：outcome 是这次刷新要报给调用方的（来源被删、被改）；
+// saveErr 是「规则抓到了但状态存不下」。两者都为 nil 表示状态已经更新。
+func (s *Service) applyRefreshResult(sourceID string, startedWith adblock.Source, working adblock.State) (outcome error, saveErr error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
 	index := indexOfSource(&s.state, sourceID)
 	if index < 0 {
 		// 抓取期间来源被删了：刚写进去的缓存没人清理，会留下孤儿文件。
 		// 删掉它，并当作失败处理。
 		if err := s.store.DeleteCache(sourceID); err != nil {
-			return fmt.Errorf("%w: it was removed while it was being refreshed (and its cache could not be deleted: %v)", ErrSourceNotFound, err)
+			return fmt.Errorf("%w: it was removed while it was being refreshed (and its cache could not be deleted: %v)", ErrSourceNotFound, err), nil
 		}
-		s.syncIssues = s.engine.Sync(s.store, s.state)
-		return fmt.Errorf("%w: it was removed while it was being refreshed", ErrSourceNotFound)
+		return fmt.Errorf("%w: it was removed while it was being refreshed", ErrSourceNotFound), nil
 	}
 	if current := s.state.Sources[index]; current.URL != startedWith.URL || current.Format != startedWith.Format {
 		// 抓取期间用户换了地址或格式：抓到的规则属于旧来源，不能冒充新
 		// 来源的规则生效 —— 否则用户以为换到了新列表，拦的还是旧列表，
 		// 而界面上显示「刚刚抓取成功」。
 		if err := s.store.DeleteCache(sourceID); err != nil {
-			return fmt.Errorf("the source was changed while it was being refreshed, and the fetched rules could not be discarded: %w", err)
+			return fmt.Errorf("the source was changed while it was being refreshed, and the fetched rules could not be discarded: %w", err), nil
 		}
 		message := "the source was changed while it was being refreshed; the fetched rules were discarded"
 		failedAt := s.now().UTC()
@@ -465,9 +617,9 @@ func (s *Service) Refresh(ctx context.Context, sourceID string) error {
 		if err := s.store.Save(next); err == nil {
 			s.state = next
 		}
-		s.syncIssues = s.engine.Sync(s.store, s.state)
-		return errors.New(message)
+		return errors.New(message), nil
 	}
+
 	next := cloneState(s.state)
 	fetched := working.FindSource(sourceID)
 	if fetched != nil {
@@ -481,19 +633,11 @@ func (s *Service) Refresh(ctx context.Context, sourceID string) error {
 		target.LastRefreshDurationMS = fetched.LastRefreshDurationMS
 		target.LastRefreshFailedAt = fetched.LastRefreshFailedAt
 	}
-	saveErr := s.store.Save(next)
-	if saveErr == nil {
-		s.state = next
+	if err := s.store.Save(next); err != nil {
+		return nil, err
 	}
-	// 引擎跟磁盘走：缓存已经写好了，存不下状态也不能让规则和缓存对不上。
-	s.syncIssues = s.engine.Sync(s.store, s.state)
-	if refreshErr != nil {
-		return refreshErr
-	}
-	if saveErr != nil {
-		return fmt.Errorf("the rules were fetched but the state could not be saved: %w", saveErr)
-	}
-	return nil
+	s.state = next
+	return nil, nil
 }
 
 // RefreshAll 依次刷新所有启用的来源。上下文取消后不再继续。
@@ -582,11 +726,14 @@ func (s *Service) autoRefreshLoop(ctx context.Context) {
 	}
 }
 
-// commit 在锁内做「拷贝 → 改 → 落盘 → 换入 → 同步引擎」。
+// commitState 在锁内做「拷贝 → 改 → 落盘 → 换入」，**不同步引擎**。
 //
 // 落盘失败时内存状态不变：界面上「改了」而磁盘上没改，下一次启动就回到
 // 旧值，那比直接报错更糟。
-func (s *Service) commit(mutate func(*adblock.State) error) error {
+//
+// 引擎由调用方决定怎么同步：改屏蔽规则的走 commit（全量编译），改开关、
+// 白名单的走增量路径（#138）。
+func (s *Service) commitState(mutate func(*adblock.State) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := cloneState(s.state)
@@ -597,7 +744,15 @@ func (s *Service) commit(mutate func(*adblock.State) error) error {
 		return fmt.Errorf("save the ad block state: %w", err)
 	}
 	s.state = next
-	s.syncIssues = s.engine.Sync(s.store, next)
+	return nil
+}
+
+// commit 改状态并全量同步引擎（改了来源、缓存会变）。
+func (s *Service) commit(mutate func(*adblock.State) error) error {
+	if err := s.commitState(mutate); err != nil {
+		return err
+	}
+	s.syncEngine()
 	return nil
 }
 
