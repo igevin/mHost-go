@@ -1,6 +1,9 @@
 package dnsstatus
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestEvaluateOffWhenNothingIsRunning(t *testing.T) {
 	verdict := Evaluate(Snapshot{})
@@ -178,5 +181,17 @@ func TestEvaluateDoesNotComplainAboutTheUpstreamWhenOff(t *testing.T) {
 	verdict := Evaluate(Snapshot{Running: false})
 	if verdict.State != StateOff {
 		t.Fatalf("state = %q, want %q", verdict.State, StateOff)
+	}
+}
+
+// TestDescribeUpstreamTierLastKnown 沿用上一次读到的上游时，来源不能显示成
+// 某一层（live / manual / dhcp）：那会让人以为上游是刚刚读到的（#136 Review）。
+func TestDescribeUpstreamTierLastKnown(t *testing.T) {
+	got := DescribeUpstreamTier("last_known")
+	if got == "" {
+		t.Fatal("the last known tier must have a readable description")
+	}
+	if !strings.Contains(got, "could not be re-read") {
+		t.Fatalf("description = %q, want it to say the upstream could not be re-read", got)
 	}
 }

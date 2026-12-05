@@ -283,3 +283,25 @@ func TestDNSStatusViewShowsTransientProgress(t *testing.T) {
 		t.Fatalf("progress = %q", view.Progress)
 	}
 }
+
+// TestDNSStatusViewExplainsAnUpstreamThatCouldNotBeReRead 上游没能重新读到、
+// 沿用的那份可能已经失效时，状态卡要有一条警告行（#136 Review 🟡）。
+func TestDNSStatusViewExplainsAnUpstreamThatCouldNotBeReRead(t *testing.T) {
+	model := &DNSWorkbenchModel{
+		Verdict: dnsstatus.Verdict{State: dnsstatus.StateRunning},
+		Status:  dnsruntime.Status{UpstreamNote: "The upstream DNS could not be re-read; still using the one read earlier, which may be out of date."},
+	}
+	view := model.dnsStatusView()
+	found := false
+	for _, warning := range view.Warnings {
+		if strings.Contains(warning, "could not be re-read") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("warnings = %v, want a line about the upstream that could not be re-read", view.Warnings)
+	}
+	if light := dnsLightState(view); light != lightWarning {
+		t.Fatalf("light = %v, want a warning light", light)
+	}
+}

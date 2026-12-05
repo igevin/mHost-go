@@ -203,6 +203,8 @@ func DescribeUpstreamTier(tier string) string {
 		return "the current system settings"
 	case "public":
 		return "the public DNS fallback"
+	case "last_known":
+		return "the last upstream we could read (it could not be re-read)"
 	default:
 		return ""
 	}
