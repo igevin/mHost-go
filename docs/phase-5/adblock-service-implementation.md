@@ -161,6 +161,20 @@
 缓存放在数据目录根（`adblock.json` + `adblock-cache/`），与源项目同一
 布局。
 
+## 全链路回归（#141）
+
+`e2e_test.go`：真实 HTTP 抓取 → 缓存文件 → 编译 → 引擎 → **真实 UDP DNS
+应答**（上游也是一个真实的 UDP DNS 服务器）。每一段都有测试，但段与段之间
+的缝以前没人守 —— #139 那种「抓到了、写了缓存、读回来少一条」只能靠真机
+发现。
+
+覆盖：两种 blocklist 格式、0.0.0.0 与 NXDOMAIN 两种应答、后缀匹配、AAAA
+命中 IPv4 规则回 NXDOMAIN、白名单最高优先、开关打开立刻生效（即使答案已进
+DNS 缓存）、关掉立刻恢复、`rule_count` 与引擎规则数一致、统计计数器。
+
+把 `RenderCache` 或 `parseCanonicalCache` 改坏、抓取侧回到不查长度、白名单
+不再最高优先、开关不接引擎 —— 这条测试都会红（5 条变异验证过）。
+
 ## 测试
 
 `internal/app/adblocksvc/service_test.go`（17 个用例）：
