@@ -58,3 +58,40 @@ func TestHostsWorkbenchKeepsEditorFocusWhenProblemsAppearAndDisappear(t *testing
 		t.Error("editor lost focus when the problems panel disappeared")
 	}
 }
+
+// 有诊断时，problems 分隔条必须仍然可以拖动并把结果留到下一帧：
+// SplitVerticalPercent 拿到的是占比的指针，拖动写回它；View 每帧重建
+// 局部变量会把用户拖出来的位置吃掉。
+func TestHostsWorkbenchProblemsDividerDragPersists(t *testing.T) {
+	model := newTestHostsWorkbench(demo.NewHostsService())
+	loadAndSelect(t, model, "dev")
+	tester := ui.NewTester(model.View, 1120, 760)
+	model.Editor.Select(0, 0)
+	model.Editor.Insert("not-an-ip\n")
+	tester.Frame()
+	if !tester.HasText("Problems (1)") {
+		t.Fatalf("problems panel missing: %q", tester.Texts())
+	}
+	status, ok := tester.Find("Cmd-F find · your edits update the preview")
+	if !ok {
+		t.Fatalf("editor status row missing: %q", tester.Texts())
+	}
+	problems, ok := tester.Find("Problems (1)")
+	if !ok {
+		t.Fatalf("problems header missing: %q", tester.Texts())
+	}
+	dividerY := (status.Y + status.H + problems.Y) / 2
+	before := model.ProblemsSplit
+	tester.Press(600, dividerY)
+	tester.Move(600, dividerY+80)
+	tester.Release(600, dividerY+80)
+	tester.Frame()
+	if model.ProblemsSplit == before {
+		t.Fatalf("dragging the problems divider did nothing: ProblemsSplit stayed %v", before)
+	}
+	dragged := model.ProblemsSplit
+	tester.Frame()
+	if model.ProblemsSplit != dragged {
+		t.Fatalf("dragged divider position lost on the next frame: %v -> %v", dragged, model.ProblemsSplit)
+	}
+}

@@ -89,7 +89,14 @@ type HostsWorkbenchModel struct {
 	// ProblemsSplit is the editor's share (percent) of the vertical split
 	// between the editor and the problems panel; the user drags the divider
 	// to resize, and the value persists across frames and profile switches.
+	// The split itself is always built (see View): an editor whose place in
+	// the tree changes loses the keyboard focus.
 	ProblemsSplit float32
+	// problemsCollapsedSplit is the editor's share while there is no
+	// diagnostic at all: the split stays, its second pane collapses. Kept
+	// apart from ProblemsSplit so a drag of the collapsed divider never
+	// overwrites the size the user chose for the panel.
+	problemsCollapsedSplit float32
 	// PreviewSplit is the editor's share (percent) when a staged preview is
 	// shown beside the editor, so a problem can be fixed without leaving the
 	// preview context.

@@ -109,15 +109,18 @@ func (m *HostsWorkbenchModel) View(c *ui.Context) {
 					// （没有问题时裸挂编辑器、有问题时多包一层 Split），
 					// 编辑器的 id 会变、state 被 prune、键盘焦点被清空 ——
 					// 打字时出现或消失一条报错就会打断输入。
-					// 所以始终走同一个 SplitVerticalPercent，只让下面的占比与
-					// 内容随诊断数变化：有问题时 problems 面板在自己的格子里
-					// 滚动、不会随诊断条数撑高，分隔条可拖；没问题时那一格
-					// 收到底（占比 100），把空间全留给编辑器。
-					problemsShare := m.ProblemsSplit
+					// 所以始终走同一个 SplitVerticalPercent，只让下面那格的占比
+					// 与内容随诊断数变化：有问题时 problems 面板在自己的格子里
+					// 滚动、不会随诊断条数撑高，分隔条可拖且拖动结果跨帧保留；
+					// 没问题时那格收到底（占比 100），把空间留给编辑器。
+					// 占比必须传常驻字段的指针：SplitVerticalPercent 把拖动结果
+					// 写回它，每帧现造的局部变量会把用户拖出来的位置吃掉。
+					editorShare := &m.ProblemsSplit
 					if len(m.Editor.Diagnostics()) == 0 {
-						problemsShare = 100
+						m.problemsCollapsedSplit = 100
+						editorShare = &m.problemsCollapsedSplit
 					}
-					ui.SplitVerticalPercent(c, &problemsShare, func() {
+					ui.SplitVerticalPercent(c, editorShare, func() {
 						m.editorOrPreview(c)
 					}, func() {
 						if len(m.Editor.Diagnostics()) > 0 {
