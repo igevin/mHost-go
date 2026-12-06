@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1020,5 +1022,99 @@ func TestAlphaModelCloseWithoutAdBlock(t *testing.T) {
 	model := NewAlphaModel(&alphaboot.Result{Service: hostsService}, nil)
 	if err := model.Close(); err != nil {
 		t.Fatalf("close: %v", err)
+	}
+}
+
+// sourceFuncBody 从同包的源文件里截出一个函数的源码（到顶层右花括号为止），
+// 给「页面源码层面」的护栏测试用。
+func sourceFuncBody(t *testing.T, file, signature string) string {
+	t.Helper()
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("cannot locate the package directory")
+	}
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(thisFile), file))
+	if err != nil {
+		t.Fatalf("read %s: %v", file, err)
+	}
+	source := string(data)
+	start := strings.Index(source, signature)
+	if start < 0 {
+		t.Fatalf("%s does not contain %q", file, signature)
+	}
+	rest := source[start:]
+	end := strings.Index(rest, "\n}\n")
+	if end < 0 {
+		t.Fatalf("cannot find the end of %q", signature)
+	}
+	return rest[:end+3]
+}
+
+// TestAuxPagesUseTheSharedContainers 源码层面的护栏（#151）：
+// History 的备份列表要放进滚动容器、Restore 确认弹层挂在滚动容器之外；
+// Data 页走 pageColumn，不再手写一遍页面内边距。
+func TestAuxPagesUseTheSharedContainers(t *testing.T) {
+	history := sourceFuncBody(t, "alpha_shell.go", "func (m *AlphaModel) historyView(")
+	scroll := strings.Index(history, "ui.Scroll(")
+	dialog := strings.Index(history, "m.restoreConfirmDialog(c)")
+	header := strings.Index(history, "pageHeader(c, \"History\"")
+	if scroll < 0 {
+		t.Fatal("historyView must put the backup list inside a scroll container")
+	}
+	if dialog < 0 || dialog < scroll {
+		t.Fatalf("the restore dialog must be rendered after (outside) the scroll container: scroll=%d dialog=%d", scroll, dialog)
+	}
+	// 标题与 Refresh 按钮要留在滚动容器外面：列表一长，刷新入口不能跟着
+	// 滚出视野（#151 review）。
+	if header < 0 || header > scroll {
+		t.Fatalf("the page header must stay outside the scroll container: header=%d scroll=%d", header, scroll)
+	}
+
+	data := sourceFuncBody(t, "alpha_shell.go", "func (m *AlphaModel) dataView(")
+	if !strings.Contains(data, "pageColumn(c)") {
+		t.Error("dataView must use pageColumn")
+	}
+	if strings.Contains(data, "Padding(16, 20)") {
+		t.Error("dataView must not hand-roll the page padding")
+	}
+}
+
+// TestAlphaHistoryPageRendersALongListAndKeepsTheDialog 备份列表放进滚动容器
+// 之后（#151）：条目再多也要都渲染出来，Restore 确认弹层仍然能打开 —— 它
+// 挂在滚动容器外面，不能跟着列表一起滚没。
+func TestAlphaHistoryPageRendersALongListAndKeepsTheDialog(t *testing.T) {
+	svc, _ := newRealHostsService(t, "127.0.0.1 a.com\n")
+	model := newSyncAlphaModel(t, svc)
+	model.SelectedNav = 2
+
+	const count = 60
+	backups := make([]app.ApplyBackupRef, 0, count)
+	for i := 0; i < count; i++ {
+		backups = append(backups, app.ApplyBackupRef{
+			ID:          fmt.Sprintf("backup-%02d", i),
+			ProfileID:   "profile-1",
+			ProfileName: fmt.Sprintf("profile-%02d", i),
+			CreatedAt:   time.Date(2026, 12, 1, 0, i, 0, 0, time.UTC),
+			Result:      app.BackupResultApplied,
+			Available:   true,
+		})
+	}
+	model.history = backups
+	model.historyLoaded = true
+
+	tester := ui.NewTester(model.View, 1120, 760)
+	tester.Frame()
+	// 首尾两条都要在：列表没有被容器截断。
+	for _, want := range []string{"profile-00", "profile-59"} {
+		if !tester.HasText(want) {
+			t.Fatalf("text %q missing: %q", want, tester.Texts())
+		}
+	}
+	if err := tester.Click("Restore…"); err != nil {
+		t.Fatalf("click restore: %v (texts %q)", err, tester.Texts())
+	}
+	tester.Frame()
+	if !tester.HasText("Restore backup") {
+		t.Fatalf("confirm dialog missing: %q", tester.Texts())
 	}
 }
