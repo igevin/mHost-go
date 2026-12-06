@@ -127,6 +127,7 @@ func TestProductViewsUseStyleTokens(t *testing.T) {
 		"alpha_shell.go",
 		"dns_workbench_view.go",
 		"hosts_workbench_view.go",
+		"adblock_view.go",
 		"startup_error.go",
 		"notification.go",
 		"notification_pages.go",

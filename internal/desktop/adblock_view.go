@@ -1,17 +1,12 @@
 package desktop
 
 import (
-	"fmt"
-	"strconv"
-	"strings"
-
 	"github.com/egoist/mygo/ui"
 
 	"github.com/igevin/mHost-go/internal/adblock"
-	app "github.com/igevin/mHost-go/internal/app"
 )
 
-// 广告屏蔽页面的呈现（#109）。
+// 广告屏蔽页面的呈现（#109，#147 清爽化）。
 //
 // 页面挂在 DNS 模式的二级入口上：顶级导航只放 Hosts / DNS 两种可并存的
 // 模式（#93）。整页的顺序按「先说状态、再改配置」排：
@@ -21,12 +16,16 @@ import (
 //
 // 通知由壳层统一展示（#92）：这里不画横幅，抓取失败之类的问题走
 // Notifications()。
+//
+// #147 的三条规矩：
+//   - 不问用户技术名词：应答方式与列表格式收进添加对话框的「高级选项」；
+//   - 同一件事只说一遍：依赖 DNS 模式的说明只在 DNS 没开时出现一次；
+//   - 与其它页面同一套惯例：pageColumn 容器、卡片、动作菜单、对话框。
 
 // View 渲染广告屏蔽页面。
 func (m *AdBlockModel) View(c *ui.Context) {
 	m.Load()
-	theme := c.Theme()
-	ui.Column(c).Fill().Gap(12).Padding(14, 20).Children(func() {
+	pageColumn(c).Children(func() {
 		if m.Service == nil {
 			m.unavailableCard(c)
 			return
@@ -35,8 +34,9 @@ func (m *AdBlockModel) View(c *ui.Context) {
 		m.sourcesCard(c)
 		m.whitelistCard(c)
 		m.statsCard(c)
-		_ = theme
 	})
+	// 对话框挂在页面容器外面：页面以后要能滚动，弹层不能跟着滚。
+	m.addSourceDialog(c)
 }
 
 // statusCard 是状态卡：现在是什么状态、为什么，以及总开关。
@@ -48,9 +48,11 @@ func (m *AdBlockModel) statusCard(c *ui.Context) {
 			ui.Text(c, m.StatusLine()).FontSize(fontTitle).Bold().Grow(1).MinWidth(0)
 		})
 		// 依赖关系必须写明白：DNS 模式没开时广告屏蔽不生效，用户不该
-		// 以为广告已经被挡住了。
-		ui.Text(c, m.DependencyNotice()).FontSize(fontSecondary).
-			TextColor(dependencyColor(m.dnsRunning(), theme)).Grow(1).MinWidth(0)
+		// 以为广告已经被挡住了。DNS 模式开着时这句话是纯噪音，不渲染。
+		if notice := m.DependencyNotice(); notice != "" {
+			ui.Text(c, notice).FontSize(fontSecondary).
+				TextColor(theme.Warning).Grow(1).MinWidth(0)
+		}
 		if m.BusyLabel != "" {
 			ui.Text(c, m.BusyLabel).FontSize(fontSecondary).TextColor(theme.TextMuted)
 		}
@@ -64,18 +66,18 @@ func (m *AdBlockModel) statusCard(c *ui.Context) {
 				FontSize(fontCaption).TextColor(theme.TextMuted)
 		})
 
+		// 自动刷新：复选框 + 间隔输入框（没勾选时禁用），Enter 提交。
+		// 关掉自动刷新就是取消勾选，不再有「间隔填 0」这个特例。
 		auto := m.autoRefreshOn()
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			if ui.Checkbox(c, &auto, "Refresh the sources automatically").Clicked() {
 				m.SetAutoRefreshEnabled(auto)
 			}
-			ui.Text(c, "every").FontSize(fontSecondary).TextColor(theme.TextMuted)
-			ui.TextInput(c, &m.IntervalInput).Placeholder("hours").Width(72)
-			if ui.Button(c, "Apply").Disabled(m.BusyLabel != "").Clicked() {
+			input := ui.TextInput(c, &m.IntervalInput).Placeholder("hours").Width(72).Disabled(!auto)
+			if input.Submitted() {
 				m.CommitInterval()
 			}
-			ui.Text(c, "hours (0 turns automatic refresh off)").
-				FontSize(fontCaption).TextColor(theme.TextMuted)
+			ui.Text(c, "hours").FontSize(fontSecondary).TextColor(theme.TextMuted)
 		})
 	})
 }
@@ -89,6 +91,9 @@ func (m *AdBlockModel) sourcesCard(c *ui.Context) {
 			if ui.Button(c, "Refresh All").Disabled(m.BusyLabel != "" || len(m.State.Sources) == 0).Clicked() {
 				m.RefreshAll()
 			}
+			if ui.PrimaryButton(c, "Add a Source").Disabled(m.BusyLabel != "").Clicked() {
+				m.OpenAddSource()
+			}
 		})
 		if len(m.State.Sources) == 0 {
 			ui.Text(c, "No sources yet. Add a list to start blocking.").
@@ -96,7 +101,14 @@ func (m *AdBlockModel) sourcesCard(c *ui.Context) {
 		}
 		for _, source := range m.State.Sources {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, adBlockSourceLine(source)).FontSize(fontBody).Grow(1).MinWidth(0)
+				ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+					ui.Text(c, adBlockSourceLine(source)).FontSize(fontBody).Grow(1).MinWidth(0)
+					// 只在与默认不同时才补一行：默认的应答方式与列表格式
+					// 不该印在每一行下面。
+					if detail := adBlockSourceDetail(source); detail != "" {
+						ui.Text(c, detail).FontSize(fontCaption).TextColor(theme.TextMuted)
+					}
+				})
 				toggle := "Pause"
 				if !source.Enabled {
 					toggle = "Resume"
@@ -104,44 +116,78 @@ func (m *AdBlockModel) sourcesCard(c *ui.Context) {
 				if ui.Button(c, toggle).Disabled(m.BusyLabel != "").Clicked() {
 					m.SetSourceEnabled(source.ID, !source.Enabled)
 				}
-				if ui.Button(c, "Refresh").Disabled(m.BusyLabel != "").Clicked() {
-					m.RefreshSource(source.ID)
-				}
-				if ui.Button(c, "Remove").Disabled(m.BusyLabel != "").Clicked() {
-					m.RemoveSource(source.ID)
-				}
+				// 其余动作进菜单：与 Hosts / DNS 页的「Profile actions」同一
+				// 套惯例，一行里不再平铺三个按钮。
+				ui.MenuButton(c, "Source actions", func(menu *ui.Menu) {
+					if menu.Item("Refresh").Disabled(m.BusyLabel != "").Chosen() {
+						m.RefreshSource(source.ID)
+					}
+					menu.Separator()
+					if menu.Item("Remove").Danger().Disabled(m.BusyLabel != "").Chosen() {
+						m.RemoveSource(source.ID)
+					}
+				}).Disabled(m.BusyLabel != "")
 			})
-			ui.Text(c, adBlockResponseLabel(source.Response)+" · "+adBlockFormatLabel(source.Format)).
-				FontSize(fontCaption).TextColor(theme.TextMuted)
 		}
+	})
+}
 
-		ui.Text(c, "Add a source").FontSize(fontBody).Bold()
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.TextInput(c, &m.NewName).Placeholder("Name").Grow(1)
-			ui.TextInput(c, &m.NewURL).Placeholder("https://…").Grow(2)
-		})
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.MenuButton(c, adBlockResponseLabel(m.NewResponse), func(menu *ui.Menu) {
-				if menu.Item(adBlockResponseLabel(adblock.ResponseZeroAddress)).Chosen() {
-					m.NewResponse = adblock.ResponseZeroAddress
+// addSourceDialog 是「添加来源」对话框：表单不再常驻卡片里（#147）。
+//
+// 应答方式与列表格式是有默认值的技术选项：收进「高级选项」，默认折叠，
+// 用户不展开就不需要知道它们存在。
+func (m *AdBlockModel) addSourceDialog(c *ui.Context) {
+	if !m.AddSourceOpen {
+		return
+	}
+	open := true
+	ui.Modal(c, &open, func() {
+		theme := c.Theme()
+		ui.Column(c).Width(420).Gap(12).Padding(16).Children(func() {
+			ui.Text(c, "Add a Source").FontSize(fontTitle).Bold()
+			ui.Text(c, "Paste the address of a list of ad domains.").
+				FontSize(fontSecondary).TextColor(theme.TextMuted)
+			name := ui.TextInput(c, &m.NewName).AutoFocus().Placeholder("Name")
+			url := ui.TextInput(c, &m.NewURL).Placeholder("https://…")
+			submitted := name.Submitted() || url.Submitted()
+
+			ui.Collapsible(c, "Advanced", &m.advancedOpen, func() {
+				ui.Text(c, "How blocked domains are answered").FontSize(fontCaption).TextColor(theme.TextMuted)
+				ui.MenuButton(c, adBlockResponseLabel(m.NewResponse), func(menu *ui.Menu) {
+					if menu.Item(adBlockResponseLabel(adblock.ResponseZeroAddress)).Chosen() {
+						m.NewResponse = adblock.ResponseZeroAddress
+					}
+					if menu.Item(adBlockResponseLabel(adblock.ResponseNXDomain)).Chosen() {
+						m.NewResponse = adblock.ResponseNXDomain
+					}
+				})
+				ui.Text(c, "List format").FontSize(fontCaption).TextColor(theme.TextMuted)
+				ui.MenuButton(c, adBlockFormatLabel(m.NewFormat), func(menu *ui.Menu) {
+					if menu.Item(adBlockFormatLabel(adblock.FormatHosts)).Chosen() {
+						m.NewFormat = adblock.FormatHosts
+					}
+					if menu.Item(adBlockFormatLabel(adblock.FormatDomains)).Chosen() {
+						m.NewFormat = adblock.FormatDomains
+					}
+				})
+			})
+
+			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+				if ui.Button(c, "Cancel").Clicked() {
+					m.CancelAddSource()
 				}
-				if menu.Item(adBlockResponseLabel(adblock.ResponseNXDomain)).Chosen() {
-					m.NewResponse = adblock.ResponseNXDomain
+				if ui.PrimaryButton(c, "Add").Disabled(m.BusyLabel != "").Clicked() {
+					m.AddSource()
 				}
 			})
-			ui.MenuButton(c, adBlockFormatLabel(m.NewFormat), func(menu *ui.Menu) {
-				if menu.Item(adBlockFormatLabel(adblock.FormatHosts)).Chosen() {
-					m.NewFormat = adblock.FormatHosts
-				}
-				if menu.Item(adBlockFormatLabel(adblock.FormatDomains)).Chosen() {
-					m.NewFormat = adblock.FormatDomains
-				}
-			})
-			if ui.PrimaryButton(c, "Add").Disabled(m.BusyLabel != "").Clicked() {
+			if submitted {
 				m.AddSource()
 			}
 		})
 	})
+	if !open {
+		m.CancelAddSource()
+	}
 }
 
 // whitelistCard 是白名单：这些域名永远放行。
@@ -171,12 +217,13 @@ func (m *AdBlockModel) whitelistCard(c *ui.Context) {
 	})
 }
 
-// statsCard 是拦截统计。
+// statsCard 是拦截统计：主数字是「拦了多少次」，放行的数只做补充。
 func (m *AdBlockModel) statsCard(c *ui.Context) {
 	theme := c.Theme()
 	card(c).Children(func() {
 		ui.Text(c, "Blocking so far").FontSize(fontCardTitle).Bold()
-		ui.Text(c, adBlockStatsLine(m.Stats)).FontSize(fontBody).Grow(1).MinWidth(0)
+		ui.Text(c, adBlockStatsHeadline(m.Stats)).FontSize(fontTitle).Bold().Grow(1).MinWidth(0)
+		ui.Text(c, adBlockStatsDetail(m.Stats)).FontSize(fontSecondary).TextColor(theme.TextMuted)
 		ui.Text(c, "Counts start over when the app restarts.").
 			FontSize(fontCaption).TextColor(theme.TextMuted)
 	})
@@ -207,31 +254,4 @@ func (m *AdBlockModel) lightState() lightState {
 		return lightWarning
 	}
 	return lightHealthy
-}
-
-// dependencyColor 依赖提示的颜色：DNS 模式没开时用警告色。
-func dependencyColor(dnsRunning bool, theme *ui.Theme) ui.Color {
-	if dnsRunning {
-		return theme.TextMuted
-	}
-	return theme.Warning
-}
-
-// CommitInterval 把输入框里的小时数应用成自动刷新间隔。
-func (m *AdBlockModel) CommitInterval() {
-	hours, err := strconv.Atoi(strings.TrimSpace(m.IntervalInput))
-	if err != nil {
-		m.Problem = &app.UIError{
-			Kind:    app.ErrorWrite,
-			Message: "The automatic refresh could not be changed: " + strings.TrimSpace(m.IntervalInput) + " is not a number of hours",
-		}
-		return
-	}
-	// 间隔与开关是两件事：Apply 只改间隔，不会把用户关掉的自动刷新重新
-	// 打开（AI Review）；间隔 0 例外 —— 0 就是不自动刷新。
-	m.SetAutoRefresh(m.State.AutoRefreshEnabled && hours > 0, hours)
-	if m.Problem == nil && hours > 0 && !m.State.AutoRefreshEnabled {
-		// 说清楚：间隔改了，但自动刷新还关着。
-		m.Info = fmt.Sprintf("Automatic refresh is off. Turn it on to refresh every %d hours.", hours)
-	}
 }

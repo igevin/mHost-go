@@ -2,6 +2,9 @@ package desktop
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -250,8 +253,9 @@ func TestAdBlockModelUnavailableShowsTheReason(t *testing.T) {
 	if !strings.Contains(model.StatusLine(), "unavailable") {
 		t.Fatalf("status = %q", model.StatusLine())
 	}
+	// DNS 模式没开（这里是 nil）时，依赖说明必须在；开着时不该重复出现。
 	if model.DependencyNotice() == "" {
-		t.Fatal("the dependency notice must always be there")
+		t.Fatal("the dependency notice must be there while DNS mode is off")
 	}
 	items := model.Notifications()
 	if len(items) == 0 || !strings.Contains(items[0].Detail, "permission denied") {
@@ -275,11 +279,13 @@ func TestAdBlockStatusLine(t *testing.T) {
 			want:  "Off",
 		},
 		{
+			// 依赖 DNS 模式这件事全页只说一次（依赖说明那一行）：状态行
+			// 只说「没在拦」，不再重复解释原因（#147）。
 			name:       "on but dns mode is off",
 			state:      adblock.State{Enabled: true},
 			view:       adblock.View{Enabled: true, ZeroAddress: 10},
 			dnsRunning: false,
-			want:       "On, but DNS mode is off, so nothing is being blocked",
+			want:       "On, but nothing is being blocked",
 		},
 		{
 			name:       "on without rules",
@@ -314,12 +320,14 @@ func TestAdBlockStatusLine(t *testing.T) {
 	}
 }
 
+// TestAdBlockDependencyNotice 依赖关系必须在界面上有一句明确的话（#109
+// 验收标准），但只在 DNS 模式没开时说：开着时常驻这句是纯噪音（#147）。
 func TestAdBlockDependencyNotice(t *testing.T) {
-	// 依赖关系必须在界面上有一句明确的话（#109 验收标准）。
-	if got := adBlockDependencyNotice(true); !strings.Contains(got, "DNS mode") {
-		t.Fatalf("notice = %q", got)
+	if got := adBlockDependencyNotice(true); got != "" {
+		t.Fatalf("notice = %q, want nothing while DNS mode is on", got)
 	}
-	if got := adBlockDependencyNotice(false); !strings.Contains(got, "DNS mode") || !strings.Contains(got, "Turn DNS mode on") {
+	got := adBlockDependencyNotice(false)
+	if !strings.Contains(got, "DNS mode") || !strings.Contains(got, "Turn DNS mode on") {
 		t.Fatalf("notice = %q, want it to say what to do", got)
 	}
 }
@@ -365,12 +373,59 @@ func TestAdBlockSourceLine(t *testing.T) {
 	}
 }
 
-func TestAdBlockStatsLine(t *testing.T) {
-	line := adBlockStatsLine(adblock.Stats{HitsZeroAddress: 1234, HitsNXDomain: 34, HitsWhitelist: 7, Misses: 89000})
-	for _, want := range []string{"1,234", "34", "7", "89,000"} {
-		if !strings.Contains(line, want) {
-			t.Fatalf("line = %q, want it to contain %q", line, want)
+// TestAdBlockStatsHeadline 统计卡的主数字是「拦了多少次」：两种应答方式
+// 的命中都算拦截，界面上不再出现 NXDOMAIN 这个概念（#147）。
+func TestAdBlockStatsHeadline(t *testing.T) {
+	stats := adblock.Stats{HitsZeroAddress: 1234, HitsNXDomain: 34, HitsWhitelist: 7, Misses: 89000}
+	headline := adBlockStatsHeadline(stats)
+	if !strings.Contains(headline, "1,268") {
+		t.Fatalf("headline = %q, want every blocked lookup counted", headline)
+	}
+	if got := adBlockStatsHeadline(adblock.Stats{HitsNXDomain: 1}); !strings.Contains(got, "1 time") || strings.Contains(got, "1 times") {
+		t.Fatalf("headline = %q, want the singular form", got)
+	}
+	detail := adBlockStatsDetail(stats)
+	for _, want := range []string{"7", "89,000"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("detail = %q, want it to contain %q", detail, want)
 		}
+	}
+	for _, text := range []string{headline, detail} {
+		for _, banned := range []string{"no such domain", "nxdomain", "NXDOMAIN"} {
+			if strings.Contains(strings.ToLower(text), strings.ToLower(banned)) {
+				t.Fatalf("text %q leaks the response type %q", text, banned)
+			}
+		}
+	}
+}
+
+// TestAdBlockSourceDetailShowsOnlyWhatIsNotTheDefault 默认的应答方式与列表
+// 格式不该印在每一个来源下面：只有与默认不同的那部分才值得说（#147）。
+func TestAdBlockSourceDetailShowsOnlyWhatIsNotTheDefault(t *testing.T) {
+	if got := adBlockSourceDetail(adblock.Source{
+		Response: adblock.ResponseZeroAddress,
+		Format:   adblock.FormatHosts,
+	}); got != "" {
+		t.Fatalf("detail = %q, want nothing for the defaults", got)
+	}
+	got := adBlockSourceDetail(adblock.Source{
+		Response: adblock.ResponseNXDomain,
+		Format:   adblock.FormatDomains,
+	})
+	if !strings.Contains(got, adBlockResponseLabel(adblock.ResponseNXDomain)) ||
+		!strings.Contains(got, adBlockFormatLabel(adblock.FormatDomains)) {
+		t.Fatalf("detail = %q, want both non-default choices visible", got)
+	}
+	// 隐藏菜单之后，用户仍然要能看出哪些来源不是默认应答方式。
+	onlyResponse := adBlockSourceDetail(adblock.Source{
+		Response: adblock.ResponseNXDomain,
+		Format:   adblock.FormatHosts,
+	})
+	if !strings.Contains(onlyResponse, adBlockResponseLabel(adblock.ResponseNXDomain)) {
+		t.Fatalf("detail = %q, want the non-default response visible", onlyResponse)
+	}
+	if strings.Contains(onlyResponse, adBlockFormatLabel(adblock.FormatHosts)) {
+		t.Fatalf("detail = %q, want the default format left out", onlyResponse)
 	}
 }
 
@@ -380,7 +435,9 @@ func TestAdBlockTextHasNoInternalJargon(t *testing.T) {
 		adBlockStatusLine(adblock.State{Enabled: true, Sources: []adblock.Source{{}}}, adblock.View{Enabled: true, ZeroAddress: 1}, true),
 		adBlockDependencyNotice(false),
 		adBlockSourceLine(adblock.Source{Name: "list", Enabled: true}),
-		adBlockStatsLine(adblock.Stats{}),
+		adBlockSourceDetail(adblock.Source{Response: adblock.ResponseNXDomain, Format: adblock.FormatDomains}),
+		adBlockStatsHeadline(adblock.Stats{}),
+		adBlockStatsDetail(adblock.Stats{}),
 		adBlockResponseLabel(adblock.ResponseZeroAddress),
 		adBlockResponseLabel(adblock.ResponseNXDomain),
 		adBlockFormatLabel(adblock.FormatHosts),
@@ -445,8 +502,12 @@ func TestAdBlockModelKeepsWorkingWithoutADNSRuntime(t *testing.T) {
 	if model.Problem != nil {
 		t.Fatalf("problem = %+v", model.Problem)
 	}
-	if !strings.Contains(model.StatusLine(), "DNS mode is off") {
+	if !strings.Contains(model.StatusLine(), "nothing is being blocked") {
 		t.Fatalf("status = %q", model.StatusLine())
+	}
+	// 依赖 DNS 模式这件事只由依赖说明说：状态行不再重复（#147）。
+	if strings.Contains(model.StatusLine(), "DNS mode") {
+		t.Fatalf("status = %q, want the DNS dependency explained once, in the notice", model.StatusLine())
 	}
 	if !strings.Contains(model.DependencyNotice(), "Turn DNS mode on") {
 		t.Fatalf("notice = %q", model.DependencyNotice())
@@ -492,9 +553,9 @@ func TestAdBlockCommitIntervalRejectsNonNumbers(t *testing.T) {
 	}
 }
 
-// TestAdBlockZeroIntervalTurnsAutomaticRefreshOff 间隔 0 就是不自动刷新：
-// 这时复选框不能还勾着，否则用户以为它在自动跑（AI Review）。
-func TestAdBlockZeroIntervalTurnsAutomaticRefreshOff(t *testing.T) {
+// TestAdBlockZeroIntervalIsRejected 界面上不再有「0 = 关掉自动刷新」这个
+// 特例：开关是复选框的事，间隔只能是 1 小时以上的数（#147）。
+func TestAdBlockZeroIntervalIsRejected(t *testing.T) {
 	model, _ := newAdBlockModel(t, true)
 	if !model.autoRefreshOn() {
 		t.Fatalf("state = %+v, want automatic refresh on by default", model.State)
@@ -502,27 +563,24 @@ func TestAdBlockZeroIntervalTurnsAutomaticRefreshOff(t *testing.T) {
 
 	model.IntervalInput = "0"
 	model.CommitInterval()
-	if model.State.AutoRefreshEnabled || model.State.RefreshIntervalHours != 0 {
-		t.Fatalf("state = %+v, want automatic refresh off", model.State)
+	if model.Problem == nil || !strings.Contains(model.Problem.Message, "at least 1 hour") {
+		t.Fatalf("problem = %+v, want the interval floor explained", model.Problem)
 	}
-	if model.autoRefreshOn() {
-		t.Fatal("the checkbox must not stay ticked with an interval of 0")
+	if !model.State.AutoRefreshEnabled || model.State.RefreshIntervalHours != 24 {
+		t.Fatalf("state = %+v, want it unchanged after a rejected interval", model.State)
 	}
 
-	// 间隔是 0 的时候打开开关：恢复成 24 小时，否则勾了也没用。
-	model.SetAutoRefreshEnabled(true)
-	if !model.State.AutoRefreshEnabled || model.State.RefreshIntervalHours != defaultAutoRefreshHours {
-		t.Fatalf("state = %+v, want it back to %d hours", model.State, defaultAutoRefreshHours)
-	}
-	// 输入框要跟着实际生效的值走：不能还显示 0。
-	if model.IntervalInput != "24" {
-		t.Fatalf("input = %q, want it to show the interval in effect", model.IntervalInput)
+	// 负数同样拒绝。
+	model.IntervalInput = "-3"
+	model.CommitInterval()
+	if model.Problem == nil || model.State.RefreshIntervalHours != 24 {
+		t.Fatalf("problem = %+v state = %+v", model.Problem, model.State)
 	}
 }
 
-// TestAdBlockApplyDoesNotTurnAutomaticRefreshBackOn Apply 只改间隔，不能把
-// 用户关掉的自动刷新悄悄打开（AI Review）。
-func TestAdBlockApplyDoesNotTurnAutomaticRefreshBackOn(t *testing.T) {
+// TestAdBlockCommitIntervalKeepsTheSwitchOff 提交间隔不会把用户关掉的自
+// 动刷新悄悄打开：开关只由复选框决定（输入框在关着时是禁用的）。
+func TestAdBlockCommitIntervalKeepsTheSwitchOff(t *testing.T) {
 	model, _ := newAdBlockModel(t, true)
 	model.SetAutoRefreshEnabled(false)
 	if model.State.AutoRefreshEnabled {
@@ -540,9 +598,100 @@ func TestAdBlockApplyDoesNotTurnAutomaticRefreshBackOn(t *testing.T) {
 	if model.State.RefreshIntervalHours != 12 {
 		t.Fatalf("state = %+v, want the interval applied", model.State)
 	}
-	// 界面上要说清楚：间隔改了，但自动刷新还关着。
-	if !strings.Contains(model.Info, "off") {
-		t.Fatalf("info = %q, want it to say automatic refresh is still off", model.Info)
+}
+
+// TestAdBlockLegacyZeroIntervalStillTurnsOn 磁盘上可能留着旧版本写下的
+// 「间隔 0 + 开关开着」：勾上复选框要恢复成一个真的间隔，否则勾了也不刷新。
+func TestAdBlockLegacyZeroIntervalStillTurnsOn(t *testing.T) {
+	model, _ := newAdBlockModel(t, true)
+	model.SetAutoRefresh(true, 0)
+	if model.autoRefreshOn() {
+		t.Fatalf("state = %+v, want the checkbox unticked for a 0 interval", model.State)
+	}
+
+	model.SetAutoRefreshEnabled(true)
+	if !model.State.AutoRefreshEnabled || model.State.RefreshIntervalHours != defaultAutoRefreshHours {
+		t.Fatalf("state = %+v, want it back to %d hours", model.State, defaultAutoRefreshHours)
+	}
+	if model.IntervalInput != "24" {
+		t.Fatalf("input = %q, want it to show the interval in effect", model.IntervalInput)
+	}
+}
+
+// TestAdBlockAddSourceDialogClosesOnSuccess 添加来源收进对话框：成功后
+// 对话框自己关掉，失败时留着让用户改（#147）。
+func TestAdBlockAddSourceDialogClosesOnSuccess(t *testing.T) {
+	model, _ := newAdBlockModel(t, true)
+	if model.AddSourceOpen {
+		t.Fatal("the add dialog must start closed")
+	}
+
+	model.OpenAddSource()
+	if !model.AddSourceOpen {
+		t.Fatal("the add dialog must open")
+	}
+
+	model.NewName = "broken"
+	model.NewURL = "ftp://example.com/hosts"
+	model.AddSource()
+	if model.Problem == nil {
+		t.Fatalf("problem = %+v, want the bad url reported", model.Problem)
+	}
+	if !model.AddSourceOpen {
+		t.Fatal("the dialog must stay open after a rejected source")
+	}
+
+	model.NewName = "list"
+	model.NewURL = "https://example.com/hosts"
+	model.AddSource()
+	if model.Problem != nil {
+		t.Fatalf("problem = %+v", model.Problem)
+	}
+	if model.AddSourceOpen {
+		t.Fatal("the dialog must close once the source is added")
+	}
+
+	model.OpenAddSource()
+	model.CancelAddSource()
+	if model.AddSourceOpen {
+		t.Fatal("cancel must close the dialog")
+	}
+}
+
+// TestAdBlockViewHasNoRedundantControls 页面源码层面的护栏：自动刷新行
+// 不再有 Apply 按钮与「0 turns off」文案，来源行不再平铺三个按钮，页面
+// 容器走 pageColumn（#147 验收标准）。
+func TestAdBlockViewHasNoRedundantControls(t *testing.T) {
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("cannot locate the package directory")
+	}
+	source, err := os.ReadFile(filepath.Join(filepath.Dir(thisFile), "adblock_view.go"))
+	if err != nil {
+		t.Fatalf("read adblock_view.go: %v", err)
+	}
+	text := string(source)
+	for _, banned := range []string{
+		`"Apply"`,
+		"0 turns",
+		"no such domain",
+		"DNS mode is off",
+		"Padding(14, 20)",
+		"_ = theme",
+		`ui.Button(c, "Refresh")`,
+	} {
+		if strings.Contains(text, banned) {
+			t.Errorf("adblock_view.go still contains %q", banned)
+		}
+	}
+	// 来源行只剩 Pause/Resume：Remove 只允许出现在白名单行里。
+	if got := strings.Count(text, `ui.Button(c, "Remove")`); got != 1 {
+		t.Errorf(`adblock_view.go has %d plain Remove buttons, want only the whitelist one`, got)
+	}
+	for _, want := range []string{"pageColumn(c)", "ui.Modal(", "ui.Collapsible(", `ui.MenuButton(c, "Source actions"`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("adblock_view.go does not use %q", want)
+		}
 	}
 }
 
@@ -584,26 +733,8 @@ func TestAdBlockModelCloseStopsPendingRefreshes(t *testing.T) {
 	}
 }
 
-// TestAdBlockSuccessClearsTheStaleInfo 成功之后不能留着上一次的提示：
-// 「自动刷新还关着」那句话会在用户随后打开开关之后继续留在通知位里，
-// 说着与事实相反的话（AI Review）。
-func TestAdBlockSuccessClearsTheStaleInfo(t *testing.T) {
-	model, _ := newAdBlockModel(t, true)
-	model.SetAutoRefreshEnabled(false)
-	model.IntervalInput = "12"
-	model.CommitInterval()
-	if !strings.Contains(model.Info, "off") {
-		t.Fatalf("info = %q, want the hint about automatic refresh being off", model.Info)
-	}
-
-	model.SetAutoRefreshEnabled(true)
-	if model.Info != "" {
-		t.Fatalf("info = %q, want it cleared once automatic refresh is on", model.Info)
-	}
-}
-
 // TestAdBlockToggleKeepsAnUnappliedIntervalDraft 勾选/取消自动刷新不能冲掉
-// 用户还没点 Apply 的间隔草稿（AI Review）。
+// 用户还没提交的间隔草稿（AI Review）。
 func TestAdBlockToggleKeepsAnUnappliedIntervalDraft(t *testing.T) {
 	model, _ := newAdBlockModel(t, true)
 	model.IntervalInput = "6"
