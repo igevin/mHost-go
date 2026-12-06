@@ -115,7 +115,7 @@ func TestSelectedBackgroundIsAccentTint(t *testing.T) {
 // TestProductViewsUseStyleTokens 产品视图里不允许再出现字号与选中底色
 // 的字面量：token 的意义就是收口，漏一个口子就会慢慢烂回去。
 //
-// 开发 Workbench（model.go、workbench_view.go）不是产品界面，不在约束
+// 开发 Workbench（workbench_view.go）不是产品界面，不在约束
 // 范围；token 定义本身（theme.go）当然豁免。
 func TestProductViewsUseStyleTokens(t *testing.T) {
 	_, thisFile, _, ok := runtime.Caller(0)

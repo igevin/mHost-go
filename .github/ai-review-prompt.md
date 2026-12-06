@@ -7,7 +7,6 @@
 1. **先判断 diff 性质，再决定检查范围。** 看 diff 触及了哪些路径：
    - 触碰 `internal/dnslifecycle/` → 逐条核对下面第 2 条的「DNS 生命周期不变量」
    - 触碰 `internal/desktop/`、`cmd/` → 核对 UI 生命周期、退出路径、nil 契约
-   - 触碰 `internal/hostsfixture/` → 核对输入校验与生成确定性
    - 触碰 `internal/dnsproxy/`、`internal/dnsserver/` → 核对网络协议边界与并发
    - 只碰 `docs/`、`fixtures/` → 明确声明「本 PR 不触及代码不变量」并跳过，把注意力预算花在真正的 diff 上
 2. **读取仓库根目录的 `AGENTS.md`**（不存在则读 `CLAUDE.md`），它包含本项目的工作约定与审查标准。
