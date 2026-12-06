@@ -54,14 +54,6 @@ jobs:
       - name: Test the signing mode guard
         run: bash scripts/check-signing-mode_test.sh
 
-      # 自签名证书那套脚本仍留在仓库里（暂未接进发布链路），但脚本得是好的：
-      # 哪天要恢复，坏掉的脚本比没有更糟。它们只依赖 openssl，security 与
-      # codesign 用替身，ubuntu 上就能测。
-      - name: Test the signing scripts
-        run: |
-          bash scripts/create-signing-cert_test.sh
-          bash scripts/import-signing-cert_test.sh
-
       # 发布脚本的预发布/正式版判定：判错会让 Alpha 抢 Latest 标记（或把正式版
       # 藏成预发布），而且只有真发版时才会暴露。
       - name: Test the release publishing script

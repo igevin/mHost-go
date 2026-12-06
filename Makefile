@@ -24,7 +24,7 @@ COVER_OUT   := coverage.out
 COVER_HTML  := coverage.html
 
 .PHONY: help tidy fmt fmt-check vet test test-race test-cover build \
-	run run-dns run-proxy run-storage-probe run-hosts-fixture \
+	run run-dns run-proxy \
 	debug-mhost debug-proxy debug-test \
 	build-darwin-arm64 verify-darwin-arm64 package-darwin clean
 
@@ -74,12 +74,6 @@ run-dns: ## 开发模式运行桌面端并启用 DNS 模式（自动构建本机
 run-proxy: ## 运行 DNS proxy（高位端口，无需 root）
 	$(GO) run ./cmd/mhost-dns-proxy \
 		-listen 127.0.0.1:15353 -target 127.0.0.1:11053
-
-run-storage-probe: ## 用 v2-full fixture 跑存储探针
-	$(GO) run ./cmd/storage-probe -root fixtures/storage/v2-full
-
-run-hosts-fixture: ## 生成 10 万行 hosts 冒烟样本
-	$(GO) run ./cmd/hosts-fixture
 
 ## 本地调试（需要 dlv：go install github.com/go-delve/delve/cmd/dlv@latest）
 

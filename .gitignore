@@ -69,3 +69,6 @@ design/logo/svg/*.svg
 Network Trash Folder
 Temporary Items
 .apdisk
+
+# AI 客户端自动生成的系统内置 skill
+/skills/system/
