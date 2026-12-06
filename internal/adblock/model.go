@@ -56,35 +56,25 @@ const (
 //
 //	hosts：经典 hosts 语法（`0.0.0.0 example.com`）
 //	domains：一行一个裸域名（anti-AD 的 domains 版、oisd、Peter Lowe 等）
-//	auto：不问用户，抓取时在两者之间探测（#147）
 //
-// **auto 与「不做运行时嗅探」并不矛盾。** 源项目 issue #213 修的是「嗅探
-// 之后 0 条规则却不报错」的静默失败；这里的探测不会产生那种结果 —— 两个
-// 解析器互斥（裸域名行喂 hosts 解析器、hosts 行喂 domains 解析器都会变成
-// 错误行），选错永远是「0 条规则 + 一堆错误行」，而 0 条规则在刷新层是硬
-// 失败（见 refresher）。探测只是在两个都不会静默通过的解释里挑一个更合理
-// 的；状态里仍然记着格式，来源也可以继续显式声明 hosts / domains。
+// **探测与「不做运行时嗅探」并不矛盾。** 源项目 issue #213 修的是「嗅探
+// 之后 0 条规则却不报错」的静默失败；这里的探测只在声明的格式读不顺（有
+// 错误行）时才介入，而两个解析器互斥（裸域名行喂 hosts 解析器、hosts 行喂
+// domains 解析器都会变成错误行），读不顺意味着「0 条规则」或「少读一大片」
+// —— 前者照旧是硬失败，后者会报出少读了多少条。探测不会把读不出来的内容
+// 变成「看起来正常」。
 type Format string
 
 const (
 	FormatHosts   Format = "hosts"
 	FormatDomains Format = "domains"
-	// FormatAuto 只存在于本应用内部：**不落盘**。
-	//
-	// 状态文件要和源项目互通，而对方的 format 枚举只有 hosts / domains ——
-	// 写进一个它不认识的枚举值会让它把整份文件当成损坏，连来源与白名单一起
-	// 丢（#147 review）。所以 auto 存盘时写成空串，读回来（以及读到缺失 /
-	// 空白的 format）都当成 auto。
-	FormatAuto Format = "auto"
 )
 
-// MarshalJSON 把 auto 写成空串：落盘的值域只有 hosts / domains 与空串。
-func (f Format) MarshalJSON() ([]byte, error) {
-	if f == FormatAuto {
-		return []byte(`""`), nil
-	}
-	return json.Marshal(string(f))
-}
+// **没有第三种取值。** 「自动探测」不是一个可以落盘的格式：状态文件要和
+// 源项目（以及本仓库自己的 internal/storage、internal/legacyprobe 模型）互
+// 通，而它们的 format 枚举只有 hosts / domains，写进别的值会让对方把整份
+// adblock.json 当成损坏（#147 review）。探测是**行为**：声明的格式读不顺时
+// 改用另一种，并把实际用的格式回写进来源（见 ParseBlocklistDetecting）。
 
 // Severity 是问题的严重度。
 type Severity string

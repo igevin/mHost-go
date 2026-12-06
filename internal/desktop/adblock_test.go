@@ -47,7 +47,7 @@ func TestAdBlockModelStartsFromTheServiceState(t *testing.T) {
 	if model.Rules.Enabled || model.Stats.HitsZeroAddress != 0 {
 		t.Fatalf("rules = %+v stats = %+v", model.Rules, model.Stats)
 	}
-	if model.NewResponse != adblock.ResponseZeroAddress || model.NewFormat != adblock.FormatAuto {
+	if model.NewResponse != adblock.ResponseZeroAddress || model.NewFormat != adblock.FormatHosts {
 		t.Fatalf("defaults = %q / %q", model.NewResponse, model.NewFormat)
 	}
 }
@@ -415,12 +415,12 @@ func TestAdBlockStatsHeadline(t *testing.T) {
 func TestAdBlockSourceDetailShowsOnlyWhatIsNotTheDefault(t *testing.T) {
 	if got := adBlockSourceDetail(adblock.Source{
 		Response: adblock.ResponseZeroAddress,
-		Format:   adblock.FormatAuto,
+		Format:   adblock.FormatHosts,
 	}); got != "" {
 		t.Fatalf("detail = %q, want nothing for the defaults", got)
 	}
 	// 列表格式不再是用户要关心的概念：不管来源声明的是什么格式，都不说。
-	for _, format := range []adblock.Format{adblock.FormatHosts, adblock.FormatDomains, adblock.FormatAuto} {
+	for _, format := range []adblock.Format{adblock.FormatHosts, adblock.FormatDomains} {
 		got := adBlockSourceDetail(adblock.Source{
 			Response: adblock.ResponseZeroAddress,
 			Format:   format,
@@ -432,7 +432,7 @@ func TestAdBlockSourceDetailShowsOnlyWhatIsNotTheDefault(t *testing.T) {
 	// 隐藏菜单之后，用户仍然要能看出哪些来源不是默认应答方式。
 	got := adBlockSourceDetail(adblock.Source{
 		Response: adblock.ResponseNXDomain,
-		Format:   adblock.FormatAuto,
+		Format:   adblock.FormatHosts,
 	})
 	if !strings.Contains(got, adBlockResponseLabel(adblock.ResponseNXDomain)) {
 		t.Fatalf("detail = %q, want the non-default response visible", got)
@@ -445,7 +445,7 @@ func TestAdBlockTextHasNoInternalJargon(t *testing.T) {
 		adBlockStatusLine(adblock.State{Enabled: true, Sources: []adblock.Source{{}}}, adblock.View{Enabled: true, ZeroAddress: 1}, true),
 		adBlockDependencyNotice(false),
 		adBlockSourceLine(adblock.Source{Name: "list", Enabled: true}),
-		adBlockSourceDetail(adblock.Source{Response: adblock.ResponseNXDomain, Format: adblock.FormatAuto}),
+		adBlockSourceDetail(adblock.Source{Response: adblock.ResponseNXDomain, Format: adblock.FormatHosts}),
 		adBlockStatsHeadline(adblock.Stats{}),
 		adBlockStatsDetail(adblock.Stats{}),
 		adBlockResponseLabel(adblock.ResponseZeroAddress),

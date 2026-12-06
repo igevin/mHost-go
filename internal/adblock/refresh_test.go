@@ -135,8 +135,9 @@ func TestRefreshRejectsAnEmptyResult(t *testing.T) {
 	}{
 		{name: "empty body", format: FormatHosts, body: "", wantMessage: "0 rules"},
 		{name: "comments only", format: FormatHosts, body: "# nothing here\n", wantMessage: "0 rules"},
-		{name: "wrong format", format: FormatHosts, body: "ads.example.com\ntracker.example.com\n", wantMessage: "format"},
-		{name: "wrong format the other way", format: FormatDomains, body: "0.0.0.0 ads.example.com\n", wantMessage: "format"},
+		// 格式声明错不再算失败（会探测并回写，见 TestRefreshDetectsTheFormatAndWritesItBack）；
+		// 两种解析器都读不出来的内容照旧失败。
+		{name: "unreadable", format: FormatHosts, body: "!! not a list !!\n", wantMessage: "0 rules"},
 	}
 	for _, testCase := range tests {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -657,21 +658,27 @@ func TestRefreshRefusesToWriteRulesItCannotReadBack(t *testing.T) {
 	}
 }
 
-// TestRefreshAutoFormat 自动探测的来源两种列表都能刷新（#147）：用户添加
-// 来源时不需要选格式。
-func TestRefreshAutoFormat(t *testing.T) {
-	bodies := map[string]string{
-		"hosts":   "# comment\n0.0.0.0 ads.example.com\n0.0.0.0 tracker.example.com\n",
-		"domains": "ads.example.com\ntracker.example.com\n",
+// TestRefreshDetectsTheFormatAndWritesItBack 声明的格式读不出规则时探测另一
+// 种格式，并把实际用的格式回写进来源（#147：用户不需要选格式；auto 不能
+// 落盘，落盘值只能是 hosts / domains）。
+func TestRefreshDetectsTheFormatAndWritesItBack(t *testing.T) {
+	cases := []struct {
+		name       string
+		declared   Format
+		body       string
+		wantFormat Format
+	}{
+		{"domains list declared as hosts", FormatHosts, "ads.example.com\ntracker.example.com\n", FormatDomains},
+		{"hosts list declared as domains", FormatDomains, "0.0.0.0 ads.example.com\n0.0.0.0 tracker.example.com\n", FormatHosts},
 	}
-	for name, body := range bodies {
-		t.Run(name, func(t *testing.T) {
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = w.Write([]byte(body))
+				_, _ = w.Write([]byte(testCase.body))
 			}))
 			defer server.Close()
 
-			store, state := newRefreshFixture(t, FormatAuto)
+			store, state := newRefreshFixture(t, testCase.declared)
 			state.Sources[0].URL = server.URL
 			if err := NewRefresher(store, NewFetcher()).Refresh(context.Background(), state, testSourceID); err != nil {
 				t.Fatalf("refresh: %v", err)
@@ -686,20 +693,22 @@ func TestRefreshAutoFormat(t *testing.T) {
 			if state.Sources[0].RuleCount != 2 {
 				t.Fatalf("rule count = %d", state.Sources[0].RuleCount)
 			}
+			if state.Sources[0].Format != testCase.wantFormat {
+				t.Fatalf("format = %q, want it written back as %q", state.Sources[0].Format, testCase.wantFormat)
+			}
 		})
 	}
 }
 
-// TestRefreshAutoFormatStillFailsOnUnreadableLists 自动探测不能把「读不出
-// 规则」变成「看起来正常」：0 条规则照旧是失败（#147，与源项目 #213 的
-// 区别就在这里）。
-func TestRefreshAutoFormatStillFailsOnUnreadableLists(t *testing.T) {
+// TestRefreshStillFailsOnUnreadableLists 探测不能把「读不出规则」变成「看起来
+// 正常」：两种解析器都读不出来时照旧是失败（与源项目 #213 的区别就在这里）。
+func TestRefreshStillFailsOnUnreadableLists(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("!! not a list !!\n"))
 	}))
 	defer server.Close()
 
-	store, state := newRefreshFixture(t, FormatAuto)
+	store, state := newRefreshFixture(t, FormatHosts)
 	state.Sources[0].URL = server.URL
 	err := NewRefresher(store, NewFetcher()).Refresh(context.Background(), state, testSourceID)
 	if err == nil {
@@ -710,15 +719,15 @@ func TestRefreshAutoFormatStillFailsOnUnreadableLists(t *testing.T) {
 	}
 }
 
-// TestRefreshAutoFormatWarnsAboutMixedLists 混合列表照旧能刷新，但少读的那
-// 几行必须写进 last_error，用户才知道自己少拦了规则（#147 review）。
-func TestRefreshAutoFormatWarnsAboutMixedLists(t *testing.T) {
+// TestRefreshWarnsAboutMixedLists 混合列表照旧能刷新，但少读的那几行必须写进
+// last_error，用户才知道自己少拦了规则（#147 review）。
+func TestRefreshWarnsAboutMixedLists(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("0.0.0.0 a.example.com\n0.0.0.0 b.example.com\nc.example.com\n"))
 	}))
 	defer server.Close()
 
-	store, state := newRefreshFixture(t, FormatAuto)
+	store, state := newRefreshFixture(t, FormatHosts)
 	state.Sources[0].URL = server.URL
 	if err := NewRefresher(store, NewFetcher()).Refresh(context.Background(), state, testSourceID); err != nil {
 		t.Fatalf("refresh: %v", err)
@@ -741,7 +750,7 @@ func TestRefreshMarksWarningsAsNotes(t *testing.T) {
 	}))
 	defer server.Close()
 
-	store, state := newRefreshFixture(t, FormatAuto)
+	store, state := newRefreshFixture(t, FormatHosts)
 	state.Sources[0].URL = server.URL
 	if err := NewRefresher(store, NewFetcher()).Refresh(context.Background(), state, testSourceID); err != nil {
 		t.Fatalf("refresh: %v", err)
@@ -749,9 +758,6 @@ func TestRefreshMarksWarningsAsNotes(t *testing.T) {
 	lastError := state.Sources[0].LastError
 	if lastError == nil || !IsWarning(*lastError) {
 		t.Fatalf("last error = %v, want it marked as a note", lastError)
-	}
-	if strings.HasPrefix(*lastError, "HTTP") {
-		t.Fatalf("last error = %q, want a parse note", *lastError)
 	}
 	// 真正的失败不能被当成提醒。
 	if IsWarning("HTTP 500") {

@@ -80,13 +80,13 @@ python3 -m http.server 8765 --bind 127.0.0.1
 ```
 
 在 Ad Blocking 页加两个来源（都点一次 Refresh）。**列表格式不用选**（#147
-起自动探测），只在「Advanced」里把第二个来源的应答方式改成
-`Report no such domain`：
+起：声明的格式读不顺时自动探测另一种并回写），只在「Advanced」里把第二个
+来源的应答方式改成 `Report no such domain`：
 
 | 名称 | 地址 | 应答方式 | 格式 |
 | --- | --- | --- | --- |
-| 本地 hosts | `http://127.0.0.1:8765/hosts.txt` | Answer with an empty address | 自动探测 |
-| 本地 domains | `http://127.0.0.1:8765/domains.txt` | Report no such domain | 自动探测 |
+| 本地 hosts | `http://127.0.0.1:8765/hosts.txt` | Answer with an empty address | 不用选 |
+| 本地 domains | `http://127.0.0.1:8765/domains.txt` | Report no such domain | 不用选 |
 
 用 `dig` 直连应用（绕开 macOS 缓存）验证：
 

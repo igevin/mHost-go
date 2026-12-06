@@ -632,6 +632,11 @@ func (s *Service) applyRefreshResult(sourceID string, startedWith adblock.Source
 		target.ETag = fetched.ETag
 		target.LastRefreshDurationMS = fetched.LastRefreshDurationMS
 		target.LastRefreshFailedAt = fetched.LastRefreshFailedAt
+		// 探测改写了格式（声明的格式读不顺）：要落盘，否则下次启动又读不出来。
+		// 落盘的值只能是 hosts / domains —— 两个应用共用这份文件。
+		if fetched.Format != "" {
+			target.Format = fetched.Format
+		}
 	}
 	if err := s.store.Save(next); err != nil {
 		return nil, err
@@ -779,11 +784,11 @@ func normalizeSourceInput(input SourceInput) (SourceInput, error) {
 		)
 	}
 	switch normalized.Format {
-	case adblock.FormatHosts, adblock.FormatDomains, adblock.FormatAuto:
+	case adblock.FormatHosts, adblock.FormatDomains:
 	default:
 		return SourceInput{}, fmt.Errorf(
-			"unknown format %q; use %q, %q or %q",
-			normalized.Format, adblock.FormatHosts, adblock.FormatDomains, adblock.FormatAuto,
+			"unknown format %q; use %q or %q",
+			normalized.Format, adblock.FormatHosts, adblock.FormatDomains,
 		)
 	}
 	return normalized, nil

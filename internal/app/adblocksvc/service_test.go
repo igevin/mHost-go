@@ -1508,28 +1508,39 @@ func waitFor(t *testing.T, condition func() bool, message string) {
 	}
 }
 
-// TestAddSourceAcceptsTheAutoFormat 自动探测是合法的格式取值（#147）：界面
-// 不再让用户选格式，服务层不能把它当成未知格式拒掉。
-func TestAddSourceAcceptsTheAutoFormat(t *testing.T) {
+// TestRefreshWritesTheDetectedFormatBack 声明的格式读不顺时探测另一种格式，
+// 并把实际用的格式**落盘**（#147）：状态文件里的 format 只能是 hosts /
+// domains —— 本仓库自己的 internal/storage、internal/legacyprobe 模型以及
+// 源项目都硬性要求这一点，写进别的值会让整份文件读不回来。
+func TestRefreshWritesTheDetectedFormatBack(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ads.example.com\ntracker.example.com\n"))
+	}))
+	defer server.Close()
+
 	service := newService(t)
 	source, err := service.AddSource(SourceInput{
-		Name: "list", URL: "https://example.com/list",
-		Response: adblock.ResponseZeroAddress, Format: adblock.FormatAuto,
+		Name: "list", URL: server.URL,
+		Response: adblock.ResponseZeroAddress, Format: adblock.FormatHosts,
 	})
 	if err != nil {
 		t.Fatalf("add: %v", err)
 	}
-	if source.Format != adblock.FormatAuto {
-		t.Fatalf("format = %q, want it kept as auto", source.Format)
+	if err := service.Refresh(context.Background(), source.ID); err != nil {
+		t.Fatalf("refresh: %v", err)
 	}
-	if got := service.State().Sources; len(got) != 1 || got[0].Format != adblock.FormatAuto {
-		t.Fatalf("state sources = %+v", got)
+	if got := service.State().Sources[0]; got.Format != adblock.FormatDomains || got.RuleCount != 2 {
+		t.Fatalf("source = %+v, want the detected format and 2 rules", got)
 	}
-	// 未知格式照旧拒绝。
-	if _, err := service.AddSource(SourceInput{
-		Name: "bad", URL: "https://example.com/list",
-		Response: adblock.ResponseZeroAddress, Format: adblock.Format("yaml"),
-	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "format") {
-		t.Fatalf("err = %v, want an unknown format rejected", err)
+
+	// 落盘的值也在共有值域里。
+	document := readStateFile(t, service.Directory())
+	sources, _ := document["sources"].([]any)
+	if len(sources) != 1 {
+		t.Fatalf("state file sources = %v", document["sources"])
+	}
+	entry, _ := sources[0].(map[string]any)
+	if entry["format"] != string(adblock.FormatDomains) {
+		t.Fatalf("persisted format = %v, want %q", entry["format"], adblock.FormatDomains)
 	}
 }

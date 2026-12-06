@@ -86,11 +86,12 @@ type AdBlockModel struct {
 func NewAdBlockModel(service *adblocksvc.Service) *AdBlockModel {
 	refreshCtx, refreshCancel := context.WithCancel(context.Background())
 	return &AdBlockModel{
-		Service:       service,
-		Async:         func(fn func()) { go fn() },
-		Dispatch:      func(fn func()) { fn() },
-		NewResponse:   adblock.ResponseZeroAddress,
-		NewFormat:     adblock.FormatAuto,
+		Service:     service,
+		Async:       func(fn func()) { go fn() },
+		Dispatch:    func(fn func()) { fn() },
+		NewResponse: adblock.ResponseZeroAddress,
+		// 格式不再是用户要选的：默认 hosts，读不顺时服务端会探测并回写。
+		NewFormat:     adblock.FormatHosts,
 		refreshCtx:    refreshCtx,
 		refreshCancel: refreshCancel,
 	}

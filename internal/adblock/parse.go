@@ -9,10 +9,11 @@ import (
 
 // blocklist 解析的三条规矩：
 //
-//  1. 格式由来源声明（hosts / domains / auto）。**auto 不是静默嗅探**：
-//     探测只在两个互斥的解析器之间选一个（见 DetectFormat），选错永远是
-//     「0 条规则 + 错误行」，而 0 条规则在抓取层是硬失败 —— 源项目 issue
-//     #213 修的那种「0 条规则但没有报错」在这里不可能发生；
+//  1. 格式由来源声明（hosts / domains），**落盘的值也只有这两个**。探测是
+//     行为而不是第三个取值：声明的格式读不顺时才改用另一种并回写（见
+//     ParseBlocklistDetecting）。它不是源项目 issue #213 修的那种静默嗅探
+//     —— 两个解析器互斥，读不顺只会是「0 条规则」或「少读一大片」，前者是
+//     硬失败，后者会报出少读了多少条；
 //  2. 解析不了的行要**计数**，不能悄悄丢掉。计数到阈值就给用户一个可见的
 //     警告（见 ParseWarning），「0 条规则 + 有错误行」在抓取层直接算失败
 //     （见 refresher）。
@@ -39,47 +40,80 @@ type ParseResult struct {
 	// ErrorCount 是解析失败的非注释行数。
 	ErrorCount int
 	// OtherFormatRules 是**另一种**格式的解析器能读出、而这次解析没有读出
-	// 的规则数。只有探测（DetectFormat）时才会非 0。
+	// 的规则数（只有 ParseBlocklistDetecting / DetectFormat 会填）。
 	//
 	// 为什么需要它：混合列表（少数几行是另一种格式）会静默少拦规则 ——
-	// 探测按规则数选一个解析器，另一格式的行就变成错误行，而错误行低于
-	// 阈值时不会告警。被丢掉的那部分必须能让用户看见（#147 review）。
+	// 另一格式的行变成错误行，而错误行低于阈值时不会告警。被丢掉的那部分
+	// 必须能让用户看见（#147 review）。
 	OtherFormatRules int
 }
 
 // ParseBlocklist 按声明的格式解析 blocklist。
 //
-// auto 会先探测（DetectFormat）再解析。不认识的格式是错误，不猜：猜错就是
-// 「0 条规则 + 无提示」。
+// 不认识的格式是错误，不猜：猜错就是「0 条规则 + 无提示」。
 func ParseBlocklist(content string, format Format) (ParseResult, error) {
 	switch format {
 	case FormatHosts:
 		return ParseHostsBlocklist(content), nil
 	case FormatDomains:
 		return ParseDomainsBlocklist(content), nil
-	case FormatAuto:
-		_, result := DetectFormat(content)
-		return result, nil
 	default:
 		return ParseResult{}, fmt.Errorf("unknown blocklist format %q", format)
 	}
 }
 
+// ParseBlocklistDetecting 按声明的格式解析；声明的格式读不顺（有错误行）时
+// 探测另一种格式，读出的规则更多就改用它，并返回**实际用的格式**（#147）。
+//
+// 为什么可以探测：两个解析器**互斥** —— 裸域名行喂给 hosts 解析器是错误行
+// （首字段不是 IP），hosts 行喂给 domains 解析器也是错误行（带空格）。所以
+// 「读不顺」只会是「0 条规则」或「少读一大片」：前者照旧是硬失败（见
+// refresher），后者由 OtherFormatRules 报出来。探测不会把读不出来的内容变成
+// 「看起来正常」（源项目 issue #213 修的就是那种静默失败）。
+//
+// 返回的格式由调用方回写进来源：落盘的值只能是 hosts / domains。
+//
+// 代价：只有声明的格式读出了错误行时才会解析第二遍。
+func ParseBlocklistDetecting(content string, declared Format) (ParseResult, Format, error) {
+	parsed, err := ParseBlocklist(content, declared)
+	if err != nil {
+		return ParseResult{}, declared, err
+	}
+	if parsed.ErrorCount == 0 {
+		return parsed, declared, nil
+	}
+	var other Format
+	switch declared {
+	case FormatHosts:
+		other = FormatDomains
+	case FormatDomains:
+		other = FormatHosts
+	default:
+		return parsed, declared, nil
+	}
+	alternative, err := ParseBlocklist(content, other)
+	if err != nil {
+		return parsed, declared, nil
+	}
+	if len(alternative.Domains) > len(parsed.Domains) {
+		// 声明的格式读不顺、另一种格式读得更多：改用它，少读的那部分报出来。
+		alternative.OtherFormatRules = len(parsed.Domains)
+		return alternative, other, nil
+	}
+	parsed.OtherFormatRules = len(alternative.Domains)
+	return parsed, declared, nil
+}
+
 // DetectFormat 在 hosts 与 domains 两个解析器之间挑一个，并返回它的解析
 // 结果（#147）。
-//
-// 为什么可以探测：两个解析器**互斥** —— 裸域名行喂给 hosts 解析器是错误
-// 行（首字段不是 IP），hosts 行喂给 domains 解析器也是错误行（带空格）。
-// 所以「选错」不会变成静默的 0 条规则，只会是「0 条规则 + 一堆错误行」，
-// 而那在刷新层是硬失败。
 //
 // 选法（确定性，同一份内容每次结果相同）：
 //
 //	规则多的那个胜出；打平时错误行少的胜出；再打平固定选 hosts。
 //
 // 代价：整份内容会被解析两遍，两份结果短暂同时在内存里（上限 50 万条、
-// 绝对上限 200 万条）。这是为了「不猜错」付的钱；缓存读回路径不受影响
-// （缓存永远是规范化的 hosts 文本）。
+// 绝对上限 200 万条）。抓取路径用的是 ParseBlocklistDetecting —— 只有声明的
+// 格式读出了错误行时才会解析第二遍。
 func DetectFormat(content string) (Format, ParseResult) {
 	asHosts := ParseHostsBlocklist(content)
 	asDomains := ParseDomainsBlocklist(content)
