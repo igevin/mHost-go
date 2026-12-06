@@ -38,6 +38,13 @@ type ParseResult struct {
 	Domains []string
 	// ErrorCount 是解析失败的非注释行数。
 	ErrorCount int
+	// OtherFormatRules 是**另一种**格式的解析器能读出、而这次解析没有读出
+	// 的规则数。只有探测（DetectFormat）时才会非 0。
+	//
+	// 为什么需要它：混合列表（少数几行是另一种格式）会静默少拦规则 ——
+	// 探测按规则数选一个解析器，另一格式的行就变成错误行，而错误行低于
+	// 阈值时不会告警。被丢掉的那部分必须能让用户看见（#147 review）。
+	OtherFormatRules int
 }
 
 // ParseBlocklist 按声明的格式解析 blocklist。
@@ -69,9 +76,16 @@ func ParseBlocklist(content string, format Format) (ParseResult, error) {
 // 选法（确定性，同一份内容每次结果相同）：
 //
 //	规则多的那个胜出；打平时错误行少的胜出；再打平固定选 hosts。
+//
+// 代价：整份内容会被解析两遍，两份结果短暂同时在内存里（上限 50 万条、
+// 绝对上限 200 万条）。这是为了「不猜错」付的钱；缓存读回路径不受影响
+// （缓存永远是规范化的 hosts 文本）。
 func DetectFormat(content string) (Format, ParseResult) {
 	asHosts := ParseHostsBlocklist(content)
 	asDomains := ParseDomainsBlocklist(content)
+	// 落选的那个解析器读出的规则数要报出来：混合列表会静默少拦。
+	asHosts.OtherFormatRules = len(asDomains.Domains)
+	asDomains.OtherFormatRules = len(asHosts.Domains)
 	switch {
 	case len(asDomains.Domains) > len(asHosts.Domains):
 		return FormatDomains, asDomains
@@ -156,25 +170,40 @@ func ParseDomainsBlocklist(content string) ParseResult {
 // ParseWarning 判断一次解析是否值得给用户一个警告，返回警告文字（没有
 // 警告时返回空字符串）。
 //
-// 警告是给界面放进来源的 last_error 的：规则**已经生效**，这条只是提醒
-// 「可能格式选错了」。
+// 警告是给界面放进来源的 last_error 的：规则**已经生效**，这条只是提醒。
 //
-// 除了源项目的阈值（失败行 ≥ 10 且占比够高），还有一条：**一条规则都没
-// 解析出来、却有解析失败的行**。这种情况永远不是「订阅里夹了几行垃圾」，
-// 它就是格式选错了（domains 列表喂给 hosts 解析器的典型症状）。抓取层对
-// 这种情况本来就会直接判失败（见 refresher），这里再兜一层，是为了让任何
-// 拿到 ParseResult 的调用方都不至于把它当成正常结果。
+// 三种情况会给警告：
+//
+//  1. 源项目的阈值（失败行 ≥ 10 且占比够高）；
+//  2. **一条规则都没解析出来、却有解析失败的行**。这种情况永远不是「订阅
+//     里夹了几行垃圾」，它就是格式不对。抓取层对这种情况本来就会直接判
+//     失败（见 refresher），这里再兜一层，是为了让任何拿到 ParseResult 的
+//     调用方都不至于把它当成正常结果；
+//  3. **另一种格式的解析器本来能读出规则，而这次没读**（混合列表）。这
+//     些行不是垃圾，是用户想拦的域名 —— 错误行数量可能远低于阈值，但不能
+//     因为「少」就悄悄少拦。
 func ParseWarning(result ParseResult) string {
 	nothingParsed := len(result.Domains) == 0 && result.ErrorCount > 0
 	aboveThreshold := result.ErrorCount >= ParseErrorWarnMin &&
 		result.ErrorCount > len(result.Domains)/ParseErrorWarnRatioDen
-	if !nothingParsed && !aboveThreshold {
+	mixed := result.OtherFormatRules > 0
+	if !nothingParsed && !aboveThreshold && !mixed {
 		return ""
 	}
-	return fmt.Sprintf(
-		"%d lines failed to parse (%d rules kept); the list may mix formats (hosts file vs one domain per line) or use a syntax this app cannot read",
-		result.ErrorCount, len(result.Domains),
-	)
+	var parts []string
+	if mixed {
+		parts = append(parts, fmt.Sprintf(
+			"%d rules are written in the other format (hosts file vs one domain per line) and were not read",
+			result.OtherFormatRules,
+		))
+	}
+	if nothingParsed || aboveThreshold {
+		parts = append(parts, fmt.Sprintf(
+			"%d lines failed to parse (%d rules kept); the list may mix formats (hosts file vs one domain per line) or use a syntax this app cannot read",
+			result.ErrorCount, len(result.Domains),
+		))
+	}
+	return strings.Join(parts, "; ")
 }
 
 // verifyCacheRoundTrip 自检：这些域名写进缓存之后，读回来必须一字不差。

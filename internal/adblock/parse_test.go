@@ -367,3 +367,41 @@ func TestDetectFormatIsDeterministic(t *testing.T) {
 		t.Fatalf("format = %q, want the parser that reads more rules", got)
 	}
 }
+
+// TestDetectFormatReportsWhatTheOtherParserCouldRead 混合列表（少数几行是
+// 另一种格式）会静默少拦规则：探测按规则数选一个解析器，另一格式的行就变成
+// 错误行，而错误行低于阈值时不会告警。被丢掉的那部分必须报出来（#147
+// review）。
+func TestDetectFormatReportsWhatTheOtherParserCouldRead(t *testing.T) {
+	mixed := "0.0.0.0 a.example.com\n0.0.0.0 b.example.com\nc.example.com\n"
+	format, result := DetectFormat(mixed)
+	if format != FormatHosts {
+		t.Fatalf("format = %q, want the parser that reads more rules", format)
+	}
+	if len(result.Domains) != 2 {
+		t.Fatalf("domains = %v, want the two hosts lines", result.Domains)
+	}
+	if result.OtherFormatRules != 1 {
+		t.Fatalf("other format rules = %d, want the dropped bare domain counted", result.OtherFormatRules)
+	}
+	warning := ParseWarning(result)
+	if warning == "" {
+		t.Fatal("a list that silently drops a readable rule must warn")
+	}
+	if !strings.Contains(warning, "1 rules") && !strings.Contains(warning, "1 rule") {
+		t.Fatalf("warning = %q, want it to say how many rules were not read", warning)
+	}
+
+	// 纯列表不因为这个字段报警。
+	_, pure := DetectFormat("0.0.0.0 a.example.com\n")
+	if pure.OtherFormatRules != 0 {
+		t.Fatalf("other format rules = %d, want 0 for a pure hosts list", pure.OtherFormatRules)
+	}
+	if ParseWarning(pure) != "" {
+		t.Fatalf("warning = %q, want none for a clean list", ParseWarning(pure))
+	}
+	_, pureDomains := DetectFormat("a.example.com\nb.example.com\n")
+	if pureDomains.OtherFormatRules != 0 {
+		t.Fatalf("other format rules = %d, want 0 for a pure domains list", pureDomains.OtherFormatRules)
+	}
+}

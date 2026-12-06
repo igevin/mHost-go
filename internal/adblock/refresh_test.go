@@ -709,3 +709,25 @@ func TestRefreshAutoFormatStillFailsOnUnreadableLists(t *testing.T) {
 		t.Fatalf("error = %v, want it to say no rules were parsed", err)
 	}
 }
+
+// TestRefreshAutoFormatWarnsAboutMixedLists 混合列表照旧能刷新，但少读的那
+// 几行必须写进 last_error，用户才知道自己少拦了规则（#147 review）。
+func TestRefreshAutoFormatWarnsAboutMixedLists(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("0.0.0.0 a.example.com\n0.0.0.0 b.example.com\nc.example.com\n"))
+	}))
+	defer server.Close()
+
+	store, state := newRefreshFixture(t, FormatAuto)
+	state.Sources[0].URL = server.URL
+	if err := NewRefresher(store, NewFetcher()).Refresh(context.Background(), state, testSourceID); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if state.Sources[0].RuleCount != 2 {
+		t.Fatalf("rule count = %d", state.Sources[0].RuleCount)
+	}
+	lastError := state.Sources[0].LastError
+	if lastError == nil || !strings.Contains(*lastError, "not read") {
+		t.Fatalf("last error = %v, want the dropped rules reported", lastError)
+	}
+}
