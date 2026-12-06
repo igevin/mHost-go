@@ -910,3 +910,33 @@ func TestSweepTemporariesLeavesOtherComponentsAlone(t *testing.T) {
 		}
 	}
 }
+
+// TestLoadAcceptsTheAutoFormat 自动探测是本项目自己的取值（#147）：Load
+// 不能把它当成「另一个应用写的未知格式」报出来。
+func TestLoadAcceptsTheAutoFormat(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+	document := `{
+  "enabled": true,
+  "sources": [
+    {"source_id": "` + testSourceID + `", "name": "n", "url": "https://example.com",
+     "enabled": true, "response": "zero_address", "format": "auto", "rule_count": 0}
+  ],
+  "whitelist": [],
+  "auto_refresh_enabled": true,
+  "refresh_interval_hours": 24
+}`
+	if err := os.WriteFile(store.StatePath(), []byte(document), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	state, issues, err := store.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(issues) != 0 {
+		t.Fatalf("issues = %+v, want none for a known format", issues)
+	}
+	if state.Sources[0].Format != FormatAuto {
+		t.Fatalf("format = %q, want it kept as auto", state.Sources[0].Format)
+	}
+}

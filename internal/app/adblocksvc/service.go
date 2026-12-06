@@ -779,11 +779,11 @@ func normalizeSourceInput(input SourceInput) (SourceInput, error) {
 		)
 	}
 	switch normalized.Format {
-	case adblock.FormatHosts, adblock.FormatDomains:
+	case adblock.FormatHosts, adblock.FormatDomains, adblock.FormatAuto:
 	default:
 		return SourceInput{}, fmt.Errorf(
-			"unknown format %q; use %q or %q",
-			normalized.Format, adblock.FormatHosts, adblock.FormatDomains,
+			"unknown format %q; use %q, %q or %q",
+			normalized.Format, adblock.FormatHosts, adblock.FormatDomains, adblock.FormatAuto,
 		)
 	}
 	return normalized, nil

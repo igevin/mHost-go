@@ -199,7 +199,7 @@ func normalizeLoadedState(state *State) []Issue {
 			source.Response = ResponseZeroAddress
 		}
 		switch source.Format {
-		case FormatHosts, FormatDomains:
+		case FormatHosts, FormatDomains, FormatAuto:
 		case "":
 			source.Format = FormatHosts
 		default:

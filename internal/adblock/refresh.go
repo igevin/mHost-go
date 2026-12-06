@@ -125,7 +125,7 @@ func (r *Refresher) refresh(ctx context.Context, source *Source) error {
 	if _, err := r.store.CachePath(source.ID); err != nil {
 		return err
 	}
-	if source.Format != FormatHosts && source.Format != FormatDomains {
+	if source.Format != FormatHosts && source.Format != FormatDomains && source.Format != FormatAuto {
 		return fmt.Errorf("source %q has an unknown blocklist format %q; re-add it with a supported format", source.Name, source.Format)
 	}
 
@@ -168,7 +168,7 @@ func (r *Refresher) refresh(ctx context.Context, source *Source) error {
 	if len(parsed.Domains) == 0 {
 		if parsed.ErrorCount > 0 {
 			return fmt.Errorf(
-				"parsed 0 rules but %d lines failed to parse — check the source format setting (hosts vs domains)",
+				"parsed 0 rules but %d lines failed to parse — the list is not in a format this app can read (hosts file or one domain per line)",
 				parsed.ErrorCount,
 			)
 		}

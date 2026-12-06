@@ -47,7 +47,7 @@ func TestAdBlockModelStartsFromTheServiceState(t *testing.T) {
 	if model.Rules.Enabled || model.Stats.HitsZeroAddress != 0 {
 		t.Fatalf("rules = %+v stats = %+v", model.Rules, model.Stats)
 	}
-	if model.NewResponse != adblock.ResponseZeroAddress || model.NewFormat != adblock.FormatHosts {
+	if model.NewResponse != adblock.ResponseZeroAddress || model.NewFormat != adblock.FormatAuto {
 		t.Fatalf("defaults = %q / %q", model.NewResponse, model.NewFormat)
 	}
 }
@@ -399,33 +399,32 @@ func TestAdBlockStatsHeadline(t *testing.T) {
 	}
 }
 
-// TestAdBlockSourceDetailShowsOnlyWhatIsNotTheDefault 默认的应答方式与列表
-// 格式不该印在每一个来源下面：只有与默认不同的那部分才值得说（#147）。
+// TestAdBlockSourceDetailShowsOnlyWhatIsNotTheDefault 默认的应答方式不该
+// 印在每一个来源下面：只有与默认不同的那部分才值得说（#147）。
 func TestAdBlockSourceDetailShowsOnlyWhatIsNotTheDefault(t *testing.T) {
 	if got := adBlockSourceDetail(adblock.Source{
 		Response: adblock.ResponseZeroAddress,
-		Format:   adblock.FormatHosts,
+		Format:   adblock.FormatAuto,
 	}); got != "" {
 		t.Fatalf("detail = %q, want nothing for the defaults", got)
 	}
-	got := adBlockSourceDetail(adblock.Source{
-		Response: adblock.ResponseNXDomain,
-		Format:   adblock.FormatDomains,
-	})
-	if !strings.Contains(got, adBlockResponseLabel(adblock.ResponseNXDomain)) ||
-		!strings.Contains(got, adBlockFormatLabel(adblock.FormatDomains)) {
-		t.Fatalf("detail = %q, want both non-default choices visible", got)
+	// 列表格式不再是用户要关心的概念：不管来源声明的是什么格式，都不说。
+	for _, format := range []adblock.Format{adblock.FormatHosts, adblock.FormatDomains, adblock.FormatAuto} {
+		got := adBlockSourceDetail(adblock.Source{
+			Response: adblock.ResponseZeroAddress,
+			Format:   format,
+		})
+		if got != "" {
+			t.Fatalf("detail = %q for format %q, want the format left out", got, format)
+		}
 	}
 	// 隐藏菜单之后，用户仍然要能看出哪些来源不是默认应答方式。
-	onlyResponse := adBlockSourceDetail(adblock.Source{
+	got := adBlockSourceDetail(adblock.Source{
 		Response: adblock.ResponseNXDomain,
-		Format:   adblock.FormatHosts,
+		Format:   adblock.FormatAuto,
 	})
-	if !strings.Contains(onlyResponse, adBlockResponseLabel(adblock.ResponseNXDomain)) {
-		t.Fatalf("detail = %q, want the non-default response visible", onlyResponse)
-	}
-	if strings.Contains(onlyResponse, adBlockFormatLabel(adblock.FormatHosts)) {
-		t.Fatalf("detail = %q, want the default format left out", onlyResponse)
+	if !strings.Contains(got, adBlockResponseLabel(adblock.ResponseNXDomain)) {
+		t.Fatalf("detail = %q, want the non-default response visible", got)
 	}
 }
 
@@ -435,13 +434,11 @@ func TestAdBlockTextHasNoInternalJargon(t *testing.T) {
 		adBlockStatusLine(adblock.State{Enabled: true, Sources: []adblock.Source{{}}}, adblock.View{Enabled: true, ZeroAddress: 1}, true),
 		adBlockDependencyNotice(false),
 		adBlockSourceLine(adblock.Source{Name: "list", Enabled: true}),
-		adBlockSourceDetail(adblock.Source{Response: adblock.ResponseNXDomain, Format: adblock.FormatDomains}),
+		adBlockSourceDetail(adblock.Source{Response: adblock.ResponseNXDomain, Format: adblock.FormatAuto}),
 		adBlockStatsHeadline(adblock.Stats{}),
 		adBlockStatsDetail(adblock.Stats{}),
 		adBlockResponseLabel(adblock.ResponseZeroAddress),
 		adBlockResponseLabel(adblock.ResponseNXDomain),
-		adBlockFormatLabel(adblock.FormatHosts),
-		adBlockFormatLabel(adblock.FormatDomains),
 	}
 	banned := []string{"blocklist", "snapshot", "trie", "rule set", "ruleset", "adblock.json", "engine", "cache"}
 	for _, text := range texts {
@@ -864,6 +861,10 @@ func TestAdBlockViewHasNoRedundantControls(t *testing.T) {
 	modal := strings.Index(text, "ui.Modal(")
 	if scroll < 0 || modal < 0 || modal < scroll {
 		t.Errorf("the add dialog must be rendered after (outside) the scroll container: scroll=%d modal=%d", scroll, modal)
+	}
+	// 列表格式不再问用户：格式菜单与格式文案都不许回到界面上（#147）。
+	if strings.Contains(text, "adBlockFormatLabel(") {
+		t.Error("adblock_view.go must not ask the user for a list format")
 	}
 }
 

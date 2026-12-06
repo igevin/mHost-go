@@ -149,8 +149,8 @@ func (m *AdBlockModel) sourcesCard(c *ui.Context) {
 
 // addSourceDialog 是「添加来源」对话框：表单不再常驻卡片里（#147）。
 //
-// 应答方式与列表格式是有默认值的技术选项：收进「高级选项」，默认折叠，
-// 用户不展开就不需要知道它们存在。
+// 应答方式是有默认值的技术选项：收进「高级选项」，默认折叠，用户不展开就
+// 不需要知道它存在。列表格式不再问用户 —— 服务端按内容自动探测（#147）。
 func (m *AdBlockModel) addSourceDialog(c *ui.Context) {
 	if !m.AddSourceOpen {
 		return
@@ -185,15 +185,6 @@ func (m *AdBlockModel) addSourceDialog(c *ui.Context) {
 					}
 					if menu.Item(adBlockResponseLabel(adblock.ResponseNXDomain)).Chosen() {
 						m.NewResponse = adblock.ResponseNXDomain
-					}
-				})
-				ui.Text(c, "List format").FontSize(fontCaption).TextColor(theme.TextMuted)
-				ui.MenuButton(c, adBlockFormatLabel(m.NewFormat), func(menu *ui.Menu) {
-					if menu.Item(adBlockFormatLabel(adblock.FormatHosts)).Chosen() {
-						m.NewFormat = adblock.FormatHosts
-					}
-					if menu.Item(adBlockFormatLabel(adblock.FormatDomains)).Chosen() {
-						m.NewFormat = adblock.FormatDomains
 					}
 				})
 			})

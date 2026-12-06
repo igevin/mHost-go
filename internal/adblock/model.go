@@ -54,16 +54,22 @@ const (
 
 // Format 是上游 blocklist 的文件格式。
 //
-// 由用户在添加来源时**显式选择**，不做运行时嗅探：嗅探会产生「0 条规则但
-// 没有报错」的静默失败（源项目 issue #213 就是修这个）。
-//
 //	hosts：经典 hosts 语法（`0.0.0.0 example.com`）
 //	domains：一行一个裸域名（anti-AD 的 domains 版、oisd、Peter Lowe 等）
+//	auto：不问用户，抓取时在两者之间探测（#147）
+//
+// **auto 与「不做运行时嗅探」并不矛盾。** 源项目 issue #213 修的是「嗅探
+// 之后 0 条规则却不报错」的静默失败；这里的探测不会产生那种结果 —— 两个
+// 解析器互斥（裸域名行喂 hosts 解析器、hosts 行喂 domains 解析器都会变成
+// 错误行），选错永远是「0 条规则 + 一堆错误行」，而 0 条规则在刷新层是硬
+// 失败（见 refresher）。探测只是在两个都不会静默通过的解释里挑一个更合理
+// 的；状态里仍然记着格式，来源也可以继续显式声明 hosts / domains。
 type Format string
 
 const (
 	FormatHosts   Format = "hosts"
 	FormatDomains Format = "domains"
+	FormatAuto    Format = "auto"
 )
 
 // Severity 是问题的严重度。

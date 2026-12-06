@@ -656,3 +656,56 @@ func TestRefreshRefusesToWriteRulesItCannotReadBack(t *testing.T) {
 		t.Fatalf("last error = %v, want the reason recorded", source.LastError)
 	}
 }
+
+// TestRefreshAutoFormat 自动探测的来源两种列表都能刷新（#147）：用户添加
+// 来源时不需要选格式。
+func TestRefreshAutoFormat(t *testing.T) {
+	bodies := map[string]string{
+		"hosts":   "# comment\n0.0.0.0 ads.example.com\n0.0.0.0 tracker.example.com\n",
+		"domains": "ads.example.com\ntracker.example.com\n",
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			defer server.Close()
+
+			store, state := newRefreshFixture(t, FormatAuto)
+			state.Sources[0].URL = server.URL
+			if err := NewRefresher(store, NewFetcher()).Refresh(context.Background(), state, testSourceID); err != nil {
+				t.Fatalf("refresh: %v", err)
+			}
+			cache, ok, err := store.ReadCache(testSourceID)
+			if err != nil || !ok {
+				t.Fatalf("cache: ok=%v err=%v", ok, err)
+			}
+			if cache != "0.0.0.0 ads.example.com\n0.0.0.0 tracker.example.com" {
+				t.Fatalf("cache = %q: the cache is always canonical hosts text", cache)
+			}
+			if state.Sources[0].RuleCount != 2 {
+				t.Fatalf("rule count = %d", state.Sources[0].RuleCount)
+			}
+		})
+	}
+}
+
+// TestRefreshAutoFormatStillFailsOnUnreadableLists 自动探测不能把「读不出
+// 规则」变成「看起来正常」：0 条规则照旧是失败（#147，与源项目 #213 的
+// 区别就在这里）。
+func TestRefreshAutoFormatStillFailsOnUnreadableLists(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("!! not a list !!\n"))
+	}))
+	defer server.Close()
+
+	store, state := newRefreshFixture(t, FormatAuto)
+	state.Sources[0].URL = server.URL
+	err := NewRefresher(store, NewFetcher()).Refresh(context.Background(), state, testSourceID)
+	if err == nil {
+		t.Fatal("an unreadable list must fail the refresh")
+	}
+	if !strings.Contains(err.Error(), "0 rules") {
+		t.Fatalf("error = %v, want it to say no rules were parsed", err)
+	}
+}

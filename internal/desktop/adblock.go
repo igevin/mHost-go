@@ -90,7 +90,7 @@ func NewAdBlockModel(service *adblocksvc.Service) *AdBlockModel {
 		Async:         func(fn func()) { go fn() },
 		Dispatch:      func(fn func()) { fn() },
 		NewResponse:   adblock.ResponseZeroAddress,
-		NewFormat:     adblock.FormatHosts,
+		NewFormat:     adblock.FormatAuto,
 		refreshCtx:    refreshCtx,
 		refreshCancel: refreshCancel,
 	}
@@ -531,20 +531,17 @@ func adBlockAutoRefreshHint(state adblock.State, draft string) string {
 	}
 }
 
-// adBlockSourceDetail 只说与默认不同的那部分：默认的应答方式与列表格式
-// 不该印在每一个来源下面（#147）。
+// adBlockSourceDetail 只说与默认不同的那部分：默认的应答方式不该印在每一
+// 个来源下面（#147）。
 //
 // 菜单收起来之后，用户仍然要能看出哪些来源不是默认应答方式 —— 不然一个
-// 用 NXDOMAIN 的来源在界面上和别的没有任何区别。
+// 用 NXDOMAIN 的来源在界面上和别的没有任何区别。列表格式不再是用户要关心
+// 的概念（添加时自动探测），所以不管来源声明的是什么格式都不说。
 func adBlockSourceDetail(source adblock.Source) string {
-	var parts []string
-	if source.Response != adblock.ResponseZeroAddress {
-		parts = append(parts, adBlockResponseLabel(source.Response))
+	if source.Response == adblock.ResponseZeroAddress {
+		return ""
 	}
-	if source.Format != adblock.FormatHosts {
-		parts = append(parts, adBlockFormatLabel(source.Format))
-	}
-	return strings.Join(parts, " · ")
+	return adBlockResponseLabel(source.Response)
 }
 
 // adBlockStatsHeadline 是统计卡的主数字：拦了多少次。
@@ -576,16 +573,6 @@ func adBlockResponseLabel(response adblock.Response) string {
 		return "Report no such domain"
 	default:
 		return "Answer with an empty address"
-	}
-}
-
-// adBlockFormatLabel 是列表格式的用户说法。
-func adBlockFormatLabel(format adblock.Format) string {
-	switch format {
-	case adblock.FormatDomains:
-		return "One domain per line"
-	default:
-		return "Hosts file"
 	}
 }
 

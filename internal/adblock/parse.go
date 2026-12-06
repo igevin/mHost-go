@@ -7,10 +7,12 @@ import (
 	"github.com/igevin/mHost-go/internal/hostsfile"
 )
 
-// blocklist 解析的两条规矩：
+// blocklist 解析的三条规矩：
 //
-//  1. 格式由来源显式声明（hosts / domains），**不做运行时嗅探**。嗅探会
-//     产生「0 条规则但没有报错」的静默失败（源项目 issue #213）；
+//  1. 格式由来源声明（hosts / domains / auto）。**auto 不是静默嗅探**：
+//     探测只在两个互斥的解析器之间选一个（见 DetectFormat），选错永远是
+//     「0 条规则 + 错误行」，而 0 条规则在抓取层是硬失败 —— 源项目 issue
+//     #213 修的那种「0 条规则但没有报错」在这里不可能发生；
 //  2. 解析不了的行要**计数**，不能悄悄丢掉。计数到阈值就给用户一个可见的
 //     警告（见 ParseWarning），「0 条规则 + 有错误行」在抓取层直接算失败
 //     （见 refresher）。
@@ -40,15 +42,45 @@ type ParseResult struct {
 
 // ParseBlocklist 按声明的格式解析 blocklist。
 //
-// 不认识的格式是错误，不猜：猜错就是「0 条规则 + 无提示」。
+// auto 会先探测（DetectFormat）再解析。不认识的格式是错误，不猜：猜错就是
+// 「0 条规则 + 无提示」。
 func ParseBlocklist(content string, format Format) (ParseResult, error) {
 	switch format {
 	case FormatHosts:
 		return ParseHostsBlocklist(content), nil
 	case FormatDomains:
 		return ParseDomainsBlocklist(content), nil
+	case FormatAuto:
+		_, result := DetectFormat(content)
+		return result, nil
 	default:
 		return ParseResult{}, fmt.Errorf("unknown blocklist format %q", format)
+	}
+}
+
+// DetectFormat 在 hosts 与 domains 两个解析器之间挑一个，并返回它的解析
+// 结果（#147）。
+//
+// 为什么可以探测：两个解析器**互斥** —— 裸域名行喂给 hosts 解析器是错误
+// 行（首字段不是 IP），hosts 行喂给 domains 解析器也是错误行（带空格）。
+// 所以「选错」不会变成静默的 0 条规则，只会是「0 条规则 + 一堆错误行」，
+// 而那在刷新层是硬失败。
+//
+// 选法（确定性，同一份内容每次结果相同）：
+//
+//	规则多的那个胜出；打平时错误行少的胜出；再打平固定选 hosts。
+func DetectFormat(content string) (Format, ParseResult) {
+	asHosts := ParseHostsBlocklist(content)
+	asDomains := ParseDomainsBlocklist(content)
+	switch {
+	case len(asDomains.Domains) > len(asHosts.Domains):
+		return FormatDomains, asDomains
+	case len(asHosts.Domains) > len(asDomains.Domains):
+		return FormatHosts, asHosts
+	case asDomains.ErrorCount < asHosts.ErrorCount:
+		return FormatDomains, asDomains
+	default:
+		return FormatHosts, asHosts
 	}
 }
 
@@ -140,7 +172,7 @@ func ParseWarning(result ParseResult) string {
 		return ""
 	}
 	return fmt.Sprintf(
-		"%d lines failed to parse (%d rules kept); if this looks wrong, check the source format setting (hosts vs domains)",
+		"%d lines failed to parse (%d rules kept); the list may mix formats (hosts file vs one domain per line) or use a syntax this app cannot read",
 		result.ErrorCount, len(result.Domains),
 	)
 }

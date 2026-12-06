@@ -1507,3 +1507,29 @@ func waitFor(t *testing.T, condition func() bool, message string) {
 		}
 	}
 }
+
+// TestAddSourceAcceptsTheAutoFormat 自动探测是合法的格式取值（#147）：界面
+// 不再让用户选格式，服务层不能把它当成未知格式拒掉。
+func TestAddSourceAcceptsTheAutoFormat(t *testing.T) {
+	service := newService(t)
+	source, err := service.AddSource(SourceInput{
+		Name: "list", URL: "https://example.com/list",
+		Response: adblock.ResponseZeroAddress, Format: adblock.FormatAuto,
+	})
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if source.Format != adblock.FormatAuto {
+		t.Fatalf("format = %q, want it kept as auto", source.Format)
+	}
+	if got := service.State().Sources; len(got) != 1 || got[0].Format != adblock.FormatAuto {
+		t.Fatalf("state sources = %+v", got)
+	}
+	// 未知格式照旧拒绝。
+	if _, err := service.AddSource(SourceInput{
+		Name: "bad", URL: "https://example.com/list",
+		Response: adblock.ResponseZeroAddress, Format: adblock.Format("yaml"),
+	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "format") {
+		t.Fatalf("err = %v, want an unknown format rejected", err)
+	}
+}

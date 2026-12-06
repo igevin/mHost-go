@@ -310,3 +310,60 @@ func TestVerifyCacheRoundTripRejectsRulesTheReaderWouldDrop(t *testing.T) {
 		t.Fatal("a rule that reads back differently must fail the check")
 	}
 }
+
+// TestParseBlocklistAutoDetectsTheFormat 自动探测（#147）：用户不该需要
+// 知道列表是 hosts 还是一行一个域名。
+//
+// 探测不会制造源项目 #213 那种「0 条规则但没有报错」的静默失败：两个解析
+// 器互斥 —— 选错永远是 0 条规则 + 一堆错误行，而「0 条规则」在刷新层是硬
+// 失败。所以探测只是「在两个都不会静默通过的解释里挑一个更合理的」。
+func TestParseBlocklistAutoDetectsTheFormat(t *testing.T) {
+	hosts := "0.0.0.0 ads.example.com\n0.0.0.0 tracker.example.com\n"
+	domains := "ads.example.com\ntracker.example.com\n"
+
+	result, err := ParseBlocklist(hosts, FormatAuto)
+	if err != nil || len(result.Domains) != 2 || result.ErrorCount != 0 {
+		t.Fatalf("hosts list under auto: %+v err=%v", result, err)
+	}
+	result, err = ParseBlocklist(domains, FormatAuto)
+	if err != nil || len(result.Domains) != 2 || result.ErrorCount != 0 {
+		t.Fatalf("domains list under auto: %+v err=%v", result, err)
+	}
+
+	// 两种都读不出来的内容：0 条规则 + 错误行，照旧算失败，不会静默通过。
+	result, err = ParseBlocklist("!! not a list !!\n", FormatAuto)
+	if err != nil {
+		t.Fatalf("auto must not fail on unreadable content: %v", err)
+	}
+	if len(result.Domains) != 0 || result.ErrorCount == 0 {
+		t.Fatalf("unreadable content = %+v, want 0 rules and counted errors", result)
+	}
+	if ParseWarning(result) == "" {
+		t.Fatal("an unreadable list must still produce a visible warning")
+	}
+}
+
+// TestDetectFormatIsDeterministic 探测结果必须确定：同样的内容每次都选同一
+// 个解析器，否则同一份列表两次刷新会得到不同的规则数。
+func TestDetectFormatIsDeterministic(t *testing.T) {
+	// 混合内容：hosts 解析器读出 1 条规则 + 1 个错误行，domains 解析器也是
+	// 1 条 + 1 个错误行 —— 打平时固定选 hosts。
+	mixed := "0.0.0.0 ads.example.com\ntracker.example.com\n"
+	format, result := DetectFormat(mixed)
+	if format != FormatHosts {
+		t.Fatalf("format = %q, want the documented tie-break (hosts)", format)
+	}
+	if len(result.Domains) != 1 || result.ErrorCount != 1 {
+		t.Fatalf("result = %+v, want the mixed list parsed by the hosts parser", result)
+	}
+	for i := 0; i < 5; i++ {
+		again, _ := DetectFormat(mixed)
+		if again != format {
+			t.Fatalf("detection is not deterministic: %q then %q", format, again)
+		}
+	}
+	// 规则多的那个解析器胜出。
+	if got, _ := DetectFormat("ads.example.com\ntracker.example.com\n0.0.0.0 banner.example.com\n"); got != FormatDomains {
+		t.Fatalf("format = %q, want the parser that reads more rules", got)
+	}
+}
