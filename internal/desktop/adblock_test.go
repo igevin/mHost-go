@@ -673,6 +673,16 @@ func TestAdBlockAutoRefreshHint(t *testing.T) {
 	if got := adBlockAutoRefreshHint(state, "every day"); !strings.Contains(got, "Enter") {
 		t.Fatalf("hint = %q, want an unusable draft flagged too", got)
 	}
+	// 0 与负数提交时必定被拒：提示行不能先邀请用户去按回车。
+	for _, draft := range []string{"0", "-3"} {
+		got := adBlockAutoRefreshHint(state, draft)
+		if strings.Contains(got, "Enter") {
+			t.Fatalf("hint = %q for draft %q, want no invitation to submit a rejected interval", got, draft)
+		}
+		if !strings.Contains(got, "at least 1 hour") {
+			t.Fatalf("hint = %q for draft %q, want the reason explained", got, draft)
+		}
+	}
 	if got := adBlockAutoRefreshHint(adblock.State{}, "24"); !strings.Contains(got, "off") {
 		t.Fatalf("hint = %q, want it to say automatic refresh is off", got)
 	}

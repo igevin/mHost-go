@@ -503,6 +503,10 @@ func adBlockAutoRefreshHint(state adblock.State, draft string) string {
 	switch {
 	case err != nil:
 		return "Sources are refreshed " + effective + ". Press Enter to use the hours you typed."
+	case hours < 1:
+		// 0 与负数提交时必定被拒：不要先邀请用户去按回车。
+		return "Sources are refreshed " + effective +
+			". The interval must be at least 1 hour — uncheck automatic refresh to turn it off."
 	case hours != state.RefreshIntervalHours:
 		return fmt.Sprintf("Sources are refreshed %s. Press Enter to change it to %d hours.", effective, hours)
 	default:
