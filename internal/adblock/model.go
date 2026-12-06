@@ -54,11 +54,15 @@ const (
 
 // Format 是上游 blocklist 的文件格式。
 //
-// 由用户在添加来源时**显式选择**，不做运行时嗅探：嗅探会产生「0 条规则但
-// 没有报错」的静默失败（源项目 issue #213 就是修这个）。
-//
 //	hosts：经典 hosts 语法（`0.0.0.0 example.com`）
 //	domains：一行一个裸域名（anti-AD 的 domains 版、oisd、Peter Lowe 等）
+//
+// **探测与「不做运行时嗅探」并不矛盾。** 源项目 issue #213 修的是「嗅探
+// 之后 0 条规则却不报错」的静默失败；这里的探测只在声明的格式读不顺（有
+// 错误行）时才介入，而两个解析器互斥（裸域名行喂 hosts 解析器、hosts 行喂
+// domains 解析器都会变成错误行），读不顺意味着「0 条规则」或「少读一大片」
+// —— 前者照旧是硬失败，后者会报出少读了多少条。探测不会把读不出来的内容
+// 变成「看起来正常」。
 type Format string
 
 const (
@@ -66,8 +70,41 @@ const (
 	FormatDomains Format = "domains"
 )
 
+// **没有第三种取值。** 「自动探测」不是一个可以落盘的格式：状态文件要和
+// 源项目（以及本仓库自己的 internal/storage、internal/legacyprobe 模型）互
+// 通，而它们的 format 枚举只有 hosts / domains，写进别的值会让对方把整份
+// adblock.json 当成损坏（#147 review）。探测是**行为**：声明的格式读不顺时
+// 改用另一种，并把实际用的格式回写进来源（见 ParseBlocklistDetecting）。
+
 // Severity 是问题的严重度。
 type Severity string
+
+// 提醒与失败的区分（#147 review）。
+//
+// 解析警告（阈值、混合列表少读）不是失败：规则已经生效。但它一直写进
+// `last_error`，界面只能把它渲染成「Last refresh failed: …」—— 用户会以为
+// 刷新失败而反复重试。`last_error` 是与源项目共用的字段，不能改语义，所以
+// 用一个稳定的前缀区分，界面按前缀选择说法。
+//
+// **跨应用副作用（有意接受）**：源项目不认识这个前缀，会把同一条内容显示
+// 成 “Last refresh failed: Note: …”。没有为此另开字段：adblock.json 是两个
+// 应用共用的文件，新增字段同样可能让对方读不进来，而这句话本身在隔壁应用
+// 里仍然自解释（“Note: 1 rule is written in the other format … and was not
+// read”）。
+const WarningPrefix = "Note: "
+
+// WarningMessage 把一条提醒包成 last_error 的内容。
+func WarningMessage(text string) string {
+	if strings.HasPrefix(text, WarningPrefix) {
+		return text
+	}
+	return WarningPrefix + text
+}
+
+// IsWarning 报告一条 last_error 是不是提醒（而不是失败）。
+func IsWarning(text string) bool {
+	return strings.HasPrefix(text, WarningPrefix)
+}
 
 const (
 	SeverityWarning Severity = "warning"

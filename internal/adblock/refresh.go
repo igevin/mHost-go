@@ -156,7 +156,9 @@ func (r *Refresher) refresh(ctx context.Context, source *Source) error {
 		return nil
 	}
 
-	parsed, err := ParseBlocklist(string(fetched.Body), source.Format)
+	// 声明的格式读不顺时才探测另一种，并回写实际用的格式（#147）：落盘的
+	// 值只能是 hosts / domains，探测结果要落进来源里。
+	parsed, usedFormat, err := ParseBlocklistDetecting(string(fetched.Body), source.Format)
 	if err != nil {
 		return err
 	}
@@ -168,7 +170,7 @@ func (r *Refresher) refresh(ctx context.Context, source *Source) error {
 	if len(parsed.Domains) == 0 {
 		if parsed.ErrorCount > 0 {
 			return fmt.Errorf(
-				"parsed 0 rules but %d lines failed to parse — check the source format setting (hosts vs domains)",
+				"parsed 0 rules but %d lines failed to parse — the list is not in a format this app can read (hosts file or one domain per line)",
 				parsed.ErrorCount,
 			)
 		}
@@ -185,12 +187,17 @@ func (r *Refresher) refresh(ctx context.Context, source *Source) error {
 		return err
 	}
 
+	// 探测改写了格式：回写进来源，下次（以及别的应用）读到的就是实际用的
+	// 那个格式。
+	source.Format = usedFormat
 	// 成功：更新记录。规则是生效的，解析警告也写进 last_error（它只是
-	// 提醒，不是失败，所以 last_fetched_at 照常更新）。
+	// 提醒，不是失败，所以 last_fetched_at 照常更新）；提醒带 WarningPrefix，
+	// 界面才不会把它说成「刷新失败」。
 	warning := ParseWarning(parsed)
 	source.LastError = nil
 	if warning != "" {
-		source.LastError = &warning
+		message := WarningMessage(warning)
+		source.LastError = &message
 	}
 	fetchedAt := r.options.Now().UTC()
 	source.LastFetchedAt = &fetchedAt

@@ -598,7 +598,8 @@ func (s *Service) applyRefreshResult(sourceID string, startedWith adblock.Source
 		}
 		return fmt.Errorf("%w: it was removed while it was being refreshed", ErrSourceNotFound), nil
 	}
-	if current := s.state.Sources[index]; current.URL != startedWith.URL || current.Format != startedWith.Format {
+	fetched := working.FindSource(sourceID)
+	if current := s.state.Sources[index]; current.URL != startedWith.URL || formatChangedBySomeoneElse(current, startedWith, fetched) {
 		// 抓取期间用户换了地址或格式：抓到的规则属于旧来源，不能冒充新
 		// 来源的规则生效 —— 否则用户以为换到了新列表，拦的还是旧列表，
 		// 而界面上显示「刚刚抓取成功」。
@@ -621,7 +622,6 @@ func (s *Service) applyRefreshResult(sourceID string, startedWith adblock.Source
 	}
 
 	next := cloneState(s.state)
-	fetched := working.FindSource(sourceID)
 	if fetched != nil {
 		// 只写回「抓取结果」那几栏：抓取期间用户可能改了名称、地址、
 		// 开关或应答方式，那些不该被一次抓取覆盖。
@@ -632,12 +632,33 @@ func (s *Service) applyRefreshResult(sourceID string, startedWith adblock.Source
 		target.ETag = fetched.ETag
 		target.LastRefreshDurationMS = fetched.LastRefreshDurationMS
 		target.LastRefreshFailedAt = fetched.LastRefreshFailedAt
+		// 探测改写了格式（声明的格式读不顺）：要落盘，否则下次启动又读不出来。
+		// 落盘的值只能是 hosts / domains —— 两个应用共用这份文件。
+		if fetched.Format != "" {
+			target.Format = fetched.Format
+		}
 	}
 	if err := s.store.Save(next); err != nil {
 		return nil, err
 	}
 	s.state = next
 	return nil, nil
+}
+
+// formatChangedBySomeoneElse 报告来源的格式是不是被**这次刷新以外**的人改
+// 过的。
+//
+// 格式会被刷新自己改写（#147：声明的格式读不顺时探测并回写），所以「格式
+// 变了」不等于「用户改了来源」—— 混为一谈会让重叠的刷新互相判定成「来源
+// 被改过」，进而删掉缓存、把规则数清零，广告屏蔽静默失效。今天 Refresh 全
+// 程持有 refreshMu，两次刷新不会重叠；这里把判定写对，是为了以后出现不串
+// 行的刷新路径时不踩坑。
+func formatChangedBySomeoneElse(current, startedWith adblock.Source, fetched *adblock.Source) bool {
+	if current.Format == startedWith.Format {
+		return false
+	}
+	// 现在的格式正是这次刷新实际用的那个：回写生效了，不是别人改的。
+	return fetched == nil || current.Format != fetched.Format
 }
 
 // RefreshAll 依次刷新所有启用的来源。上下文取消后不再继续。

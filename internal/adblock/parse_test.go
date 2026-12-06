@@ -310,3 +310,138 @@ func TestVerifyCacheRoundTripRejectsRulesTheReaderWouldDrop(t *testing.T) {
 		t.Fatal("a rule that reads back differently must fail the check")
 	}
 }
+
+// TestParseBlocklistDetectingFallsBackToTheOtherFormat 声明的格式读不顺
+// （有错误行）时才探测：读出的规则更多就改用另一种格式，并把实际用的格式
+// 返回给调用方回写（#147 review：auto 不能落盘，落盘值只能是 hosts /
+// domains）。
+func TestParseBlocklistDetectingFallsBackToTheOtherFormat(t *testing.T) {
+	// 纯列表：声明的格式读得动，不探测，结果与显式解析一致。
+	result, used, err := ParseBlocklistDetecting("0.0.0.0 ads.example.com\n", FormatHosts)
+	if err != nil || used != FormatHosts || len(result.Domains) != 1 || result.ErrorCount != 0 {
+		t.Fatalf("clean hosts list: %+v used=%q err=%v", result, used, err)
+	}
+	result, used, err = ParseBlocklistDetecting("ads.example.com\n", FormatDomains)
+	if err != nil || used != FormatDomains || len(result.Domains) != 1 {
+		t.Fatalf("clean domains list: %+v used=%q err=%v", result, used, err)
+	}
+
+	// 声明错了：0 条规则 + 一堆错误行 → 探测改用另一种格式。
+	result, used, err = ParseBlocklistDetecting("ads.example.com\ntracker.example.com\n", FormatHosts)
+	if err != nil || used != FormatDomains || len(result.Domains) != 2 {
+		t.Fatalf("declared hosts on a domains list: %+v used=%q err=%v", result, used, err)
+	}
+	result, used, err = ParseBlocklistDetecting("0.0.0.0 ads.example.com\n", FormatDomains)
+	if err != nil || used != FormatHosts || len(result.Domains) != 1 {
+		t.Fatalf("declared domains on a hosts list: %+v used=%q err=%v", result, used, err)
+	}
+
+	// 混合列表、大头是另一种格式：改用读得更多的那个，并报出少读的部分。
+	result, used, err = ParseBlocklistDetecting(
+		"0.0.0.0 a.example.com\nb.example.com\nc.example.com\n", FormatHosts)
+	if err != nil || used != FormatDomains || len(result.Domains) != 2 {
+		t.Fatalf("mixed list: %+v used=%q err=%v", result, used, err)
+	}
+	if result.OtherFormatRules != 1 {
+		t.Fatalf("other format rules = %d, want the dropped hosts line counted", result.OtherFormatRules)
+	}
+	if ParseWarning(result) == "" {
+		t.Fatal("a mixed list that drops a readable rule must warn")
+	}
+
+	// 两种都读不出来：0 条规则 + 错误行，照旧算失败，不会静默通过。
+	result, _, err = ParseBlocklistDetecting("!! not a list !!\n", FormatHosts)
+	if err != nil {
+		t.Fatalf("unreadable content must not be an error here: %v", err)
+	}
+	if len(result.Domains) != 0 || result.ErrorCount == 0 {
+		t.Fatalf("unreadable content = %+v, want 0 rules and counted errors", result)
+	}
+	if ParseWarning(result) == "" {
+		t.Fatal("an unreadable list must still produce a visible warning")
+	}
+
+	// 不认识的格式照旧报错，不猜。
+	if _, _, err := ParseBlocklistDetecting("0.0.0.0 ads.example.com\n", Format("rpz")); err == nil {
+		t.Fatal("an unknown format must be an error")
+	}
+}
+
+// TestDetectFormatIsDeterministic 探测结果必须确定：同样的内容每次都选同一
+// 个解析器，否则同一份列表两次刷新会得到不同的规则数。
+func TestDetectFormatIsDeterministic(t *testing.T) {
+	// 混合内容：hosts 解析器读出 1 条规则 + 1 个错误行，domains 解析器也是
+	// 1 条 + 1 个错误行 —— 打平时固定选 hosts。
+	mixed := "0.0.0.0 ads.example.com\ntracker.example.com\n"
+	format, result := DetectFormat(mixed)
+	if format != FormatHosts {
+		t.Fatalf("format = %q, want the documented tie-break (hosts)", format)
+	}
+	if len(result.Domains) != 1 || result.ErrorCount != 1 {
+		t.Fatalf("result = %+v, want the mixed list parsed by the hosts parser", result)
+	}
+	for i := 0; i < 5; i++ {
+		again, _ := DetectFormat(mixed)
+		if again != format {
+			t.Fatalf("detection is not deterministic: %q then %q", format, again)
+		}
+	}
+	// 规则多的那个解析器胜出。
+	if got, _ := DetectFormat("ads.example.com\ntracker.example.com\n0.0.0.0 banner.example.com\n"); got != FormatDomains {
+		t.Fatalf("format = %q, want the parser that reads more rules", got)
+	}
+}
+
+// TestDetectFormatReportsWhatTheOtherParserCouldRead 混合列表（少数几行是
+// 另一种格式）会静默少拦规则：探测按规则数选一个解析器，另一格式的行就变成
+// 错误行，而错误行低于阈值时不会告警。被丢掉的那部分必须报出来（#147
+// review）。
+func TestDetectFormatReportsWhatTheOtherParserCouldRead(t *testing.T) {
+	mixed := "0.0.0.0 a.example.com\n0.0.0.0 b.example.com\nc.example.com\n"
+	format, result := DetectFormat(mixed)
+	if format != FormatHosts {
+		t.Fatalf("format = %q, want the parser that reads more rules", format)
+	}
+	if len(result.Domains) != 2 {
+		t.Fatalf("domains = %v, want the two hosts lines", result.Domains)
+	}
+	if result.OtherFormatRules != 1 {
+		t.Fatalf("other format rules = %d, want the dropped bare domain counted", result.OtherFormatRules)
+	}
+	warning := ParseWarning(result)
+	if warning == "" {
+		t.Fatal("a list that silently drops a readable rule must warn")
+	}
+	if !strings.Contains(warning, "1 rule is written") {
+		t.Fatalf("warning = %q, want it to say how many rules were not read, in the singular", warning)
+	}
+
+	// 纯列表不因为这个字段报警。
+	_, pure := DetectFormat("0.0.0.0 a.example.com\n")
+	if pure.OtherFormatRules != 0 {
+		t.Fatalf("other format rules = %d, want 0 for a pure hosts list", pure.OtherFormatRules)
+	}
+	if ParseWarning(pure) != "" {
+		t.Fatalf("warning = %q, want none for a clean list", ParseWarning(pure))
+	}
+	_, pureDomains := DetectFormat("a.example.com\nb.example.com\n")
+	if pureDomains.OtherFormatRules != 0 {
+		t.Fatalf("other format rules = %d, want 0 for a pure domains list", pureDomains.OtherFormatRules)
+	}
+}
+
+// TestDroppedRulesCountsOnlyWhatWasReallyMissed 同一个域名同时以 hosts 行和
+// 裸域名行出现时，它其实已经被读到了，不该报成「没读」（#147 review）。
+func TestDroppedRulesCountsOnlyWhatWasReallyMissed(t *testing.T) {
+	content := "0.0.0.0 a.example.com\na.example.com\n"
+	result, used, err := ParseBlocklistDetecting(content, FormatHosts)
+	if err != nil || used != FormatHosts {
+		t.Fatalf("used = %q err = %v, want the declared format kept", used, err)
+	}
+	if result.OtherFormatRules != 0 {
+		t.Fatalf("other format rules = %d, want 0 — the domain was already read", result.OtherFormatRules)
+	}
+	if ParseWarning(result) != "" {
+		t.Fatalf("warning = %q, want none", ParseWarning(result))
+	}
+}

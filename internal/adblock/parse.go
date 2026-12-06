@@ -7,10 +7,13 @@ import (
 	"github.com/igevin/mHost-go/internal/hostsfile"
 )
 
-// blocklist 解析的两条规矩：
+// blocklist 解析的三条规矩：
 //
-//  1. 格式由来源显式声明（hosts / domains），**不做运行时嗅探**。嗅探会
-//     产生「0 条规则但没有报错」的静默失败（源项目 issue #213）；
+//  1. 格式由来源声明（hosts / domains），**落盘的值也只有这两个**。探测是
+//     行为而不是第三个取值：声明的格式读不顺时才改用另一种并回写（见
+//     ParseBlocklistDetecting）。它不是源项目 issue #213 修的那种静默嗅探
+//     —— 两个解析器互斥，读不顺只会是「0 条规则」或「少读一大片」，前者是
+//     硬失败，后者会报出少读了多少条；
 //  2. 解析不了的行要**计数**，不能悄悄丢掉。计数到阈值就给用户一个可见的
 //     警告（见 ParseWarning），「0 条规则 + 有错误行」在抓取层直接算失败
 //     （见 refresher）。
@@ -36,6 +39,14 @@ type ParseResult struct {
 	Domains []string
 	// ErrorCount 是解析失败的非注释行数。
 	ErrorCount int
+	// OtherFormatRules 是**另一种**格式的解析器能读出、而这次解析没有读出的
+	// 规则数（差集：两边都读到的域名不算；只有 ParseBlocklistDetecting /
+	// DetectFormat 会填）。
+	//
+	// 为什么需要它：混合列表（少数几行是另一种格式）会静默少拦规则 ——
+	// 另一格式的行变成错误行，而错误行低于阈值时不会告警。被丢掉的那部分
+	// 必须能让用户看见（#147 review）。
+	OtherFormatRules int
 }
 
 // ParseBlocklist 按声明的格式解析 blocklist。
@@ -49,6 +60,100 @@ func ParseBlocklist(content string, format Format) (ParseResult, error) {
 		return ParseDomainsBlocklist(content), nil
 	default:
 		return ParseResult{}, fmt.Errorf("unknown blocklist format %q", format)
+	}
+}
+
+// ParseBlocklistDetecting 按声明的格式解析；声明的格式读不顺（有错误行）时
+// 探测另一种格式，读出的规则更多就改用它，并返回**实际用的格式**（#147）。
+//
+// 为什么可以探测：两个解析器**互斥** —— 裸域名行喂给 hosts 解析器是错误行
+// （首字段不是 IP），hosts 行喂给 domains 解析器也是错误行（带空格）。所以
+// 「读不顺」只会是「0 条规则」或「少读一大片」：前者照旧是硬失败（见
+// refresher），后者由 OtherFormatRules 报出来。探测不会把读不出来的内容变成
+// 「看起来正常」（源项目 issue #213 修的就是那种静默失败）。
+//
+// 返回的格式由调用方回写进来源：落盘的值只能是 hosts / domains。
+//
+// 代价：只有声明的格式读出了错误行时才会解析第二遍。
+func ParseBlocklistDetecting(content string, declared Format) (ParseResult, Format, error) {
+	parsed, err := ParseBlocklist(content, declared)
+	if err != nil {
+		return ParseResult{}, declared, err
+	}
+	if parsed.ErrorCount == 0 {
+		return parsed, declared, nil
+	}
+	var other Format
+	switch declared {
+	case FormatHosts:
+		other = FormatDomains
+	case FormatDomains:
+		other = FormatHosts
+	default:
+		return parsed, declared, nil
+	}
+	alternative, err := ParseBlocklist(content, other)
+	if err != nil {
+		return parsed, declared, nil
+	}
+	if len(alternative.Domains) > len(parsed.Domains) {
+		// 声明的格式读不顺、另一种格式读得更多：改用它，少读的那部分报出来。
+		alternative.OtherFormatRules = droppedRules(alternative.Domains, parsed.Domains)
+		return alternative, other, nil
+	}
+	parsed.OtherFormatRules = droppedRules(parsed.Domains, alternative.Domains)
+	return parsed, declared, nil
+}
+
+// droppedRules 数出 other 里**不在** kept 里的域名个数。
+//
+// 「少读」必须是差集而不是 other 的总数：同一个域名同时以 hosts 行和裸域名
+// 行出现时，它其实已经被读到了，不该报成「没读」（#147 review）。
+func droppedRules(kept, other []string) int {
+	if len(other) == 0 {
+		return 0
+	}
+	present := make(map[string]struct{}, len(kept))
+	for _, domain := range kept {
+		present[domain] = struct{}{}
+	}
+	dropped := 0
+	for _, domain := range other {
+		if _, ok := present[domain]; !ok {
+			dropped++
+		}
+	}
+	return dropped
+}
+
+// DetectFormat 在 hosts 与 domains 两个解析器之间无条件挑一个，并返回它的
+// 解析结果（#147）。
+//
+// **抓取路径不用它**，用的是 ParseBlocklistDetecting（先按声明的格式解析，
+// 读不顺才试另一种）。两者的选法不同：这里是无条件比（规则多的胜出；打平
+// 时错误行少的胜出；再打平固定选 hosts），那里是「另一种读出的规则**严格
+// 更多**才换，打平保留声明的格式」。留着这个函数是因为它把「整份内容用两
+// 个解析器各读一遍」的探测语义写在一处，测试也用它钉住确定性；生产代码请
+// 用 ParseBlocklistDetecting。
+//
+// 代价：整份内容会被解析两遍，两份结果短暂同时在内存里（上限 50 万条、
+// 绝对上限 200 万条）。
+func DetectFormat(content string) (Format, ParseResult) {
+	asHosts := ParseHostsBlocklist(content)
+	asDomains := ParseDomainsBlocklist(content)
+	// 落选的那个解析器读出、而胜出的这个没读到的规则数要报出来：混合列表会
+	// 静默少拦。
+	asHosts.OtherFormatRules = droppedRules(asHosts.Domains, asDomains.Domains)
+	asDomains.OtherFormatRules = droppedRules(asDomains.Domains, asHosts.Domains)
+	switch {
+	case len(asDomains.Domains) > len(asHosts.Domains):
+		return FormatDomains, asDomains
+	case len(asHosts.Domains) > len(asDomains.Domains):
+		return FormatHosts, asHosts
+	case asDomains.ErrorCount < asHosts.ErrorCount:
+		return FormatDomains, asDomains
+	default:
+		return FormatHosts, asHosts
 	}
 }
 
@@ -124,25 +229,45 @@ func ParseDomainsBlocklist(content string) ParseResult {
 // ParseWarning 判断一次解析是否值得给用户一个警告，返回警告文字（没有
 // 警告时返回空字符串）。
 //
-// 警告是给界面放进来源的 last_error 的：规则**已经生效**，这条只是提醒
-// 「可能格式选错了」。
+// 警告是给界面放进来源的 last_error 的：规则**已经生效**，这条只是提醒。
 //
-// 除了源项目的阈值（失败行 ≥ 10 且占比够高），还有一条：**一条规则都没
-// 解析出来、却有解析失败的行**。这种情况永远不是「订阅里夹了几行垃圾」，
-// 它就是格式选错了（domains 列表喂给 hosts 解析器的典型症状）。抓取层对
-// 这种情况本来就会直接判失败（见 refresher），这里再兜一层，是为了让任何
-// 拿到 ParseResult 的调用方都不至于把它当成正常结果。
+// 三种情况会给警告：
+//
+//  1. 源项目的阈值（失败行 ≥ 10 且占比够高）；
+//  2. **一条规则都没解析出来、却有解析失败的行**。这种情况永远不是「订阅
+//     里夹了几行垃圾」，它就是格式不对。抓取层对这种情况本来就会直接判
+//     失败（见 refresher），这里再兜一层，是为了让任何拿到 ParseResult 的
+//     调用方都不至于把它当成正常结果；
+//  3. **另一种格式的解析器本来能读出规则，而这次没读**（混合列表）。这
+//     些行不是垃圾，是用户想拦的域名 —— 错误行数量可能远低于阈值，但不能
+//     因为「少」就悄悄少拦。
 func ParseWarning(result ParseResult) string {
 	nothingParsed := len(result.Domains) == 0 && result.ErrorCount > 0
 	aboveThreshold := result.ErrorCount >= ParseErrorWarnMin &&
 		result.ErrorCount > len(result.Domains)/ParseErrorWarnRatioDen
-	if !nothingParsed && !aboveThreshold {
+	mixed := result.OtherFormatRules > 0
+	if !nothingParsed && !aboveThreshold && !mixed {
 		return ""
 	}
-	return fmt.Sprintf(
-		"%d lines failed to parse (%d rules kept); if this looks wrong, check the source format setting (hosts vs domains)",
-		result.ErrorCount, len(result.Domains),
-	)
+	var parts []string
+	if mixed {
+		if result.OtherFormatRules == 1 {
+			parts = append(parts,
+				"1 rule is written in the other format (hosts file vs one domain per line) and was not read")
+		} else {
+			parts = append(parts, fmt.Sprintf(
+				"%d rules are written in the other format (hosts file vs one domain per line) and were not read",
+				result.OtherFormatRules,
+			))
+		}
+	}
+	if nothingParsed || aboveThreshold {
+		parts = append(parts, fmt.Sprintf(
+			"%d lines failed to parse (%d rules kept); the list may mix formats (hosts file vs one domain per line) or use a syntax this app cannot read",
+			result.ErrorCount, len(result.Domains),
+		))
+	}
+	return strings.Join(parts, "; ")
 }
 
 // verifyCacheRoundTrip 自检：这些域名写进缓存之后，读回来必须一字不差。

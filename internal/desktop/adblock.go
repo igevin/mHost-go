@@ -86,10 +86,11 @@ type AdBlockModel struct {
 func NewAdBlockModel(service *adblocksvc.Service) *AdBlockModel {
 	refreshCtx, refreshCancel := context.WithCancel(context.Background())
 	return &AdBlockModel{
-		Service:       service,
-		Async:         func(fn func()) { go fn() },
-		Dispatch:      func(fn func()) { fn() },
-		NewResponse:   adblock.ResponseZeroAddress,
+		Service:     service,
+		Async:       func(fn func()) { go fn() },
+		Dispatch:    func(fn func()) { fn() },
+		NewResponse: adblock.ResponseZeroAddress,
+		// 格式不再是用户要选的：默认 hosts，读不顺时服务端会探测并回写。
 		NewFormat:     adblock.FormatHosts,
 		refreshCtx:    refreshCtx,
 		refreshCancel: refreshCancel,
@@ -493,16 +494,27 @@ func adBlockSourceLine(source adblock.Source) string {
 		parts = append(parts, "Paused")
 		return strings.Join(parts, " · ")
 	}
+	note := ""
 	if source.LastError != nil && *source.LastError != "" {
-		parts = append(parts, "Last refresh failed: "+*source.LastError)
-		return strings.Join(parts, " · ")
+		if !adblock.IsWarning(*source.LastError) {
+			// 真的失败了：规则没更新，这一行只说失败。
+			parts = append(parts, "Last refresh failed: "+*source.LastError)
+			return strings.Join(parts, " · ")
+		}
+		// 解析提醒不是失败：规则已经生效，不能说成「刷新失败」让用户反复
+		// 重试（#147 review）。提醒与规则数、更新时间并列 —— 只印提醒会让
+		// 用户看不到这个来源实际生效的规则数。
+		note = *source.LastError
 	}
 	if source.LastFetchedAt == nil {
 		parts = append(parts, "not fetched yet")
-		return strings.Join(parts, " · ")
+	} else {
+		parts = append(parts, formatCount(source.RuleCount)+" rules")
+		parts = append(parts, "updated "+source.LastFetchedAt.Local().Format("2006-01-02 15:04"))
 	}
-	parts = append(parts, formatCount(source.RuleCount)+" rules")
-	parts = append(parts, "updated "+source.LastFetchedAt.Local().Format("2006-01-02 15:04"))
+	if note != "" {
+		parts = append(parts, note)
+	}
 	return strings.Join(parts, " · ")
 }
 
@@ -531,20 +543,17 @@ func adBlockAutoRefreshHint(state adblock.State, draft string) string {
 	}
 }
 
-// adBlockSourceDetail 只说与默认不同的那部分：默认的应答方式与列表格式
-// 不该印在每一个来源下面（#147）。
+// adBlockSourceDetail 只说与默认不同的那部分：默认的应答方式不该印在每一
+// 个来源下面（#147）。
 //
 // 菜单收起来之后，用户仍然要能看出哪些来源不是默认应答方式 —— 不然一个
-// 用 NXDOMAIN 的来源在界面上和别的没有任何区别。
+// 用 NXDOMAIN 的来源在界面上和别的没有任何区别。列表格式不再是用户要关心
+// 的概念（添加时自动探测），所以不管来源声明的是什么格式都不说。
 func adBlockSourceDetail(source adblock.Source) string {
-	var parts []string
-	if source.Response != adblock.ResponseZeroAddress {
-		parts = append(parts, adBlockResponseLabel(source.Response))
+	if source.Response == adblock.ResponseZeroAddress {
+		return ""
 	}
-	if source.Format != adblock.FormatHosts {
-		parts = append(parts, adBlockFormatLabel(source.Format))
-	}
-	return strings.Join(parts, " · ")
+	return adBlockResponseLabel(source.Response)
 }
 
 // adBlockStatsHeadline 是统计卡的主数字：拦了多少次。
@@ -576,16 +585,6 @@ func adBlockResponseLabel(response adblock.Response) string {
 		return "Report no such domain"
 	default:
 		return "Answer with an empty address"
-	}
-}
-
-// adBlockFormatLabel 是列表格式的用户说法。
-func adBlockFormatLabel(format adblock.Format) string {
-	switch format {
-	case adblock.FormatDomains:
-		return "One domain per line"
-	default:
-		return "Hosts file"
 	}
 }
 
