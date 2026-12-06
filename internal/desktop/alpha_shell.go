@@ -971,46 +971,49 @@ func backupResultLabel(result string) string {
 func (m *AlphaModel) historyView(c *ui.Context) {
 	theme := c.Theme()
 	m.LoadHistory(context.Background())
-	pageColumn(c).Children(func() {
-		pageHeader(c, "History", func() {
-			if ui.Button(c, "Refresh").Disabled(m.historyLoading || m.restoring).Clicked() {
-				m.historyLoaded = false
-				m.LoadHistory(context.Background())
+	// 备份列表随使用时间无限增长：内容放进滚动容器，条目再多也不撑破窗口
+	// （#151）。确认弹层挂在滚动容器外面，弹层不跟着滚。
+	ui.Scroll(c).Fill().Children(func() {
+		pageColumn(c).Children(func() {
+			pageHeader(c, "History", func() {
+				if ui.Button(c, "Refresh").Disabled(m.historyLoading || m.restoring).Clicked() {
+					m.historyLoaded = false
+					m.LoadHistory(context.Background())
+				}
+			})
+
+			if m.restoring {
+				ui.Text(c, "Restoring… administrator authorization may be required.").TextColor(theme.TextMuted)
 			}
+			if m.restoreProblem != nil {
+				ui.Text(c, "Restore failed: "+m.restoreProblem.Message).TextColor(theme.TextMuted)
+				ui.Text(c, "The system hosts was not changed unless stated above. A safety backup is created before every restore; press Refresh and try again.").
+					FontSize(fontCaption).TextColor(theme.TextMuted)
+			}
+			if m.restoreInfo != "" {
+				ui.Text(c, m.restoreInfo).Bold()
+			}
+
+			ui.Text(c, "Apply backups").FontSize(fontSection).Bold()
+			if m.historyLoading && !m.historyLoaded {
+				ui.Text(c, "Loading…").TextColor(theme.TextMuted)
+			}
+			if m.historyErr != nil {
+				ui.Text(c, "Cannot list apply backups: "+m.historyErr.Error()).TextColor(theme.TextMuted)
+			}
+			if m.historyLoaded && len(m.history) == 0 && m.historyErr == nil {
+				ui.Text(c, "No apply backups yet.").TextColor(theme.TextMuted)
+			}
+			for i := range m.history {
+				m.historyRow(c, &m.history[i])
+			}
+
+			// #93：旧存储快照不混进产品的恢复列表 —— 它是开发 Workbench 的
+			// 东西，跟 Apply 备份不是一回事，放在一起用户会以为能在这里
+			// 恢复它。
 		})
-
-		if m.restoring {
-			ui.Text(c, "Restoring… administrator authorization may be required.").TextColor(theme.TextMuted)
-		}
-		if m.restoreProblem != nil {
-			ui.Text(c, "Restore failed: "+m.restoreProblem.Message).TextColor(theme.TextMuted)
-			ui.Text(c, "The system hosts was not changed unless stated above. A safety backup is created before every restore; press Refresh and try again.").
-				FontSize(fontCaption).TextColor(theme.TextMuted)
-		}
-		if m.restoreInfo != "" {
-			ui.Text(c, m.restoreInfo).Bold()
-		}
-
-		m.restoreConfirmDialog(c)
-
-		ui.Text(c, "Apply backups").FontSize(fontSection).Bold()
-		if m.historyLoading && !m.historyLoaded {
-			ui.Text(c, "Loading…").TextColor(theme.TextMuted)
-		}
-		if m.historyErr != nil {
-			ui.Text(c, "Cannot list apply backups: "+m.historyErr.Error()).TextColor(theme.TextMuted)
-		}
-		if m.historyLoaded && len(m.history) == 0 && m.historyErr == nil {
-			ui.Text(c, "No apply backups yet.").TextColor(theme.TextMuted)
-		}
-		for i := range m.history {
-			m.historyRow(c, &m.history[i])
-		}
-
-		// #93：旧存储快照不混进产品的恢复列表 —— 它是开发 Workbench 的
-		// 东西，跟 Apply 备份不是一回事，放在一起用户会以为能在这里
-		// 恢复它。
 	})
+	m.restoreConfirmDialog(c)
 }
 
 // historyRow 渲染一条备份记录：时间、Profile、结果、可恢复性、恢复入口。
@@ -1227,7 +1230,7 @@ func (m *AlphaModel) LoadBackupCount(ctx context.Context) {
 func (m *AlphaModel) dataView(c *ui.Context) {
 	theme := c.Theme()
 	m.LoadBackupCount(context.Background())
-	ui.Column(c).Gap(12).Padding(16, 20).Children(func() {
+	pageColumn(c).Children(func() {
 		pageHeader(c, "Data", nil)
 		if m.Boot != nil {
 			m.dataPathRow(c, "Data directory", m.Boot.DataDir, true)
