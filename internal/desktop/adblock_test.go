@@ -776,7 +776,12 @@ func TestShellWiresTheAdBlockDNSJump(t *testing.T) {
 	}
 	t.Cleanup(service.Close)
 	hostsService, _ := newRealHostsService(t)
-	model := NewAlphaModel(&alphaboot.Result{Service: hostsService, AdBlock: service}, nil)
+	dnsService := dnssvc.New(t.TempDir(), storage.NewOSVolume())
+	model := NewAlphaModel(&alphaboot.Result{
+		Service: hostsService,
+		DNS:     dnsService,
+		AdBlock: service,
+	}, nil)
 	if model.AdBlock.OnOpenDNS == nil {
 		t.Fatal("the shell must wire the DNS jump")
 	}
@@ -784,6 +789,28 @@ func TestShellWiresTheAdBlockDNSJump(t *testing.T) {
 	model.AdBlock.OnOpenDNS()
 	if model.SelectedNav != navDNS {
 		t.Fatalf("selected nav = %d, want the DNS page", model.SelectedNav)
+	}
+}
+
+// TestShellDoesNotOfferTheDNSJumpWithoutDNSMode DNS 模式在这个构建里不可用
+// 时没有 DNS 页可跳：跳过去只会看到「Coming soon」占位页，既开不了也回不
+// 来，所以壳层不能接这个跳转（#147 review）。
+func TestShellDoesNotOfferTheDNSJumpWithoutDNSMode(t *testing.T) {
+	service, err := adblocksvc.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	t.Cleanup(service.Close)
+	hostsService, _ := newRealHostsService(t)
+	model := NewAlphaModel(&alphaboot.Result{Service: hostsService, AdBlock: service}, nil)
+	if model.DNS != nil {
+		t.Fatal("this build is supposed to have no DNS mode")
+	}
+	if model.AdBlock.OnOpenDNS != nil {
+		t.Fatal("there is no DNS page to jump to")
+	}
+	if model.AdBlock.canOpenDNSMode() {
+		t.Fatal("the page must not offer a dead-end jump")
 	}
 }
 
