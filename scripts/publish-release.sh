@@ -17,7 +17,7 @@
 # 纯数字版本（v0.1.2）是正式版——正式版拿 GitHub 的 Latest 标记，预发布不拿，
 # 免得 Alpha 抢正式版的位子。
 #
-# 真机验证（docs/phase-3/alpha-verification.md）因此落在发布之后：先发布
+# 真机验证因此落在发布之后：先发布
 # prerelease 让人能下载到产物，再在 M 系列 Mac 上验证；验证不通过就补发新
 # 版本，而不是把发布卡住。
 #
@@ -160,12 +160,11 @@ release_kind_note() {
   if is_prerelease_tag "$1"; then
     printf '%s\n' \
       "> 本 Release 为预发布（prerelease）：产物是 ad-hoc 自签名、未公证的 Alpha，" \
-      "> 下载后请按 docs/phase-3/alpha-verification.md 在 M 系列 Mac 真机验证。"
+      "> 下载后请在 M 系列 Mac 上真机验证，首次启动放行方式见上文「安装」一节。"
   else
     printf '%s\n' \
       "> 本 Release 为正式版：产物仍是 ad-hoc 自签名、未公证（没有 Developer ID 证书），" \
-      "> 首次启动 Gatekeeper 会拦一下，放行方式见上文「安装」一节。" \
-      "> 建议按 docs/phase-3/alpha-verification.md 在 M 系列 Mac 上过一遍回归。"
+      "> 首次启动 Gatekeeper 会拦一下，放行方式见上文「安装」一节。"
   fi
 }
 

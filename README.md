@@ -25,9 +25,6 @@
 - [#3：Phase 1 Go 工程骨架与现有存储兼容](https://github.com/igevin/mHost-go/issues/3)
 - [#6：Phase 4 DNS server、提权 proxy 与系统 DNS 恢复](https://github.com/igevin/mHost-go/issues/6)
 - [#86：产品化减法（统一双模式体验）](https://github.com/igevin/mHost-go/issues/86)
-- [Storage Workbench UI 与服务契约](docs/phase-1/storage-ui-design.md)
-- [Hosts 改写 Workbench UI 与服务契约](docs/phase-2/hosts-rewrite-ui-design.md)
-- [Phase 4 DNS 实现与验收文档](docs/phase-4/dns-ui-implementation.md)
 
 ## 当前阶段：Phase 4（DNS 模式）
 
@@ -39,14 +36,7 @@ Phase 4 由 #68（DNS 内核）→ #69（提权 proxy 与系统 DNS 生命周期
 - **DNS Profile UI**（`internal/dnsprofile` / `internal/desktop`）：域名写法三档（精确 `example.com`、后缀 `.example.com`、通配 `*.example.com`），启停立即热加载并刷新系统 DNS 缓存。
 - **安全边界**：没有上游、也没有规则时**不接管**系统 DNS；有规则时接管但明确显示「没有上游」。规则变化后刷新系统缓存时会先确认接管还在，不在了就写回去。
 
-实现与验收文档见 [Phase 4 文档](docs/phase-4/)：
-
-- [DNS 内核](docs/phase-4/dns-core-implementation.md)
-- [macOS 生命周期](docs/phase-4/dns-macos-implementation.md)
-- [退出与异常清理](docs/phase-4/dns-lifecycle-implementation.md)
-- [DNS UI 与验收清单](docs/phase-4/dns-ui-implementation.md) / [验收清单](docs/phase-4/dns-ui-acceptance.md)
-
-> ⚠️ **域名语义与源项目不同**：源项目里 `example.com` 含整棵子树；本项目 `example.com` 只匹配域名本身，要管子树请写 `.example.com` 或 `*.example.com`。迁移说明见 [DNS UI 文档](docs/phase-4/dns-ui-implementation.md#与源项目-mhost-的语义差异迁移必读)。
+> ⚠️ **域名语义与源项目不同**：源项目里 `example.com` 含整棵子树；本项目 `example.com` 只匹配域名本身，要管子树请写 `.example.com`（含本身）或 `*.example.com`（仅子域）。导入旧版 Profile 后请检查并补全前缀。
 
 ## Phase 5：广告屏蔽（AdBlock）
 
@@ -57,20 +47,11 @@ Phase 4 由 #68（DNS 内核）→ #69（提权 proxy 与系统 DNS 生命周期
 - **查询顺序**：广告 → 本地 DNS 规则 → 缓存 → 上游。广告检查排在缓存之前，所以打开开关立刻生效，关掉立刻恢复（广告应答不进缓存）；
 - **与源项目兼容**：`adblock.json` 字段与缓存格式一致，两个应用共用同一个存储目录时互通。
 
-实现文档见 [Phase 5 文档](docs/phase-5/)：
-
-- [状态、来源与抓取](docs/phase-5/adblock-state-implementation.md)
-- [拦截引擎与 DNS server 接线](docs/phase-5/adblock-engine-implementation.md)
-- [服务层](docs/phase-5/adblock-service-implementation.md)
-- [UI](docs/phase-5/adblock-ui-implementation.md)
-
 ## 下一阶段
 
 - [#109：AdBlock UI 与真机验收](https://github.com/igevin/mHost-go/issues/109) —— 真机验收清单与 6 条真机矩阵；
 - [#112：布局重排](https://github.com/igevin/mHost-go/issues/112)；
 - 托盘、窗口生命周期、设置和更新检查的收尾。
-
-Phase 0 已完成技术验证和行为基线，报告见 [Phase 0 报告](docs/phase-0/report.md)。
 
 ## 技术基线
 
@@ -139,7 +120,7 @@ xattr -dr com.apple.quarantine "/tmp/mHost-go.app"
 
 签名方式的细节见 [docs/development.md](docs/development.md#代码签名)。
 
-当前有两个可验证的 Workbench：默认主入口 Storage Workbench 使用真实磁盘服务（只读源检查、工作副本迁移、备份恢复），手动验证步骤见 [Storage Workbench 验证计划](docs/phase-1/storage-ui-validation.md)；`MHOST_WORKBENCH=hosts` 启动的 Hosts Rewrite Workbench 由内存演示服务驱动，改写流程、冲突、失败与回滚全部发生在内存中，不会写入 `/etc/hosts`，验证步骤见 [Hosts Rewrite Workbench 验证计划](docs/phase-2/hosts-rewrite-ui-validation.md)。Phase 0 的历史验证记录仍保留在 [Phase 0 报告](docs/phase-0/report.md)。
+还提供两个用于调试验证的 Workbench：`MHOST_WORKBENCH=storage` 启动 Storage Workbench（使用真实磁盘服务：只读源检查、工作副本迁移、备份恢复）；`MHOST_WORKBENCH=hosts` 启动 Hosts Rewrite Workbench（由内存演示服务驱动，改写流程、冲突、失败与回滚全部发生在内存中，不会写入 `/etc/hosts`）。
 
 ## 数据存放位置
 
