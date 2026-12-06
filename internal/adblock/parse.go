@@ -39,8 +39,9 @@ type ParseResult struct {
 	Domains []string
 	// ErrorCount 是解析失败的非注释行数。
 	ErrorCount int
-	// OtherFormatRules 是**另一种**格式的解析器能读出、而这次解析没有读出
-	// 的规则数（只有 ParseBlocklistDetecting / DetectFormat 会填）。
+	// OtherFormatRules 是**另一种**格式的解析器能读出、而这次解析没有读出的
+	// 规则数（差集：两边都读到的域名不算；只有 ParseBlocklistDetecting /
+	// DetectFormat 会填）。
 	//
 	// 为什么需要它：混合列表（少数几行是另一种格式）会静默少拦规则 ——
 	// 另一格式的行变成错误行，而错误行低于阈值时不会告警。被丢掉的那部分
@@ -97,11 +98,32 @@ func ParseBlocklistDetecting(content string, declared Format) (ParseResult, Form
 	}
 	if len(alternative.Domains) > len(parsed.Domains) {
 		// 声明的格式读不顺、另一种格式读得更多：改用它，少读的那部分报出来。
-		alternative.OtherFormatRules = len(parsed.Domains)
+		alternative.OtherFormatRules = droppedRules(alternative.Domains, parsed.Domains)
 		return alternative, other, nil
 	}
-	parsed.OtherFormatRules = len(alternative.Domains)
+	parsed.OtherFormatRules = droppedRules(parsed.Domains, alternative.Domains)
 	return parsed, declared, nil
+}
+
+// droppedRules 数出 other 里**不在** kept 里的域名个数。
+//
+// 「少读」必须是差集而不是 other 的总数：同一个域名同时以 hosts 行和裸域名
+// 行出现时，它其实已经被读到了，不该报成「没读」（#147 review）。
+func droppedRules(kept, other []string) int {
+	if len(other) == 0 {
+		return 0
+	}
+	present := make(map[string]struct{}, len(kept))
+	for _, domain := range kept {
+		present[domain] = struct{}{}
+	}
+	dropped := 0
+	for _, domain := range other {
+		if _, ok := present[domain]; !ok {
+			dropped++
+		}
+	}
+	return dropped
 }
 
 // DetectFormat 在 hosts 与 domains 两个解析器之间无条件挑一个，并返回它的
@@ -119,9 +141,10 @@ func ParseBlocklistDetecting(content string, declared Format) (ParseResult, Form
 func DetectFormat(content string) (Format, ParseResult) {
 	asHosts := ParseHostsBlocklist(content)
 	asDomains := ParseDomainsBlocklist(content)
-	// 落选的那个解析器读出的规则数要报出来：混合列表会静默少拦。
-	asHosts.OtherFormatRules = len(asDomains.Domains)
-	asDomains.OtherFormatRules = len(asHosts.Domains)
+	// 落选的那个解析器读出、而胜出的这个没读到的规则数要报出来：混合列表会
+	// 静默少拦。
+	asHosts.OtherFormatRules = droppedRules(asHosts.Domains, asDomains.Domains)
+	asDomains.OtherFormatRules = droppedRules(asDomains.Domains, asHosts.Domains)
 	switch {
 	case len(asDomains.Domains) > len(asHosts.Domains):
 		return FormatDomains, asDomains

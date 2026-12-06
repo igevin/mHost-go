@@ -358,10 +358,13 @@ func TestAdBlockSourceLine(t *testing.T) {
 		},
 		{
 			// 解析提醒不是失败：规则已经生效，不能说成「刷新失败」让用户
-			// 反复重试（#147 review）。
-			name:   "note",
-			source: adblock.Source{Name: "Easy List", Enabled: true, LastError: &note},
-			want:   []string{"Easy List", "Note:"},
+			// 反复重试；提醒也不能把规则数与更新时间挤掉（#147 review）。
+			name: "note",
+			source: adblock.Source{
+				Name: "Easy List", Enabled: true, LastError: &note,
+				RuleCount: 12345, LastFetchedAt: &fetched,
+			},
+			want: []string{"Easy List", "Note:", "12,345 rules", "updated"},
 		},
 		{
 			name:   "disabled",

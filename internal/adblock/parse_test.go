@@ -429,3 +429,19 @@ func TestDetectFormatReportsWhatTheOtherParserCouldRead(t *testing.T) {
 		t.Fatalf("other format rules = %d, want 0 for a pure domains list", pureDomains.OtherFormatRules)
 	}
 }
+
+// TestDroppedRulesCountsOnlyWhatWasReallyMissed 同一个域名同时以 hosts 行和
+// 裸域名行出现时，它其实已经被读到了，不该报成「没读」（#147 review）。
+func TestDroppedRulesCountsOnlyWhatWasReallyMissed(t *testing.T) {
+	content := "0.0.0.0 a.example.com\na.example.com\n"
+	result, used, err := ParseBlocklistDetecting(content, FormatHosts)
+	if err != nil || used != FormatHosts {
+		t.Fatalf("used = %q err = %v, want the declared format kept", used, err)
+	}
+	if result.OtherFormatRules != 0 {
+		t.Fatalf("other format rules = %d, want 0 — the domain was already read", result.OtherFormatRules)
+	}
+	if ParseWarning(result) != "" {
+		t.Fatalf("warning = %q, want none", ParseWarning(result))
+	}
+}

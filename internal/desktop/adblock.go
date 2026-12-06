@@ -494,22 +494,27 @@ func adBlockSourceLine(source adblock.Source) string {
 		parts = append(parts, "Paused")
 		return strings.Join(parts, " · ")
 	}
+	note := ""
 	if source.LastError != nil && *source.LastError != "" {
-		// 解析提醒不是失败：规则已经生效，不能说成「刷新失败」让用户反复
-		// 重试（#147 review）。
-		if adblock.IsWarning(*source.LastError) {
-			parts = append(parts, *source.LastError)
-		} else {
+		if !adblock.IsWarning(*source.LastError) {
+			// 真的失败了：规则没更新，这一行只说失败。
 			parts = append(parts, "Last refresh failed: "+*source.LastError)
+			return strings.Join(parts, " · ")
 		}
-		return strings.Join(parts, " · ")
+		// 解析提醒不是失败：规则已经生效，不能说成「刷新失败」让用户反复
+		// 重试（#147 review）。提醒与规则数、更新时间并列 —— 只印提醒会让
+		// 用户看不到这个来源实际生效的规则数。
+		note = *source.LastError
 	}
 	if source.LastFetchedAt == nil {
 		parts = append(parts, "not fetched yet")
-		return strings.Join(parts, " · ")
+	} else {
+		parts = append(parts, formatCount(source.RuleCount)+" rules")
+		parts = append(parts, "updated "+source.LastFetchedAt.Local().Format("2006-01-02 15:04"))
 	}
-	parts = append(parts, formatCount(source.RuleCount)+" rules")
-	parts = append(parts, "updated "+source.LastFetchedAt.Local().Format("2006-01-02 15:04"))
+	if note != "" {
+		parts = append(parts, note)
+	}
 	return strings.Join(parts, " · ")
 }
 
