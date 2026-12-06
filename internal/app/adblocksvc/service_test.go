@@ -1544,3 +1544,59 @@ func TestRefreshWritesTheDetectedFormatBack(t *testing.T) {
 		t.Fatalf("persisted format = %v, want %q", entry["format"], adblock.FormatDomains)
 	}
 }
+
+// TestApplyRefreshResultToleratesAFormatWrittenBackByARefresh 格式会被刷新
+// 自己改写（探测回写）。「刷新期间来源被改了」的守卫不能把它当成用户改
+// 来源 —— 那会删掉缓存、把规则数清零，广告屏蔽静默失效（#147 review）。
+//
+// 今天 Refresh 全程持有 refreshMu，两次刷新不会重叠；这条测试直接钉住守卫
+// 的判定，免得以后出现不串行的刷新路径时踩坑。
+func TestApplyRefreshResultToleratesAFormatWrittenBackByARefresh(t *testing.T) {
+	service := newService(t)
+	source, err := service.AddSource(SourceInput{
+		Name: "list", URL: "https://example.com/list",
+		Response: adblock.ResponseZeroAddress, Format: adblock.FormatHosts,
+	})
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if err := adblock.NewStore(service.Directory()).WriteCache(source.ID, []byte("0.0.0.0 ads.example.com")); err != nil {
+		t.Fatalf("seed cache: %v", err)
+	}
+
+	startedWith := service.State().Sources[0] // format = hosts
+
+	// 先落地的一次刷新把格式写成了 domains。
+	first := cloneState(service.State())
+	first.FindSource(source.ID).Format = adblock.FormatDomains
+	first.FindSource(source.ID).RuleCount = 2
+	if outcome, saveErr := service.applyRefreshResult(source.ID, startedWith, first); outcome != nil || saveErr != nil {
+		t.Fatalf("first refresh: outcome=%v saveErr=%v", outcome, saveErr)
+	}
+
+	// 后落地的那次刷新开始时看到的还是 hosts。
+	second := cloneState(service.State())
+	second.FindSource(source.ID).Format = adblock.FormatDomains
+	second.FindSource(source.ID).RuleCount = 2
+	outcome, saveErr := service.applyRefreshResult(source.ID, startedWith, second)
+	if outcome != nil || saveErr != nil {
+		t.Fatalf("a concurrent refresh must not look like a user edit: outcome=%v saveErr=%v", outcome, saveErr)
+	}
+	if got := service.State().Sources[0]; got.RuleCount != 2 || got.Format != adblock.FormatDomains {
+		t.Fatalf("source = %+v, want the rules kept", got)
+	}
+	if _, ok, err := adblock.NewStore(service.Directory()).ReadCache(source.ID); err != nil || !ok {
+		t.Fatalf("cache: ok=%v err=%v, want it kept", ok, err)
+	}
+
+	// 别人真的改了格式（这次刷新开始时是 hosts、用的也是 hosts，而状态已经
+	// 被改成 domains）：仍然要判定为「来源被改过」。
+	edited := service.State().Sources[0]
+	edited.Format = adblock.FormatHosts
+	third := cloneState(service.State())
+	third.FindSource(source.ID).Format = adblock.FormatHosts
+	outcome, _ = service.applyRefreshResult(source.ID, edited, third)
+	if outcome == nil {
+		t.Fatal("a real edit by someone else must still be caught")
+	}
+}

@@ -226,9 +226,13 @@ func ParseWarning(result ParseResult) string {
 	}
 	var parts []string
 	if mixed {
+		noun := "rules"
+		if result.OtherFormatRules == 1 {
+			noun = "rule"
+		}
 		parts = append(parts, fmt.Sprintf(
-			"%d rules are written in the other format (hosts file vs one domain per line) and were not read",
-			result.OtherFormatRules,
+			"%d %s are written in the other format (hosts file vs one domain per line) and were not read",
+			result.OtherFormatRules, noun,
 		))
 	}
 	if nothingParsed || aboveThreshold {
