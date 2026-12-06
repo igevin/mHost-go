@@ -412,8 +412,8 @@ func TestDetectFormatReportsWhatTheOtherParserCouldRead(t *testing.T) {
 	if warning == "" {
 		t.Fatal("a list that silently drops a readable rule must warn")
 	}
-	if !strings.Contains(warning, "1 rules") && !strings.Contains(warning, "1 rule") {
-		t.Fatalf("warning = %q, want it to say how many rules were not read", warning)
+	if !strings.Contains(warning, "1 rule is written") {
+		t.Fatalf("warning = %q, want it to say how many rules were not read, in the singular", warning)
 	}
 
 	// 纯列表不因为这个字段报警。

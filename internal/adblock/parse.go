@@ -104,16 +104,18 @@ func ParseBlocklistDetecting(content string, declared Format) (ParseResult, Form
 	return parsed, declared, nil
 }
 
-// DetectFormat 在 hosts 与 domains 两个解析器之间挑一个，并返回它的解析
-// 结果（#147）。
+// DetectFormat 在 hosts 与 domains 两个解析器之间无条件挑一个，并返回它的
+// 解析结果（#147）。
 //
-// 选法（确定性，同一份内容每次结果相同）：
-//
-//	规则多的那个胜出；打平时错误行少的胜出；再打平固定选 hosts。
+// **抓取路径不用它**，用的是 ParseBlocklistDetecting（先按声明的格式解析，
+// 读不顺才试另一种）。两者的选法不同：这里是无条件比（规则多的胜出；打平
+// 时错误行少的胜出；再打平固定选 hosts），那里是「另一种读出的规则**严格
+// 更多**才换，打平保留声明的格式」。留着这个函数是因为它把「整份内容用两
+// 个解析器各读一遍」的探测语义写在一处，测试也用它钉住确定性；生产代码请
+// 用 ParseBlocklistDetecting。
 //
 // 代价：整份内容会被解析两遍，两份结果短暂同时在内存里（上限 50 万条、
-// 绝对上限 200 万条）。抓取路径用的是 ParseBlocklistDetecting —— 只有声明的
-// 格式读出了错误行时才会解析第二遍。
+// 绝对上限 200 万条）。
 func DetectFormat(content string) (Format, ParseResult) {
 	asHosts := ParseHostsBlocklist(content)
 	asDomains := ParseDomainsBlocklist(content)
@@ -226,14 +228,15 @@ func ParseWarning(result ParseResult) string {
 	}
 	var parts []string
 	if mixed {
-		noun := "rules"
 		if result.OtherFormatRules == 1 {
-			noun = "rule"
+			parts = append(parts,
+				"1 rule is written in the other format (hosts file vs one domain per line) and was not read")
+		} else {
+			parts = append(parts, fmt.Sprintf(
+				"%d rules are written in the other format (hosts file vs one domain per line) and were not read",
+				result.OtherFormatRules,
+			))
 		}
-		parts = append(parts, fmt.Sprintf(
-			"%d %s are written in the other format (hosts file vs one domain per line) and were not read",
-			result.OtherFormatRules, noun,
-		))
 	}
 	if nothingParsed || aboveThreshold {
 		parts = append(parts, fmt.Sprintf(
