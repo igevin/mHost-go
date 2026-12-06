@@ -731,3 +731,30 @@ func TestRefreshAutoFormatWarnsAboutMixedLists(t *testing.T) {
 		t.Fatalf("last error = %v, want the dropped rules reported", lastError)
 	}
 }
+
+// TestRefreshMarksWarningsAsNotes 解析警告不是失败：规则已经生效。写进
+// last_error 的提醒要带标记，界面才不会把它渲染成「Last refresh failed」
+// （#147 review）。
+func TestRefreshMarksWarningsAsNotes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("0.0.0.0 a.example.com\n0.0.0.0 b.example.com\nc.example.com\n"))
+	}))
+	defer server.Close()
+
+	store, state := newRefreshFixture(t, FormatAuto)
+	state.Sources[0].URL = server.URL
+	if err := NewRefresher(store, NewFetcher()).Refresh(context.Background(), state, testSourceID); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	lastError := state.Sources[0].LastError
+	if lastError == nil || !IsWarning(*lastError) {
+		t.Fatalf("last error = %v, want it marked as a note", lastError)
+	}
+	if strings.HasPrefix(*lastError, "HTTP") {
+		t.Fatalf("last error = %q, want a parse note", *lastError)
+	}
+	// 真正的失败不能被当成提醒。
+	if IsWarning("HTTP 500") {
+		t.Fatal("a real failure must not be reported as a note")
+	}
+}

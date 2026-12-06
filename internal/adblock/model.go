@@ -69,11 +69,46 @@ type Format string
 const (
 	FormatHosts   Format = "hosts"
 	FormatDomains Format = "domains"
-	FormatAuto    Format = "auto"
+	// FormatAuto 只存在于本应用内部：**不落盘**。
+	//
+	// 状态文件要和源项目互通，而对方的 format 枚举只有 hosts / domains ——
+	// 写进一个它不认识的枚举值会让它把整份文件当成损坏，连来源与白名单一起
+	// 丢（#147 review）。所以 auto 存盘时写成空串，读回来（以及读到缺失 /
+	// 空白的 format）都当成 auto。
+	FormatAuto Format = "auto"
 )
+
+// MarshalJSON 把 auto 写成空串：落盘的值域只有 hosts / domains 与空串。
+func (f Format) MarshalJSON() ([]byte, error) {
+	if f == FormatAuto {
+		return []byte(`""`), nil
+	}
+	return json.Marshal(string(f))
+}
 
 // Severity 是问题的严重度。
 type Severity string
+
+// 提醒与失败的区分（#147 review）。
+//
+// 解析警告（阈值、混合列表少读）不是失败：规则已经生效。但它一直写进
+// `last_error`，界面只能把它渲染成「Last refresh failed: …」—— 用户会以为
+// 刷新失败而反复重试。`last_error` 是与源项目共用的字段，不能改语义，所以
+// 用一个稳定的前缀区分，界面按前缀选择说法。
+const WarningPrefix = "Note: "
+
+// WarningMessage 把一条提醒包成 last_error 的内容。
+func WarningMessage(text string) string {
+	if strings.HasPrefix(text, WarningPrefix) {
+		return text
+	}
+	return WarningPrefix + text
+}
+
+// IsWarning 报告一条 last_error 是不是提醒（而不是失败）。
+func IsWarning(text string) bool {
+	return strings.HasPrefix(text, WarningPrefix)
+}
 
 const (
 	SeverityWarning Severity = "warning"

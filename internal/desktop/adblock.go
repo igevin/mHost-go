@@ -494,7 +494,13 @@ func adBlockSourceLine(source adblock.Source) string {
 		return strings.Join(parts, " · ")
 	}
 	if source.LastError != nil && *source.LastError != "" {
-		parts = append(parts, "Last refresh failed: "+*source.LastError)
+		// 解析提醒不是失败：规则已经生效，不能说成「刷新失败」让用户反复
+		// 重试（#147 review）。
+		if adblock.IsWarning(*source.LastError) {
+			parts = append(parts, *source.LastError)
+		} else {
+			parts = append(parts, "Last refresh failed: "+*source.LastError)
+		}
 		return strings.Join(parts, " · ")
 	}
 	if source.LastFetchedAt == nil {

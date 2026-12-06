@@ -335,6 +335,7 @@ func TestAdBlockDependencyNotice(t *testing.T) {
 func TestAdBlockSourceLine(t *testing.T) {
 	fetched := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
 	failure := "HTTP 500"
+	note := adblock.WarningMessage("1 rules are written in the other format and were not read")
 	cases := []struct {
 		name   string
 		source adblock.Source
@@ -356,6 +357,13 @@ func TestAdBlockSourceLine(t *testing.T) {
 			want:   []string{"Easy List", "HTTP 500"},
 		},
 		{
+			// 解析提醒不是失败：规则已经生效，不能说成「刷新失败」让用户
+			// 反复重试（#147 review）。
+			name:   "note",
+			source: adblock.Source{Name: "Easy List", Enabled: true, LastError: &note},
+			want:   []string{"Easy List", "Note:"},
+		},
+		{
 			name:   "disabled",
 			source: adblock.Source{Name: "Easy List", Enabled: false},
 			want:   []string{"Easy List", "Paused"},
@@ -368,6 +376,9 @@ func TestAdBlockSourceLine(t *testing.T) {
 				if !strings.Contains(got, want) {
 					t.Fatalf("line = %q, want it to contain %q", got, want)
 				}
+			}
+			if testCase.name == "note" && strings.Contains(got, "Last refresh failed") {
+				t.Fatalf("line = %q, want a note not reported as a failure", got)
 			}
 		})
 	}

@@ -186,11 +186,13 @@ func (r *Refresher) refresh(ctx context.Context, source *Source) error {
 	}
 
 	// 成功：更新记录。规则是生效的，解析警告也写进 last_error（它只是
-	// 提醒，不是失败，所以 last_fetched_at 照常更新）。
+	// 提醒，不是失败，所以 last_fetched_at 照常更新）；提醒带 WarningPrefix，
+	// 界面才不会把它说成「刷新失败」。
 	warning := ParseWarning(parsed)
 	source.LastError = nil
 	if warning != "" {
-		source.LastError = &warning
+		message := WarningMessage(warning)
+		source.LastError = &message
 	}
 	fetchedAt := r.options.Now().UTC()
 	source.LastFetchedAt = &fetchedAt

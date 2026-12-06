@@ -940,3 +940,74 @@ func TestLoadAcceptsTheAutoFormat(t *testing.T) {
 		t.Fatalf("format = %q, want it kept as auto", state.Sources[0].Format)
 	}
 }
+
+// TestSaveNeverWritesTheAutoFormat auto 只是本应用内部的取值（#147
+// review）：状态文件要和源项目互通，而对方的 format 枚举只有 hosts /
+// domains，写进一个它不认识的枚举值会让它把整份文件当成损坏。
+func TestSaveNeverWritesTheAutoFormat(t *testing.T) {
+	store := NewStore(t.TempDir())
+	state := Default()
+	state.Sources = append(state.Sources, Source{
+		ID:       testSourceID,
+		Name:     "list",
+		URL:      "https://example.com/list.txt",
+		Enabled:  true,
+		Response: ResponseZeroAddress,
+		Format:   FormatAuto,
+	})
+	if err := store.Save(state); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	data, err := os.ReadFile(store.StatePath())
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if strings.Contains(string(data), `"auto"`) {
+		t.Fatalf("the state file must stay inside the shared value domain: %s", data)
+	}
+	if !strings.Contains(string(data), `"format": ""`) {
+		t.Fatalf("auto must be written as an empty format: %s", data)
+	}
+
+	// 自己读回来仍然是 auto：空格式 = 没声明格式 = 探测。
+	loaded, issues, err := store.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(issues) != 0 {
+		t.Fatalf("issues = %+v, want none", issues)
+	}
+	if loaded.Sources[0].Format != FormatAuto {
+		t.Fatalf("format = %q, want auto after a round trip", loaded.Sources[0].Format)
+	}
+}
+
+// TestLoadTreatsAMissingFormatAsAuto 字段缺失或空串（手工编辑、源项目更早
+// 的版本）不再默认成 hosts，而是按内容探测（#147）。
+func TestLoadTreatsAMissingFormatAsAuto(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+	document := `{
+  "enabled": true,
+  "sources": [
+    {"source_id": "` + testSourceID + `", "name": "n", "url": "https://example.com",
+     "enabled": true, "response": "zero_address", "format": "", "rule_count": 0}
+  ],
+  "whitelist": [],
+  "auto_refresh_enabled": true,
+  "refresh_interval_hours": 24
+}`
+	if err := os.WriteFile(store.StatePath(), []byte(document), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	state, issues, err := store.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(issues) != 0 {
+		t.Fatalf("issues = %+v, want none for an empty format", issues)
+	}
+	if state.Sources[0].Format != FormatAuto {
+		t.Fatalf("format = %q, want auto", state.Sources[0].Format)
+	}
+}

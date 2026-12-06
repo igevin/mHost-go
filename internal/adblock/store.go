@@ -201,7 +201,9 @@ func normalizeLoadedState(state *State) []Issue {
 		switch source.Format {
 		case FormatHosts, FormatDomains, FormatAuto:
 		case "":
-			source.Format = FormatHosts
+			// 缺失 / 空白的 format = 没声明格式 = 按内容探测（#147）。auto
+			// 存盘时就是写成空串的（不能把对方不认识的枚举值写进共用文件）。
+			source.Format = FormatAuto
 		default:
 			issues = append(issues, Issue{
 				Code:     "unknown_format",
