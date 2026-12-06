@@ -736,6 +736,84 @@ func TestAdBlockAddSourceDialogKeepsTheFailureInline(t *testing.T) {
 	}
 }
 
+// TestAdBlockPageOffersTheDNSJump 闭环：DNS 页能跳到广告屏蔽，广告屏蔽页
+// 在 DNS 没开时也要能一键跳回 DNS 页（#147）。
+func TestAdBlockPageOffersTheDNSJump(t *testing.T) {
+	model, _ := newAdBlockModel(t, false)
+	// 壳层没接上时不能崩，也不能摆一个点不动的按钮。
+	if model.canOpenDNSMode() {
+		t.Fatal("without a shell hook there must be no jump button")
+	}
+	model.OpenDNSMode()
+
+	opened := 0
+	model.OnOpenDNS = func() { opened++ }
+	if !model.canOpenDNSMode() {
+		t.Fatal("the jump must be offered while DNS mode is off")
+	}
+	model.OpenDNSMode()
+	if opened != 1 {
+		t.Fatalf("opened = %d, want the jump to reach the shell", opened)
+	}
+}
+
+// TestAdBlockPageDoesNotOfferTheDNSJumpWhileDNSIsOn DNS 模式开着时没有
+// 什么可跳的：按钮只在依赖说明出现时出现（#147）。
+func TestAdBlockPageDoesNotOfferTheDNSJumpWhileDNSIsOn(t *testing.T) {
+	model, _ := newAdBlockModel(t, true)
+	model.OnOpenDNS = func() {}
+	if model.canOpenDNSMode() {
+		t.Fatal("there is nothing to jump to while DNS mode is on")
+	}
+}
+
+// TestShellWiresTheAdBlockDNSJump 壳层要把跳转接到导航上：页面自己不知道
+// 导航怎么切（#147）。
+func TestShellWiresTheAdBlockDNSJump(t *testing.T) {
+	service, err := adblocksvc.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	t.Cleanup(service.Close)
+	hostsService, _ := newRealHostsService(t)
+	dnsService := dnssvc.New(t.TempDir(), storage.NewOSVolume())
+	model := NewAlphaModel(&alphaboot.Result{
+		Service: hostsService,
+		DNS:     dnsService,
+		AdBlock: service,
+	}, nil)
+	if model.AdBlock.OnOpenDNS == nil {
+		t.Fatal("the shell must wire the DNS jump")
+	}
+	model.SelectedNav = navAdBlock
+	model.AdBlock.OnOpenDNS()
+	if model.SelectedNav != navDNS {
+		t.Fatalf("selected nav = %d, want the DNS page", model.SelectedNav)
+	}
+}
+
+// TestShellDoesNotOfferTheDNSJumpWithoutDNSMode DNS 模式在这个构建里不可用
+// 时没有 DNS 页可跳：跳过去只会看到「Coming soon」占位页，既开不了也回不
+// 来，所以壳层不能接这个跳转（#147 review）。
+func TestShellDoesNotOfferTheDNSJumpWithoutDNSMode(t *testing.T) {
+	service, err := adblocksvc.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	t.Cleanup(service.Close)
+	hostsService, _ := newRealHostsService(t)
+	model := NewAlphaModel(&alphaboot.Result{Service: hostsService, AdBlock: service}, nil)
+	if model.DNS != nil {
+		t.Fatal("this build is supposed to have no DNS mode")
+	}
+	if model.AdBlock.OnOpenDNS != nil {
+		t.Fatal("there is no DNS page to jump to")
+	}
+	if model.AdBlock.canOpenDNSMode() {
+		t.Fatal("the page must not offer a dead-end jump")
+	}
+}
+
 // TestAdBlockViewHasNoRedundantControls 页面源码层面的护栏：自动刷新行
 // 不再有 Apply 按钮与「0 turns off」文案，来源行不再平铺三个按钮，页面
 // 容器走 pageColumn（#147 验收标准）。
@@ -776,6 +854,16 @@ func TestAdBlockViewHasNoRedundantControls(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("adblock_view.go does not use %q", want)
 		}
+	}
+	// 长列表不能撑破窗口：页面内容要放在滚动容器里，对话框挂在滚动容器
+	// 外面（#147）。
+	if !strings.Contains(text, "ui.Scroll(") {
+		t.Error("adblock_view.go does not put the page inside a scroll container")
+	}
+	scroll := strings.Index(text, "ui.Scroll(")
+	modal := strings.Index(text, "ui.Modal(")
+	if scroll < 0 || modal < 0 || modal < scroll {
+		t.Errorf("the add dialog must be rendered after (outside) the scroll container: scroll=%d modal=%d", scroll, modal)
 	}
 }
 

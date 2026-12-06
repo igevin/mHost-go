@@ -33,6 +33,9 @@ type AdBlockModel struct {
 	//
 	// 广告屏蔽依赖 DNS 模式：DNS 模式没开时规则不会生效。nil 视为没开。
 	DNSRunning func() bool
+	// OnOpenDNS 打开 DNS 页面（#147 闭环）：DNS 页能跳到广告屏蔽，反过来
+	// 也要能跳回去 —— 页面自己不知道导航怎么切，由壳层接上。
+	OnOpenDNS func()
 	// Async 在后台跑（刷新要联网，不能卡住界面）。
 	Async func(func())
 	// Dispatch 回到界面线程。
@@ -139,6 +142,19 @@ func (m *AdBlockModel) StatusLine() string {
 // DependencyNotice 是「广告屏蔽依赖 DNS 模式」那句说明。
 func (m *AdBlockModel) DependencyNotice() string {
 	return adBlockDependencyNotice(m.dnsRunning())
+}
+
+// canOpenDNSMode 报告界面上该不该给「去开 DNS 模式」的入口：DNS 模式没开
+// 时才需要（开着时依赖说明根本不渲染）。
+func (m *AdBlockModel) canOpenDNSMode() bool {
+	return !m.dnsRunning() && m.OnOpenDNS != nil
+}
+
+// OpenDNSMode 跳到 DNS 页面。
+func (m *AdBlockModel) OpenDNSMode() {
+	if m.OnOpenDNS != nil {
+		m.OnOpenDNS()
+	}
 }
 
 // SetEnabled 开或关广告屏蔽。

@@ -174,6 +174,10 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 	if model.DNS != nil {
 		model.DNS.AdBlock = model.AdBlock
 		model.DNS.OnOpenAdBlocking = func() { model.SelectedNav = navAdBlock }
+		// 闭环（#147）：DNS 页能跳到广告屏蔽，反过来也要能跳回 DNS 页。
+		// DNS 模式在这个构建里不可用时没有 DNS 页可跳 —— 跳过去只会看到
+		// 「Coming soon」占位页，所以那时不接，按钮也不渲染。
+		model.AdBlock.OnOpenDNS = func() { model.SelectedNav = navDNS }
 	}
 	return model
 }
