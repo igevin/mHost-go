@@ -1057,11 +1057,17 @@ func TestAuxPagesUseTheSharedContainers(t *testing.T) {
 	history := sourceFuncBody(t, "alpha_shell.go", "func (m *AlphaModel) historyView(")
 	scroll := strings.Index(history, "ui.Scroll(")
 	dialog := strings.Index(history, "m.restoreConfirmDialog(c)")
+	header := strings.Index(history, "pageHeader(c, \"History\"")
 	if scroll < 0 {
 		t.Fatal("historyView must put the backup list inside a scroll container")
 	}
 	if dialog < 0 || dialog < scroll {
 		t.Fatalf("the restore dialog must be rendered after (outside) the scroll container: scroll=%d dialog=%d", scroll, dialog)
+	}
+	// 标题与 Refresh 按钮要留在滚动容器外面：列表一长，刷新入口不能跟着
+	// 滚出视野（#151 review）。
+	if header < 0 || header > scroll {
+		t.Fatalf("the page header must stay outside the scroll container: header=%d scroll=%d", header, scroll)
 	}
 
 	data := sourceFuncBody(t, "alpha_shell.go", "func (m *AlphaModel) dataView(")
