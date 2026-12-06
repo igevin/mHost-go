@@ -27,17 +27,20 @@ import (
 // View 渲染广告屏蔽页面。
 func (m *AdBlockModel) View(c *ui.Context) {
 	m.Load()
-	pageColumn(c).Children(func() {
-		if m.Service == nil {
-			m.unavailableCard(c)
-			return
-		}
-		m.statusCard(c)
-		m.sourcesCard(c)
-		m.whitelistCard(c)
-		m.statsCard(c)
+	// 来源与白名单是无限增长的列表：页面内容必须放在滚动容器里，否则条目
+	// 一多就撑破窗口（#147）。对话框挂在滚动容器外面，弹层不跟着滚。
+	ui.Scroll(c).Fill().Children(func() {
+		pageColumn(c).Children(func() {
+			if m.Service == nil {
+				m.unavailableCard(c)
+				return
+			}
+			m.statusCard(c)
+			m.sourcesCard(c)
+			m.whitelistCard(c)
+			m.statsCard(c)
+		})
 	})
-	// 对话框挂在页面容器外面：页面以后要能滚动，弹层不能跟着滚。
 	m.addSourceDialog(c)
 }
 
@@ -51,9 +54,15 @@ func (m *AdBlockModel) statusCard(c *ui.Context) {
 		})
 		// 依赖关系必须写明白：DNS 模式没开时广告屏蔽不生效，用户不该
 		// 以为广告已经被挡住了。DNS 模式开着时这句话是纯噪音，不渲染。
+		// 说了就要给出路：旁边直接给一个跳到 DNS 页的入口（#147 闭环）。
 		if notice := m.DependencyNotice(); notice != "" {
-			ui.Text(c, notice).FontSize(fontSecondary).
-				TextColor(theme.Warning).Grow(1).MinWidth(0)
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, notice).FontSize(fontSecondary).
+					TextColor(theme.Warning).Grow(1).MinWidth(0)
+				if m.canOpenDNSMode() && ui.Button(c, "Open DNS Mode").Clicked() {
+					m.OpenDNSMode()
+				}
+			})
 		}
 		if m.BusyLabel != "" {
 			ui.Text(c, m.BusyLabel).FontSize(fontSecondary).TextColor(theme.TextMuted)

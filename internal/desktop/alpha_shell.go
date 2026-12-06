@@ -129,6 +129,8 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 	model.AdBlock.DNSRunning = func() bool {
 		return model.DNS != nil && model.DNS.Runtime != nil && model.DNS.Runtime.Running()
 	}
+	// 闭环（#147）：DNS 页能跳到广告屏蔽，反过来也要能跳回 DNS 页。
+	model.AdBlock.OnOpenDNS = func() { model.SelectedNav = navDNS }
 	if boot.AdBlock == nil {
 		model.AdBlock.UnavailableReason = adBlockUnavailableReason(boot.Issues)
 	}
