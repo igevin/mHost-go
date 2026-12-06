@@ -502,7 +502,8 @@ func adBlockAutoRefreshHint(state adblock.State, draft string) string {
 	hours, err := strconv.Atoi(strings.TrimSpace(draft))
 	switch {
 	case err != nil:
-		return "Sources are refreshed " + effective + ". Press Enter to use the hours you typed."
+		// 非数字提交时也必定被拒：同样不要先邀请用户去按回车。
+		return "Sources are refreshed " + effective + ". The hours you typed are not a number of hours."
 	case hours < 1:
 		// 0 与负数提交时必定被拒：不要先邀请用户去按回车。
 		return "Sources are refreshed " + effective +
