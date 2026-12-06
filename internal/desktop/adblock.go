@@ -3,6 +3,7 @@ package desktop
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -38,7 +39,6 @@ type AdBlockModel struct {
 	Dispatch func(func())
 
 	Problem *app.UIError
-	Info    string
 	// BusyLabel 是进行中的操作说明（空表示没有）。
 	BusyLabel string
 
@@ -48,6 +48,14 @@ type AdBlockModel struct {
 	NewResponse    adblock.Response
 	NewFormat      adblock.Format
 	WhitelistInput string
+	// AddSourceOpen 表示「添加来源」对话框开着（#147）：表单不再常驻
+	// 卡片里，默认收起。
+	AddSourceOpen bool
+	// advancedOpen 是添加对话框里「高级选项」的折叠状态。
+	advancedOpen bool
+	// addSourceProblem 是添加对话框里的内联错误：全局通知位在弹层之外，
+	// 弹层里要自己把原因摆出来。
+	addSourceProblem string
 	// IntervalInput 是自动刷新间隔的输入框（文本）。
 	//
 	// 它是**草稿**：`Load()` 每帧都会被调用，不能拿状态去覆盖用户正在
@@ -147,9 +155,9 @@ func (m *AdBlockModel) SetAutoRefresh(enabled bool, intervalHours int) {
 
 // SetAutoRefreshEnabled 只切自动刷新的开关。
 //
-// 间隔是 0 的时候打开开关什么也不会发生（间隔 0 就是不自动刷新），所以
-// 打开时把间隔恢复成 24 小时；否则复选框勾着、实际不刷新，用户会以为
-// 它在自动跑（AI Review）。
+// 间隔是 0 的时候打开开关什么也不会发生（旧版本写下的状态：间隔 0 就是
+// 不自动刷新），所以打开时把间隔恢复成 24 小时；否则复选框勾着、实际不
+// 刷新，用户会以为它在自动跑（AI Review）。
 func (m *AdBlockModel) SetAutoRefreshEnabled(enabled bool) {
 	previous := m.State.RefreshIntervalHours
 	hours := previous
@@ -158,10 +166,36 @@ func (m *AdBlockModel) SetAutoRefreshEnabled(enabled bool) {
 	}
 	m.SetAutoRefresh(enabled, hours)
 	// 只在生效的间隔真的变了时才回写输入框：否则用户改了一半的草稿
-	// （输入 6 还没点 Apply）会被一次勾选冲掉（AI Review）。
+	// 会被一次勾选冲掉（AI Review）。
 	if m.Problem == nil && m.State.RefreshIntervalHours != previous {
 		m.IntervalInput = fmt.Sprintf("%d", m.State.RefreshIntervalHours)
 	}
+}
+
+// CommitInterval 把输入框里的小时数应用成自动刷新间隔（Enter 提交）。
+//
+// 开关是复选框的事：这里只改间隔，不会把用户关掉的自动刷新打开。间隔也
+// 不再有「0 = 关掉」这个特例（#147）—— 0 与负数直接拒绝，并告诉用户想要
+// 关掉就取消勾选。
+func (m *AdBlockModel) CommitInterval() {
+	text := strings.TrimSpace(m.IntervalInput)
+	hours, err := strconv.Atoi(text)
+	if err != nil {
+		m.Problem = &app.UIError{
+			Kind:    app.ErrorWrite,
+			Message: "The automatic refresh could not be changed: " + text + " is not a number of hours",
+		}
+		return
+	}
+	if hours < 1 {
+		m.Problem = &app.UIError{
+			Kind: app.ErrorWrite,
+			Message: "The automatic refresh could not be changed: the interval must be at least 1 hour — " +
+				"uncheck automatic refresh to turn it off",
+		}
+		return
+	}
+	m.SetAutoRefresh(m.autoRefreshOn(), hours)
 }
 
 // autoRefreshOn 报告界面上「自动刷新」复选框该显示成什么。
@@ -169,7 +203,25 @@ func (m *AdBlockModel) autoRefreshOn() bool {
 	return m.State.AutoRefreshEnabled && m.State.RefreshIntervalHours > 0
 }
 
-// AddSource 按表单添加一个来源。成功后清空表单，失败时留着让用户改。
+// OpenAddSource 打开「添加来源」对话框，并清掉上一次的失败原因。
+func (m *AdBlockModel) OpenAddSource() {
+	m.AddSourceOpen = true
+	m.addSourceProblem = ""
+}
+
+// CancelAddSource 关掉对话框，表单内容留着（下次打开不用重填）。
+func (m *AdBlockModel) CancelAddSource() {
+	m.AddSourceOpen = false
+}
+
+// canAddSource 报告表单是否填齐了：缺名称或地址时「Add」不可点，点了也
+// 只会得到一条弹层之外的报错。
+func (m *AdBlockModel) canAddSource() bool {
+	return strings.TrimSpace(m.NewName) != "" && strings.TrimSpace(m.NewURL) != ""
+}
+
+// AddSource 按表单添加一个来源。成功后清空表单并关掉对话框，失败时留着
+// 让用户改，并把原因摆进对话框里。
 func (m *AdBlockModel) AddSource() {
 	if m.Service == nil {
 		return
@@ -181,10 +233,16 @@ func (m *AdBlockModel) AddSource() {
 		Format:   m.NewFormat,
 	})
 	m.finish("The source could not be added", err)
-	if err == nil {
-		m.NewName = ""
-		m.NewURL = ""
+	if err != nil {
+		if m.Problem != nil {
+			m.addSourceProblem = m.Problem.Message
+		}
+		return
 	}
+	m.addSourceProblem = ""
+	m.NewName = ""
+	m.NewURL = ""
+	m.AddSourceOpen = false
 }
 
 // SetSourceEnabled 启用或停用一个来源。
@@ -268,12 +326,10 @@ func (m *AdBlockModel) mutate(headline string, operation func() error) {
 func (m *AdBlockModel) finish(headline string, err error) {
 	if err != nil {
 		m.Problem = adBlockProblem(headline, err)
-		m.Info = ""
 	} else {
+		// 成功就清掉上一次的提示：否则上一次的报错会一直留在通知位里，
+		// 说着与事实相反的话。
 		m.Problem = nil
-		// 成功就清掉上一次的提示：否则「自动刷新还关着」那句话会在用户
-		// 随后打开开关之后继续留在通知位里，说着与事实相反的话。
-		m.Info = ""
 	}
 	m.Load()
 }
@@ -346,15 +402,6 @@ func (m *AdBlockModel) Notifications() []Notification {
 			Dismiss:  func() { m.Problem = nil },
 		})
 	}
-	if m.Info != "" {
-		items = append(items, Notification{
-			ID:       "adblock.info",
-			Scope:    "Ad Blocking",
-			Severity: SeverityNotice,
-			Message:  m.Info,
-			Dismiss:  func() { m.Info = "" },
-		})
-	}
 	for index, issue := range m.Issues {
 		items = append(items, Notification{
 			ID:       fmt.Sprintf("adblock.issue.%d", index),
@@ -389,7 +436,8 @@ func adBlockStatusLine(state adblock.State, view adblock.View, dnsRunning bool) 
 		return "Off"
 	}
 	if !dnsRunning {
-		return "On, but DNS mode is off, so nothing is being blocked"
+		// 原因（依赖 DNS 模式）由依赖说明那一行说，全页只说一次（#147）。
+		return "On, but nothing is being blocked"
 	}
 	rules := view.ZeroAddress + view.NXDomain
 	if rules == 0 {
@@ -412,11 +460,12 @@ func adBlockStatusLine(state adblock.State, view adblock.View, dnsRunning bool) 
 
 // adBlockDependencyNotice 说明广告屏蔽依赖 DNS 模式。
 //
-// 这句话必须一直在：用户开了广告屏蔽却没开 DNS 模式时，界面上要直接写
-// 明白，而不是让他以为广告已经被挡住了。
+// DNS 模式没开时必须写明白：用户开了广告屏蔽却没开 DNS 模式，界面上要
+// 直接说，而不是让他以为广告已经被挡住了。DNS 模式开着时常驻这句是纯
+// 噪音（#147），所以那时返回空字符串，页面不渲染这一行。
 func adBlockDependencyNotice(dnsRunning bool) string {
 	if dnsRunning {
-		return "Ad blocking only works while DNS mode is on."
+		return ""
 	}
 	return "Ad blocking only works while DNS mode is on. Turn DNS mode on for it to take effect."
 }
@@ -441,12 +490,64 @@ func adBlockSourceLine(source adblock.Source) string {
 	return strings.Join(parts, " · ")
 }
 
-// adBlockStatsLine 是拦截统计的一行说明。
-func adBlockStatsLine(stats adblock.Stats) string {
+// adBlockAutoRefreshHint 说明自动刷新现在生效的是什么。
+//
+// 去掉 Apply 按钮之后，间隔只靠 Enter 提交：输入框里的草稿与生效值不同
+// 时必须说清楚，否则用户改了数字不按回车，值永远不生效而界面毫无反馈。
+func adBlockAutoRefreshHint(state adblock.State, draft string) string {
+	if !state.AutoRefreshEnabled || state.RefreshIntervalHours < 1 {
+		return "Automatic refresh is off. Sources are only refreshed when you ask."
+	}
+	effective := fmt.Sprintf("every %d hours", state.RefreshIntervalHours)
+	hours, err := strconv.Atoi(strings.TrimSpace(draft))
+	switch {
+	case err != nil:
+		// 非数字提交时也必定被拒：同样不要先邀请用户去按回车。
+		return "Sources are refreshed " + effective + ". The hours you typed are not a number of hours."
+	case hours < 1:
+		// 0 与负数提交时必定被拒：不要先邀请用户去按回车。
+		return "Sources are refreshed " + effective +
+			". The interval must be at least 1 hour — uncheck automatic refresh to turn it off."
+	case hours != state.RefreshIntervalHours:
+		return fmt.Sprintf("Sources are refreshed %s. Press Enter to change it to %d hours.", effective, hours)
+	default:
+		return "Sources are refreshed " + effective + "."
+	}
+}
+
+// adBlockSourceDetail 只说与默认不同的那部分：默认的应答方式与列表格式
+// 不该印在每一个来源下面（#147）。
+//
+// 菜单收起来之后，用户仍然要能看出哪些来源不是默认应答方式 —— 不然一个
+// 用 NXDOMAIN 的来源在界面上和别的没有任何区别。
+func adBlockSourceDetail(source adblock.Source) string {
+	var parts []string
+	if source.Response != adblock.ResponseZeroAddress {
+		parts = append(parts, adBlockResponseLabel(source.Response))
+	}
+	if source.Format != adblock.FormatHosts {
+		parts = append(parts, adBlockFormatLabel(source.Format))
+	}
+	return strings.Join(parts, " · ")
+}
+
+// adBlockStatsHeadline 是统计卡的主数字：拦了多少次。
+//
+// 两种应答方式的命中都是「拦住了」，合并成一个数；界面上不出现
+// NXDOMAIN 这个概念（#147）。
+func adBlockStatsHeadline(stats adblock.Stats) string {
+	blocked := int(stats.HitsZeroAddress + stats.HitsNXDomain)
+	noun := "times"
+	if blocked == 1 {
+		noun = "time"
+	}
+	return fmt.Sprintf("Blocked %s %s", formatCount(blocked), noun)
+}
+
+// adBlockStatsDetail 是统计卡的次要信息：放行了多少。
+func adBlockStatsDetail(stats adblock.Stats) string {
 	return fmt.Sprintf(
-		"Blocked %s · Blocked with no such domain %s · Allowed by the whitelist %s · Looked up and allowed %s",
-		formatCount(int(stats.HitsZeroAddress)),
-		formatCount(int(stats.HitsNXDomain)),
+		"%s allowed by the whitelist · %s looked up and allowed",
 		formatCount(int(stats.HitsWhitelist)),
 		formatCount(int(stats.Misses)),
 	)
