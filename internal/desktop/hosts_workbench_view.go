@@ -104,18 +104,26 @@ func (m *HostsWorkbenchModel) View(c *ui.Context) {
 				} else {
 					m.profileHeader(c)
 					m.toolbar(c)
+					// 编辑器外面这层结构必须恒定：mygo 的元素身份由「父 id +
+					// 子序号」决定，诊断数在 0 与 N 之间切换如果换一种树形
+					// （没有问题时裸挂编辑器、有问题时多包一层 Split），
+					// 编辑器的 id 会变、state 被 prune、键盘焦点被清空 ——
+					// 打字时出现或消失一条报错就会打断输入。
+					// 所以始终走同一个 SplitVerticalPercent，只让下面的占比与
+					// 内容随诊断数变化：有问题时 problems 面板在自己的格子里
+					// 滚动、不会随诊断条数撑高，分隔条可拖；没问题时那一格
+					// 收到底（占比 100），把空间全留给编辑器。
+					problemsShare := m.ProblemsSplit
 					if len(m.Editor.Diagnostics()) == 0 {
-						m.editorOrPreview(c)
-					} else {
-						// The problems panel scrolls inside its split section and
-						// never stretches with the diagnostic count; the divider
-						// is draggable to resize manually.
-						ui.SplitVerticalPercent(c, &m.ProblemsSplit, func() {
-							m.editorOrPreview(c)
-						}, func() {
-							m.problemsPanel(c)
-						}).Grow(1).FillWidth()
+						problemsShare = 100
 					}
+					ui.SplitVerticalPercent(c, &problemsShare, func() {
+						m.editorOrPreview(c)
+					}, func() {
+						if len(m.Editor.Diagnostics()) > 0 {
+							m.problemsPanel(c)
+						}
+					}).Grow(1).FillWidth()
 					m.receiptArea(c)
 				}
 			})
