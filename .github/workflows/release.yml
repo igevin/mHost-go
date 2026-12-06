@@ -8,7 +8,7 @@
 # 设计沿用源项目（igevin/mHost）的 release.yml：tag 触发 + macOS runner。
 # Release 建成已发布的（不建 draft）：draft 的 Release 不出现在 tag
 # 页面，下载者只能看到 GitHub 自动生成的源码包，产物等于没挂上去。真机验证
-# （docs/phase-3/alpha-verification.md）因此落在发布之后。
+# 因此落在发布之后。
 #
 # prerelease 标志由 tag 决定（见 scripts/publish-release.sh）：带预发布后缀的
 # tag（v0.1.2-alpha）是预发布，纯数字版本（v0.1.2）是正式版。
