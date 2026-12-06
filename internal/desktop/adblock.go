@@ -53,6 +53,9 @@ type AdBlockModel struct {
 	AddSourceOpen bool
 	// advancedOpen 是添加对话框里「高级选项」的折叠状态。
 	advancedOpen bool
+	// addSourceProblem 是添加对话框里的内联错误：全局通知位在弹层之外，
+	// 弹层里要自己把原因摆出来。
+	addSourceProblem string
 	// IntervalInput 是自动刷新间隔的输入框（文本）。
 	//
 	// 它是**草稿**：`Load()` 每帧都会被调用，不能拿状态去覆盖用户正在
@@ -200,9 +203,10 @@ func (m *AdBlockModel) autoRefreshOn() bool {
 	return m.State.AutoRefreshEnabled && m.State.RefreshIntervalHours > 0
 }
 
-// OpenAddSource 打开「添加来源」对话框。
+// OpenAddSource 打开「添加来源」对话框，并清掉上一次的失败原因。
 func (m *AdBlockModel) OpenAddSource() {
 	m.AddSourceOpen = true
+	m.addSourceProblem = ""
 }
 
 // CancelAddSource 关掉对话框，表单内容留着（下次打开不用重填）。
@@ -210,8 +214,14 @@ func (m *AdBlockModel) CancelAddSource() {
 	m.AddSourceOpen = false
 }
 
+// canAddSource 报告表单是否填齐了：缺名称或地址时「Add」不可点，点了也
+// 只会得到一条弹层之外的报错。
+func (m *AdBlockModel) canAddSource() bool {
+	return strings.TrimSpace(m.NewName) != "" && strings.TrimSpace(m.NewURL) != ""
+}
+
 // AddSource 按表单添加一个来源。成功后清空表单并关掉对话框，失败时留着
-// 让用户改。
+// 让用户改，并把原因摆进对话框里。
 func (m *AdBlockModel) AddSource() {
 	if m.Service == nil {
 		return
@@ -223,11 +233,16 @@ func (m *AdBlockModel) AddSource() {
 		Format:   m.NewFormat,
 	})
 	m.finish("The source could not be added", err)
-	if err == nil {
-		m.NewName = ""
-		m.NewURL = ""
-		m.AddSourceOpen = false
+	if err != nil {
+		if m.Problem != nil {
+			m.addSourceProblem = m.Problem.Message
+		}
+		return
 	}
+	m.addSourceProblem = ""
+	m.NewName = ""
+	m.NewURL = ""
+	m.AddSourceOpen = false
 }
 
 // SetSourceEnabled 启用或停用一个来源。
@@ -473,6 +488,26 @@ func adBlockSourceLine(source adblock.Source) string {
 	parts = append(parts, formatCount(source.RuleCount)+" rules")
 	parts = append(parts, "updated "+source.LastFetchedAt.Local().Format("2006-01-02 15:04"))
 	return strings.Join(parts, " · ")
+}
+
+// adBlockAutoRefreshHint 说明自动刷新现在生效的是什么。
+//
+// 去掉 Apply 按钮之后，间隔只靠 Enter 提交：输入框里的草稿与生效值不同
+// 时必须说清楚，否则用户改了数字不按回车，值永远不生效而界面毫无反馈。
+func adBlockAutoRefreshHint(state adblock.State, draft string) string {
+	if !state.AutoRefreshEnabled || state.RefreshIntervalHours < 1 {
+		return "Automatic refresh is off. Sources are only refreshed when you ask."
+	}
+	effective := fmt.Sprintf("every %d hours", state.RefreshIntervalHours)
+	hours, err := strconv.Atoi(strings.TrimSpace(draft))
+	switch {
+	case err != nil:
+		return "Sources are refreshed " + effective + ". Press Enter to use the hours you typed."
+	case hours != state.RefreshIntervalHours:
+		return fmt.Sprintf("Sources are refreshed %s. Press Enter to change it to %d hours.", effective, hours)
+	default:
+		return "Sources are refreshed " + effective + "."
+	}
 }
 
 // adBlockSourceDetail 只说与默认不同的那部分：默认的应答方式与列表格式

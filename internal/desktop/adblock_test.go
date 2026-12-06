@@ -658,6 +658,69 @@ func TestAdBlockAddSourceDialogClosesOnSuccess(t *testing.T) {
 	}
 }
 
+// TestAdBlockAutoRefreshHint 去掉 Apply 之后，间隔只靠 Enter 提交：输入框
+// 下面要说清楚「现在生效的是什么」，草稿与生效值不同时要提醒按回车
+// （AI Review：不然改了数字不按回车，值永远不生效而界面毫无反馈）。
+func TestAdBlockAutoRefreshHint(t *testing.T) {
+	state := adblock.State{AutoRefreshEnabled: true, RefreshIntervalHours: 24}
+	if got := adBlockAutoRefreshHint(state, "24"); !strings.Contains(got, "every 24 hours") {
+		t.Fatalf("hint = %q, want the interval in effect", got)
+	}
+	draft := adBlockAutoRefreshHint(state, "6")
+	if !strings.Contains(draft, "Enter") || !strings.Contains(draft, "6") || !strings.Contains(draft, "24") {
+		t.Fatalf("hint = %q, want it to say the draft is not in effect yet", draft)
+	}
+	if got := adBlockAutoRefreshHint(state, "every day"); !strings.Contains(got, "Enter") {
+		t.Fatalf("hint = %q, want an unusable draft flagged too", got)
+	}
+	if got := adBlockAutoRefreshHint(adblock.State{}, "24"); !strings.Contains(got, "off") {
+		t.Fatalf("hint = %q, want it to say automatic refresh is off", got)
+	}
+}
+
+// TestAdBlockAddSourceDialogKeepsTheFailureInline 全局通知位在弹层之外：
+// 对话框里要自己把失败原因摆出来，并且空表单不能提交（AI Review）。
+func TestAdBlockAddSourceDialogKeepsTheFailureInline(t *testing.T) {
+	model, _ := newAdBlockModel(t, true)
+	model.OpenAddSource()
+	if model.addSourceProblem != "" {
+		t.Fatalf("problem = %q, want a clean dialog", model.addSourceProblem)
+	}
+	if model.canAddSource() {
+		t.Fatal("an empty form must not be addable")
+	}
+
+	model.NewName = "broken"
+	model.NewURL = "ftp://example.com/hosts"
+	model.AddSource()
+	if model.addSourceProblem == "" || !strings.Contains(strings.ToLower(model.addSourceProblem), "url") {
+		t.Fatalf("problem = %q, want the reason shown inside the dialog", model.addSourceProblem)
+	}
+	if !model.AddSourceOpen {
+		t.Fatal("the dialog must stay open after a rejected source")
+	}
+
+	model.NewName = "list"
+	model.NewURL = "https://example.com/hosts"
+	model.AddSource()
+	if model.addSourceProblem != "" {
+		t.Fatalf("problem = %q, want it cleared after a successful add", model.addSourceProblem)
+	}
+
+	// 重新打开对话框时，上一次的失败原因不能留在里面。
+	model.NewName = "broken"
+	model.NewURL = "ftp://example.com/hosts"
+	model.OpenAddSource()
+	model.AddSource()
+	if model.addSourceProblem == "" {
+		t.Fatal("want the rejection recorded")
+	}
+	model.OpenAddSource()
+	if model.addSourceProblem != "" {
+		t.Fatalf("problem = %q, want a clean dialog when it is reopened", model.addSourceProblem)
+	}
+}
+
 // TestAdBlockViewHasNoRedundantControls 页面源码层面的护栏：自动刷新行
 // 不再有 Apply 按钮与「0 turns off」文案，来源行不再平铺三个按钮，页面
 // 容器走 pageColumn（#147 验收标准）。
@@ -689,6 +752,12 @@ func TestAdBlockViewHasNoRedundantControls(t *testing.T) {
 		t.Errorf(`adblock_view.go has %d plain Remove buttons, want only the whitelist one`, got)
 	}
 	for _, want := range []string{"pageColumn(c)", "ui.Modal(", "ui.Collapsible(", `ui.MenuButton(c, "Source actions"`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("adblock_view.go does not use %q", want)
+		}
+	}
+	// 对话框里的输入框要有内联校验（与 Hosts / DNS 页的对话框同一套）。
+	for _, want := range []string{".Error(", "canAddSource()"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("adblock_view.go does not use %q", want)
 		}

@@ -1,6 +1,8 @@
 package desktop
 
 import (
+	"strings"
+
 	"github.com/egoist/mygo/ui"
 
 	"github.com/igevin/mHost-go/internal/adblock"
@@ -79,6 +81,10 @@ func (m *AdBlockModel) statusCard(c *ui.Context) {
 			}
 			ui.Text(c, "hours").FontSize(fontSecondary).TextColor(theme.TextMuted)
 		})
+		// 提交靠回车：下面这行说清楚现在生效的是什么，草稿没提交时提醒按
+		// 回车（不在那一行里加元素）。
+		ui.Text(c, adBlockAutoRefreshHint(m.State, m.IntervalInput)).
+			FontSize(fontCaption).TextColor(theme.TextMuted)
 	})
 }
 
@@ -148,8 +154,19 @@ func (m *AdBlockModel) addSourceDialog(c *ui.Context) {
 			ui.Text(c, "Paste the address of a list of ad domains.").
 				FontSize(fontSecondary).TextColor(theme.TextMuted)
 			name := ui.TextInput(c, &m.NewName).AutoFocus().Placeholder("Name")
+			if strings.TrimSpace(m.NewName) == "" {
+				name.Error("Name is required")
+			}
 			url := ui.TextInput(c, &m.NewURL).Placeholder("https://…")
+			if strings.TrimSpace(m.NewURL) == "" {
+				url.Error("Paste the address of the list")
+			}
 			submitted := name.Submitted() || url.Submitted()
+			// 全局通知位在弹层之外：失败原因要在这个弹层里再说一遍。
+			if m.addSourceProblem != "" {
+				ui.Text(c, m.addSourceProblem).FontSize(fontSecondary).
+					TextColor(theme.Warning).Grow(1).MinWidth(0)
+			}
 
 			ui.Collapsible(c, "Advanced", &m.advancedOpen, func() {
 				ui.Text(c, "How blocked domains are answered").FontSize(fontCaption).TextColor(theme.TextMuted)
@@ -176,11 +193,11 @@ func (m *AdBlockModel) addSourceDialog(c *ui.Context) {
 				if ui.Button(c, "Cancel").Clicked() {
 					m.CancelAddSource()
 				}
-				if ui.PrimaryButton(c, "Add").Disabled(m.BusyLabel != "").Clicked() {
+				if ui.PrimaryButton(c, "Add").Disabled(m.BusyLabel != "" || !m.canAddSource()).Clicked() {
 					m.AddSource()
 				}
 			})
-			if submitted {
+			if submitted && m.canAddSource() {
 				m.AddSource()
 			}
 		})
