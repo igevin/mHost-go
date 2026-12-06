@@ -120,6 +120,11 @@ hosts 行里夹一个裸域名），另一格式的行变成错误行 —— 错
 不是「Last refresh failed」—— 规则已经生效，说成失败会让用户反复重试。
 `last_error` 是与源项目共用的字段，语义没变，只是内容带一个稳定前缀。
 
+**跨应用副作用（有意接受）**：源项目不认识这个前缀，会把同一条内容显示成
+“Last refresh failed: Note: …”。没有为此另开字段：`adblock.json` 是两个应用
+共用的文件，新增字段同样可能让对方读不进来；那句话在隔壁应用里仍然自解释
+（“Note: 1 rule is written in the other format … and was not read”）。
+
 来源仍然可以显式声明 `hosts` / `domains`（旧状态、手写的配置文件）；不认
 识的格式照旧报错，不猜。
 

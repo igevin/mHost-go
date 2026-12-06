@@ -645,7 +645,6 @@ func (s *Service) applyRefreshResult(sourceID string, startedWith adblock.Source
 	return nil, nil
 }
 
-// RefreshAll 依次刷新所有启用的来源。上下文取消后不再继续。
 // formatChangedBySomeoneElse 报告来源的格式是不是被**这次刷新以外**的人改
 // 过的。
 //
@@ -662,6 +661,7 @@ func formatChangedBySomeoneElse(current, startedWith adblock.Source, fetched *ad
 	return fetched == nil || current.Format != fetched.Format
 }
 
+// RefreshAll 依次刷新所有启用的来源。上下文取消后不再继续。
 func (s *Service) RefreshAll(ctx context.Context) []adblock.RefreshResult {
 	s.mu.Lock()
 	var ids []string

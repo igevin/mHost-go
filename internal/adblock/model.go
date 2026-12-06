@@ -85,6 +85,12 @@ type Severity string
 // `last_error`，界面只能把它渲染成「Last refresh failed: …」—— 用户会以为
 // 刷新失败而反复重试。`last_error` 是与源项目共用的字段，不能改语义，所以
 // 用一个稳定的前缀区分，界面按前缀选择说法。
+//
+// **跨应用副作用（有意接受）**：源项目不认识这个前缀，会把同一条内容显示
+// 成 “Last refresh failed: Note: …”。没有为此另开字段：adblock.json 是两个
+// 应用共用的文件，新增字段同样可能让对方读不进来，而这句话本身在隔壁应用
+// 里仍然自解释（“Note: 1 rule is written in the other format … and was not
+// read”）。
 const WarningPrefix = "Note: "
 
 // WarningMessage 把一条提醒包成 last_error 的内容。
