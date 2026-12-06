@@ -434,7 +434,7 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 
 // isUUID 判断一个字符串是不是 UUID（8-4-4-4-12 的十六进制）。
 //
-// 口径与 internal/storage、internal/legacyprobe 的 validUUID 一致：凡是
+// 口径与 internal/storage 的 validUUID 一致：凡是
 // 由磁盘上的 id 拼路径的地方，都必须先过这一关。
 func isUUID(value string) bool {
 	if len(value) != 36 {

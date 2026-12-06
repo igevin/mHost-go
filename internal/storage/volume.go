@@ -1,6 +1,5 @@
 // Package storage 实现 mHost 兼容存储的正式磁盘层：领域模型、原子写入、
-// 备份、v1→v2 迁移和 app.StorageService 契约。Phase 0 的 legacyprobe
-// 只读探针保持独立，作为兼容性差分测试的对照实现。
+// 备份、v1→v2 迁移和 app.StorageService 契约。
 package storage
 
 import (

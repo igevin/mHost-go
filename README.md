@@ -79,15 +79,6 @@ go vet ./...
 go tool mygo dev
 ```
 
-只读解析合成存储样本：
-
-```sh
-go run ./cmd/storage-probe -root fixtures/storage/v2-full
-go run ./cmd/storage-probe -root fixtures/storage/mixed-invalid
-```
-
-第二个命令会输出逐文件错误并以非零状态退出，这是损坏语料的预期结果。探针不会写回或迁移输入。
-
 构建 arm64 主程序和包内 proxy：
 
 ```sh

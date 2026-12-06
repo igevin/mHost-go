@@ -71,7 +71,7 @@ const (
 )
 
 // **没有第三种取值。** 「自动探测」不是一个可以落盘的格式：状态文件要和
-// 源项目（以及本仓库自己的 internal/storage、internal/legacyprobe 模型）互
+// 源项目（以及本仓库自己的 internal/storage 模型）互
 // 通，而它们的 format 枚举只有 hosts / domains，写进别的值会让对方把整份
 // adblock.json 当成损坏（#147 review）。探测是**行为**：声明的格式读不顺时
 // 改用另一种，并把实际用的格式回写进来源（见 ParseBlocklistDetecting）。

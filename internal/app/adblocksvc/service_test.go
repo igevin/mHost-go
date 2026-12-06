@@ -1510,7 +1510,7 @@ func waitFor(t *testing.T, condition func() bool, message string) {
 
 // TestRefreshWritesTheDetectedFormatBack 声明的格式读不顺时探测另一种格式，
 // 并把实际用的格式**落盘**（#147）：状态文件里的 format 只能是 hosts /
-// domains —— 本仓库自己的 internal/storage、internal/legacyprobe 模型以及
+// domains —— 本仓库自己的 internal/storage 模型以及
 // 源项目都硬性要求这一点，写进别的值会让整份文件读不回来。
 func TestRefreshWritesTheDetectedFormatBack(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

@@ -232,7 +232,7 @@ func (s *Store) scanSnapshots(root string, result *ScanResult) {
 		//
 		// 备份记录（validBackupRecord）与备份内容（BackupContent）早就
 		// 守着「id 必须是 UUID」这条规矩，快照索引是唯一漏网之鱼 ——
-		// 这里补齐，口径与 legacyprobe 的 validUUID 一致。
+		// 这里补齐 UUID 校验。
 		if !validUUID(meta.ID) {
 			result.Issues = append(result.Issues, ScanIssue{
 				Code: "invalid_snapshot_id", Severity: app.SeverityError, Path: FileSnapshotIndex,
