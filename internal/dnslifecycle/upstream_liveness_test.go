@@ -19,8 +19,13 @@ type stubProber struct {
 	calls     int
 }
 
-func (p *stubProber) Probe(_ context.Context, server string) error {
+func (p *stubProber) Probe(ctx context.Context, server string) error {
 	p.calls++
+	// 尊重 context：真实探测器在 ctx 到期时会立刻失败，替身也要这样，
+	// 否则测不出「探测继承了已过期的 context」这类问题。
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if p.err != nil {
 		return p.err
 	}
@@ -210,5 +215,29 @@ func TestSCUtilSnapshotReadsTheResolverList(t *testing.T) {
 	// 汇总出来的上游候选不能含我们自己。
 	if !reflect.DeepEqual(snapshot.Nameservers(), []string{"1.0.0.1"}) {
 		t.Fatalf("nameservers = %v, want [1.0.0.1]", snapshot.Nameservers())
+	}
+}
+
+func TestUpstreamSourceProbesTheLastKnownUpstreamWithAFreshContext(t *testing.T) {
+	// 走到「各层都空、考虑沿用」时，调用方给的总预算可能已经用完（命令慢、
+	// 网络慢）。探测不能继承那份预算：继承了就会必然失败，恰好在最需要沿用
+	// 的场景下把 lastGood 判死。
+	runner := takeoverRunner()
+	source := NewUpstreamSourceWithRunner(runner)
+	source.SetProber(&stubProber{reachable: map[string]bool{"192.168.1.1": true}})
+
+	if _, err := source.Servers(context.Background()); err != nil {
+		t.Fatalf("first Servers(): %v", err)
+	}
+	runner.takeover = true
+
+	expired, cancel := context.WithCancel(context.Background())
+	cancel()
+	servers, err := source.Servers(expired)
+	if err != nil {
+		t.Fatalf("Servers() with an expired budget: %v", err)
+	}
+	if !reflect.DeepEqual(servers, []string{"192.168.1.1"}) {
+		t.Fatalf("servers = %v, want the last known upstream", servers)
 	}
 }

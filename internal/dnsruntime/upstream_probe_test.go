@@ -182,3 +182,53 @@ func TestLivenessIsProbedForManualDNSWithoutTheUpstreamWatcher(t *testing.T) {
 	}
 	t.Fatal("a manual-DNS session never reported the unreachable upstream")
 }
+
+func TestProbeFailuresResetWhenTheUpstreamListChanges(t *testing.T) {
+	// 上游从 A 换成 B：旧列表的失败次数不能带到新列表上，否则新上游只失败
+	// 一次就越过阈值报警。
+	source := &stubUpstreamSource{servers: []string{"198.18.0.2"}}
+	prober := &stubProber{reachable: map[string]bool{}}
+	system := &stubSystemDNS{
+		capture: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"198.18.0.2"}},
+		current: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"198.18.0.2"}},
+	}
+	runtime, err := New(Options{
+		Store:          dnslifecycle.NewFileStore(t.TempDir()),
+		SystemDNS:      system,
+		Launcher:       &stubLauncher{},
+		UpstreamSource: source,
+		LocalAddresses: func() ([]netip.Addr, error) { return nil, nil },
+		ServerListen:   "127.0.0.1:0",
+		UpstreamProber: prober,
+	})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Stop(context.Background()) })
+
+	// Start 里已经探过一次（失败）：不报警。
+	if got := unreachableServers(t, runtime); len(got) != 0 {
+		t.Fatalf("unreachable = %v after one failure, want no alarm yet", got)
+	}
+
+	// 换成另一个上游：它第一次探测失败也不该立刻报警 —— 旧列表的失败不能
+	// 算到新上游头上。
+	source.set([]string{"198.18.0.3"}, nil)
+	if err := runtime.RefreshUpstream(context.Background()); err != nil {
+		t.Fatalf("RefreshUpstream(): %v", err)
+	}
+	if got := unreachableServers(t, runtime); len(got) != 0 {
+		t.Fatalf("unreachable = %v right after the upstream changed, want no alarm yet", got)
+	}
+
+	// 第二次失败：报警。
+	if err := runtime.RefreshUpstream(context.Background()); err != nil {
+		t.Fatalf("RefreshUpstream(): %v", err)
+	}
+	if got := unreachableServers(t, runtime); len(got) != 1 || got[0] != "198.18.0.3" {
+		t.Fatalf("unreachable = %v, want [198.18.0.3]", got)
+	}
+}

@@ -68,6 +68,11 @@ func selectUpstream(candidates []upstreamCandidate) ([]string, UpstreamTier) {
 const (
 	upstreamProbeTimeout = 10 * time.Second
 	upstreamTierTimeout  = 4 * time.Second
+	// upstreamReuseProbeTimeout 是沿用 lastGood 之前的可达性探测预算。
+	//
+	// 单独给一份、不继承分层探测链的总预算：那条链走完时预算可能已经耗尽，
+	// 继承它会让探测必然失败。
+	upstreamReuseProbeTimeout = 5 * time.Second
 )
 
 // publicUpstreamFallback 是公共 DNS 兜底。
@@ -256,7 +261,12 @@ func (s *UpstreamSource) Servers(ctx context.Context) ([]string, error) {
 	// 恒等于「环境变了」，lastGood 会被永远拒绝（#133 回归）。
 	var reused []string
 	if len(servers) == 0 && len(lastGood) > 0 && sameNetwork(service, lastGoodService) {
-		reused = s.reachable(ctx, lastGood)
+		// 探测用**独立**的 context：走到这一步时整条分层探测链的总预算
+		// （upstreamProbeTimeout）很可能已经用完，继承它会让探测必然失败
+		// —— 正好在最需要沿用（命令慢、网络慢）的场景下把 lastGood 判死。
+		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), upstreamReuseProbeTimeout)
+		reused = s.reachable(probeCtx, lastGood)
+		cancel()
 	}
 
 	s.mu.Lock()

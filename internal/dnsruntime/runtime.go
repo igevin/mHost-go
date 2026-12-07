@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -126,6 +127,11 @@ type Runtime struct {
 	probeMu sync.Mutex
 	// probeFailures 是连续几次探测都「所有上游都不应答」。
 	probeFailures int
+	// probedServers 是上一次探测的那份上游列表。
+	//
+	// 列表变了就要把计数归零：旧列表的失败不能算到新上游头上，否则新上游
+	// 只失败一次就越过阈值报警。
+	probedServers []string
 	// upstreamUnreachable 是已经确认不可达的上游（连续
 	// upstreamUnreachableThreshold 次探测全失败）。
 	upstreamUnreachable []string
@@ -414,7 +420,7 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	// 上游的说明属于这一轮会话：关掉之后不该还挂着一行警告。
 	r.setUpstreamNote("")
 	// 「上游不可达」同理：DNS 模式都关了，不能还报着上一轮的死上游。
-	r.setUpstreamUnreachable(nil, 0)
+	r.clearUpstreamUnreachable()
 	managerErr := r.manager.Stop(ctx)
 	// 恢复失败（尤其是 ErrManualRecoveryRequired）时要记住：那种情况下
 	// 系统 DNS 可能还指着 127.0.0.1，界面必须把它显示出来。
@@ -502,7 +508,7 @@ func (r *Runtime) probeUpstream(ctx context.Context) {
 	}
 	servers := r.UpstreamServers()
 	if !r.Running() || len(servers) == 0 {
-		r.setUpstreamUnreachable(nil, 0)
+		r.clearUpstreamUnreachable()
 		return
 	}
 	reachable := false
@@ -512,25 +518,33 @@ func (r *Runtime) probeUpstream(ctx context.Context) {
 			break
 		}
 	}
+
+	r.probeMu.Lock()
+	defer r.probeMu.Unlock()
+	// 上游列表换了：旧列表的失败次数不能带到新列表上 —— 否则新上游只失败
+	// 一次就越过阈值报警。
+	if !slices.Equal(servers, r.probedServers) {
+		r.probedServers = append([]string(nil), servers...)
+		r.probeFailures = 0
+	}
 	if reachable {
-		r.setUpstreamUnreachable(nil, 0)
+		r.probeFailures = 0
+		r.upstreamUnreachable = nil
 		return
 	}
-	r.probeMu.Lock()
 	r.probeFailures++
-	failures := r.probeFailures
-	r.probeMu.Unlock()
-	if failures >= upstreamUnreachableThreshold {
-		r.setUpstreamUnreachable(servers, failures)
+	if r.probeFailures >= upstreamUnreachableThreshold {
+		r.upstreamUnreachable = append([]string(nil), servers...)
 	}
 }
 
-// setUpstreamUnreachable 记录（或清掉）不可达的上游与连续失败次数。
-func (r *Runtime) setUpstreamUnreachable(servers []string, failures int) {
+// clearUpstreamUnreachable 清掉可达性探测的状态。
+func (r *Runtime) clearUpstreamUnreachable() {
 	r.probeMu.Lock()
 	defer r.probeMu.Unlock()
-	r.probeFailures = failures
-	r.upstreamUnreachable = append([]string(nil), servers...)
+	r.probeFailures = 0
+	r.probedServers = nil
+	r.upstreamUnreachable = nil
 }
 
 // unreachableUpstream 读出当前确认不可达的上游。
