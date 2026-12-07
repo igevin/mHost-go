@@ -55,6 +55,28 @@ func (n *NetworkSetup) Capture(ctx context.Context) (DNSState, error) {
 	return DNSState{Service: service, Kind: KindManual, Servers: filtered}, nil
 }
 
+// CaptureIncludingLocal 原样读出系统 DNS，**不**因为「全是本机地址」而拒绝。
+//
+// 普通 Capture 遇到本机地址会报错：那是「别接管」的信号。强制接管（用户
+// 明确确认「仍然接管」）时要能拿到接管前的样子，恢复时才能原样还回去
+// （#157）。
+func (n *NetworkSetup) CaptureIncludingLocal(ctx context.Context) (DNSState, error) {
+	ctx, cancel := n.withTimeout(ctx)
+	defer cancel()
+	service, err := n.activeService(ctx)
+	if err != nil {
+		return DNSState{}, err
+	}
+	servers, err := n.readServers(ctx, service)
+	if err != nil {
+		return DNSState{}, err
+	}
+	if len(servers) == 0 {
+		return DNSState{Service: service, Kind: KindDHCPEmpty}, nil
+	}
+	return DNSState{Service: service, Kind: KindManual, Servers: servers}, nil
+}
+
 func (n *NetworkSetup) Set(ctx context.Context, state DNSState) error {
 	if err := validateService(state.Service); err != nil {
 		return err

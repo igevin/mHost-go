@@ -1,0 +1,256 @@
+package dnslifecycle
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+// VPN / TUN 存在时 DNS 模式打不开（#157）：四道闸门必须能区分，强制接管要
+// 有出口，占用者要能说清楚。
+
+// rawCaptureDNS 模拟真实的 NetworkSetup：普通 Capture 遇到「全是本机地址」
+// 直接报错，强制接管时才用原样读的那一份。
+type rawCaptureDNS struct {
+	*fakeDNS
+	raw DNSState
+}
+
+func (d *rawCaptureDNS) Capture(context.Context) (DNSState, error) {
+	return DNSState{}, errors.New(`system DNS on "Wi-Fi" contains only local resolvers; restore it before starting`)
+}
+
+func (d *rawCaptureDNS) CaptureIncludingLocal(context.Context) (DNSState, error) {
+	return cloneState(d.raw), nil
+}
+
+// diagnosingDNS 能报出「谁在抢」。
+type diagnosingDNS struct {
+	*fakeDNS
+	diagnosis Diagnosis
+	err       error
+}
+
+func (d *diagnosingDNS) Diagnose(context.Context) (Diagnosis, error) {
+	return d.diagnosis, d.err
+}
+
+func TestManager_StartReportsALoopbackSystemDNSAsATypedError(t *testing.T) {
+	dns := &fakeDNS{capture: loopbackDNS, current: loopbackDNS}
+	manager, _ := newTestManager(t, dns, &fakeLauncher{})
+
+	err := manager.Start(context.Background())
+	if !errors.Is(err, ErrDNSIsLoopback) {
+		t.Fatalf("error = %v, want ErrDNSIsLoopback", err)
+	}
+	if !strings.Contains(err.Error(), "127.0.0.1") {
+		t.Fatalf("error = %v, want it to name the address", err)
+	}
+	if len(dns.setCalls) != 0 {
+		t.Fatalf("system DNS was overwritten: %+v", dns.setCalls)
+	}
+}
+
+func TestManager_StartForceTakesOverALoopbackSystemDNS(t *testing.T) {
+	// 用户明确说「仍然接管」：loopback 占用也要有出口（#157）。
+	dns := &fakeDNS{capture: loopbackDNS, current: loopbackDNS}
+	manager, store := newTestManager(t, dns, &fakeLauncher{})
+
+	if err := manager.StartForce(context.Background()); err != nil {
+		t.Fatalf("StartForce(): %v", err)
+	}
+	if got := dns.snapshot(); !reflect.DeepEqual(got, loopbackDNS) {
+		t.Fatalf("current DNS = %+v, want the loopback takeover", got)
+	}
+	// 恢复记录里记的必须是接管前的样子（也是 loopback），停掉时原样还回去。
+	record, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load(): %v", err)
+	}
+	if !reflect.DeepEqual(record.Original, loopbackDNS) {
+		t.Fatalf("recovery record = %+v, want the pre-takeover state", record.Original)
+	}
+}
+
+func TestManager_StartForceUsesTheRawCaptureWhenCaptureRejectsLocalResolvers(t *testing.T) {
+	dns := &rawCaptureDNS{fakeDNS: &fakeDNS{current: loopbackDNS}, raw: loopbackDNS}
+	manager, _ := newTestManager(t, dns, &fakeLauncher{})
+
+	if err := manager.Start(context.Background()); err == nil {
+		t.Fatal("a plain Start must still refuse a loopback system DNS")
+	}
+	if err := manager.StartForce(context.Background()); err != nil {
+		t.Fatalf("StartForce(): %v", err)
+	}
+}
+
+func TestManager_StartReportsPortInUse(t *testing.T) {
+	dns := &fakeDNS{capture: originalDNS, current: originalDNS}
+	launcher := &fakeLauncher{startErr: errors.New(
+		"DNS proxy exited before readiness: listen udp 127.0.0.1:53: bind: address already in use")}
+	manager, _ := newTestManager(t, dns, launcher)
+
+	err := manager.Start(context.Background())
+	if !errors.Is(err, ErrPortInUse) {
+		t.Fatalf("error = %v, want ErrPortInUse", err)
+	}
+	if !errors.Is(err, ErrProxyStartFailed) {
+		t.Fatalf("error = %v, want ErrProxyStartFailed as well", err)
+	}
+}
+
+func TestManager_StartReportsAProxyFailureThatIsNotAPortConflict(t *testing.T) {
+	dns := &fakeDNS{capture: originalDNS, current: originalDNS}
+	launcher := &fakeLauncher{startErr: errors.New("authorize DNS proxy: user cancelled")}
+	manager, _ := newTestManager(t, dns, launcher)
+
+	err := manager.Start(context.Background())
+	if !errors.Is(err, ErrProxyStartFailed) {
+		t.Fatalf("error = %v, want ErrProxyStartFailed", err)
+	}
+	if errors.Is(err, ErrPortInUse) {
+		t.Fatalf("error = %v, must not be reported as a port conflict", err)
+	}
+}
+
+func TestManager_VerifyFailureSaysWhoOverwritesTheSystemDNS(t *testing.T) {
+	// 读回验证失败不能静默回滚：要说清「系统 DNS 被谁覆盖、接管未生效」。
+	dns := &diagnosingDNS{
+		fakeDNS: &fakeDNS{capture: originalDNS, current: originalDNS},
+		diagnosis: Diagnosis{
+			LoopbackResolvers: []SCUtilResolver{{Nameservers: []string{"127.0.0.1"}, Order: 101200, HasOrder: true}},
+			Port53Owners:      []string{"clash (pid 4242)"},
+			Port53Checked:     true,
+		},
+	}
+	dns.ignoreSet(true)
+	manager, _ := newTestManager(t, dns, &fakeLauncher{})
+
+	err := manager.Start(context.Background())
+	if !errors.Is(err, ErrVerifyFailed) {
+		t.Fatalf("error = %v, want ErrVerifyFailed", err)
+	}
+	if !strings.Contains(err.Error(), "clash") {
+		t.Fatalf("error = %v, want it to name who holds the system DNS / port 53", err)
+	}
+	if manager.Running() {
+		t.Fatal("manager should not be running after a failed verification")
+	}
+}
+
+func TestManager_LoopbackGateSaysWhoHoldsIt(t *testing.T) {
+	dns := &diagnosingDNS{
+		fakeDNS: &fakeDNS{capture: loopbackDNS, current: loopbackDNS},
+		diagnosis: Diagnosis{
+			LoopbackResolvers: []SCUtilResolver{{Nameservers: []string{"127.0.0.1"}, Order: 101200, HasOrder: true}},
+			Port53Owners:      []string{"stash (pid 777)"},
+			Port53Checked:     true,
+		},
+	}
+	manager, _ := newTestManager(t, dns, &fakeLauncher{})
+
+	err := manager.Start(context.Background())
+	if !errors.Is(err, ErrDNSIsLoopback) {
+		t.Fatalf("error = %v, want ErrDNSIsLoopback", err)
+	}
+	if !strings.Contains(err.Error(), "stash") {
+		t.Fatalf("error = %v, want it to name the program holding it", err)
+	}
+}
+
+func TestManager_StaysQuietWhenTheDiagnosisIsUnavailable(t *testing.T) {
+	// 诊断读不到就别说：不能凭空编一个占用者。
+	dns := &diagnosingDNS{
+		fakeDNS: &fakeDNS{capture: loopbackDNS, current: loopbackDNS},
+		err:     errors.New("lsof is not available"),
+	}
+	manager, _ := newTestManager(t, dns, &fakeLauncher{})
+
+	err := manager.Start(context.Background())
+	if !errors.Is(err, ErrDNSIsLoopback) {
+		t.Fatalf("error = %v, want ErrDNSIsLoopback", err)
+	}
+	if strings.Contains(err.Error(), "lsof") {
+		t.Fatalf("error = %v, want no diagnosis noise", err)
+	}
+}
+
+func TestNetworkSetupCaptureIncludingLocalKeepsTheLocalResolver(t *testing.T) {
+	runner := &stubRunner{outputs: map[string][]byte{
+		"route -n get default":               []byte("   interface: en0\n"),
+		"networksetup -listallhardwareports": []byte("Hardware Port: Wi-Fi\nDevice: en0\n"),
+		"networksetup -getdnsservers Wi-Fi":  []byte("127.0.0.1\n"),
+	}}
+	setup := NewNetworkSetupWithRunner(runner)
+
+	// 普通 Capture 拒绝：那是「别接管」的信号。
+	if _, err := setup.Capture(context.Background()); err == nil {
+		t.Fatal("Capture() must refuse a system DNS that only has local resolvers")
+	}
+	// 强制接管要能拿到原样的状态。
+	state, err := setup.CaptureIncludingLocal(context.Background())
+	if err != nil {
+		t.Fatalf("CaptureIncludingLocal(): %v", err)
+	}
+	if !reflect.DeepEqual(state, loopbackDNS) {
+		t.Fatalf("state = %+v, want the loopback state", state)
+	}
+}
+
+func TestNetworkSetupDiagnoseReadsTheHolders(t *testing.T) {
+	runner := &stubRunner{outputs: map[string][]byte{
+		"/usr/sbin/scutil --dns": []byte(`resolver #1
+  search domain[0] : stash
+  nameserver[0] : 127.0.0.1
+  flags    : Supplemental, Request A records
+  order    : 101200
+
+resolver #2
+  nameserver[0] : 192.168.1.1
+  order    : 200000
+`),
+		"/usr/sbin/lsof -nP -i :53": []byte(`COMMAND   PID USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
+clash   4242 alice   25u  IPv4 0x1234567890abcdef      0t0  UDP *:53
+mDNSResponder 123 root  12u  IPv4 0xabcdef1234567890      0t0  UDP *:53
+`),
+	}}
+	setup := NewNetworkSetupWithRunner(runner)
+
+	diagnosis, err := setup.Diagnose(context.Background())
+	if err != nil {
+		t.Fatalf("Diagnose(): %v", err)
+	}
+	if len(diagnosis.LoopbackResolvers) != 1 {
+		t.Fatalf("loopback resolvers = %+v, want the one pointing at 127.0.0.1", diagnosis.LoopbackResolvers)
+	}
+	if !diagnosis.Port53Checked {
+		t.Fatal("the port check must say it really looked")
+	}
+	if !reflect.DeepEqual(diagnosis.Port53Owners, []string{"clash (pid 4242)", "mDNSResponder (pid 123)"}) {
+		t.Fatalf("port 53 owners = %v", diagnosis.Port53Owners)
+	}
+	if text := diagnosis.Describe(); !strings.Contains(text, "clash") || !strings.Contains(text, "127.0.0.1") {
+		t.Fatalf("Describe() = %q, want it to name the holders", text)
+	}
+}
+
+func TestNetworkSetupDiagnoseSurvivesAMissingLsof(t *testing.T) {
+	// lsof 读不到（没装、没权限）时不能当成「没人占」：要说「没查成」。
+	runner := &stubRunner{outputs: map[string][]byte{
+		"/usr/sbin/scutil --dns": []byte("resolver #1\n  nameserver[0] : 127.0.0.1\n"),
+	}}
+	setup := NewNetworkSetupWithRunner(runner)
+
+	diagnosis, err := setup.Diagnose(context.Background())
+	if err != nil {
+		t.Fatalf("Diagnose(): %v", err)
+	}
+	if diagnosis.Port53Checked {
+		t.Fatal("a failed lsof must not claim the port was checked")
+	}
+	if len(diagnosis.LoopbackResolvers) != 1 {
+		t.Fatalf("loopback resolvers = %+v, want the resolver to still be reported", diagnosis.LoopbackResolvers)
+	}
+}

@@ -97,6 +97,8 @@ type DNSWorkbenchModel struct {
 	Verdict dnsstatus.Verdict
 	// statusErr 是最近一次状态采集的错误（保留上一次的判定）。
 	statusErr error
+	// ProblemCanForce 表示当前 Problem 可以用「仍然接管」解决（#157）。
+	ProblemCanForce bool
 	// resolverMisses 是连续几次采集都发现「解析器列表里没有本应用」。
 	//
 	// mDNSResponder 跟上刚写入的系统 DNS 有延迟：头一两次没看到我们不算

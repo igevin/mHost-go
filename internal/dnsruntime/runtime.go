@@ -217,6 +217,19 @@ func (r *Runtime) applyPublicFallback(enabled bool) {
 // 任何一步失败都要把已经起来的部分收回去：接管失败时本地 server 会关掉，
 // 系统 DNS 由 dnslifecycle 负责恢复。
 func (r *Runtime) Start(ctx context.Context) error {
+	return r.start(ctx, false)
+}
+
+// StartForce 与 Start 相同，但跳过「系统 DNS 被外部改过 / 已经指向本机」
+// 两道闸门。
+//
+// 用户在界面上确认「仍然接管」时用它：VPN / TUN 存在时默认路径会被闸门挡
+// 住，而界面从前没有任何出路（#157）。
+func (r *Runtime) StartForce(ctx context.Context) error {
+	return r.start(ctx, true)
+}
+
+func (r *Runtime) start(ctx context.Context, force bool) error {
 	// 用最新的规则集启动：DNS 模式没开的时候用户也可能改过 Profile，
 	// 那次重载不能被丢掉。
 	r.mu.Lock()
@@ -247,7 +260,7 @@ func (r *Runtime) Start(ctx context.Context) error {
 	// 读不到原始 DNS 就不能继续：接管前的状态是恢复系统 DNS 的唯一
 	// 依据，也是上游兜底的来源。静默跳过的话，要么接管了却回不去，
 	// 要么上游凭空消失。
-	if err := r.captureUpstreamFallback(ctx); err != nil {
+	if err := r.captureUpstreamFallback(ctx, force); err != nil {
 		_ = r.Stop(ctx)
 		return fmt.Errorf("read the system DNS before taking it over: %w", err)
 	}
@@ -297,7 +310,11 @@ func (r *Runtime) Start(ctx context.Context) error {
 		r.setUpstreamNote(r.retainedUpstreamNote())
 	}
 
-	if err := r.manager.Start(ctx); err != nil {
+	startManager := r.manager.Start
+	if force {
+		startManager = r.manager.StartForce
+	}
+	if err := startManager(ctx); err != nil {
 		_ = r.Stop(ctx)
 		return err
 	}
@@ -813,12 +830,12 @@ func (r *Runtime) EncryptedDNS(ctx context.Context) (dnslifecycle.EncryptedDNSSt
 //
 // dhcp 表示接管前没有手动 DNS：那种情况下上游要跟着当前网络走，用
 // ipconfig 读 DHCP 下发的地址，而不是用接管前那一版（切网络后就过期了）。
-func (r *Runtime) captureUpstreamFallback(ctx context.Context) error {
+func (r *Runtime) captureUpstreamFallback(ctx context.Context, force bool) error {
 	setter, ok := r.options.UpstreamSource.(dnsupstream.FallbackSource)
 	if !ok {
 		return fmt.Errorf("the DNS upstream source cannot take over the original DNS")
 	}
-	original, err := r.options.SystemDNS.Capture(ctx)
+	original, err := r.captureSystemDNS(ctx, force)
 	if err != nil {
 		return err
 	}
@@ -828,6 +845,19 @@ func (r *Runtime) captureUpstreamFallback(ctx context.Context) error {
 	// 上游），所以要开监视器。手动 DNS 则不跟。
 	r.upstreamFollowsNetwork.Store(dhcp)
 	return nil
+}
+
+// captureSystemDNS 读接管前的系统 DNS。
+//
+// 强制接管时优先用原样读的那一份：系统 DNS 已经是 loopback 时普通 Capture
+// 会直接报错，而用户已经确认「仍然接管」（#157）。
+func (r *Runtime) captureSystemDNS(ctx context.Context, force bool) (dnslifecycle.DNSState, error) {
+	if force {
+		if provider, ok := r.options.SystemDNS.(dnslifecycle.RawCaptureProvider); ok {
+			return provider.CaptureIncludingLocal(ctx)
+		}
+	}
+	return r.options.SystemDNS.Capture(ctx)
 }
 
 // setUpstream 把新的上游接给本地 DNS server。

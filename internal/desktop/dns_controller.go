@@ -18,6 +18,9 @@ import (
 type DNSRuntime interface {
 	// Start 开启 DNS 模式：接管系统 DNS。
 	Start(ctx context.Context) error
+	// StartForce 开启 DNS 模式，跳过「系统 DNS 被外部改过 / 已指向本机」
+	// 两道闸门：用户确认「仍然接管」时用（#157）。
+	StartForce(ctx context.Context) error
 	// Stop 停止 DNS 模式：恢复系统 DNS 并停掉 proxy。
 	Stop(ctx context.Context) error
 	// Shutdown 退出时的清理：恢复系统 DNS。
@@ -159,6 +162,7 @@ func (m *DNSWorkbenchModel) watchRuntimeErrors() {
 					problem.Message = "DNS mode has no upstream DNS server."
 				}
 				m.Problem = problem
+				m.ProblemCanForce = false
 				if m.OnProblem != nil {
 					m.OnProblem(problem)
 				}
@@ -168,11 +172,61 @@ func (m *DNSWorkbenchModel) watchRuntimeErrors() {
 	}()
 }
 
+// startFailure 是一次启动失败的分类结果。
+type startFailure struct {
+	// message 是给用户看的一句话；空串表示不归我们管，交给通用分类。
+	message string
+	// canForce 表示「仍然接管」能不能解决问题。
+	canForce bool
+}
+
+// classifyStartError 把启动失败分成用户能分清的几类。
+//
+// 四道闸门（手动改动 / loopback 被占 / 53 端口被占 / 读回验证失败）需要的
+// 用户动作完全不一样，混在一个错误串里用户只会看到「打不开」（#157）。
+func classifyStartError(err error) startFailure {
+	switch {
+	case errors.Is(err, dnslifecycle.ErrAnotherInstanceRunning):
+		return startFailure{message: "Another mHost is already controlling the system DNS."}
+	case errors.Is(err, dnslifecycle.ErrDNSChangedManually):
+		return startFailure{message: "The system DNS was changed outside mHost.", canForce: true}
+	case errors.Is(err, dnslifecycle.ErrDNSIsLoopback):
+		return startFailure{message: "Another program is already using the system DNS.", canForce: true}
+	case errors.Is(err, dnslifecycle.ErrPortInUse):
+		// 强制接管绕不过端口占用：给「仍然接管」只会让用户再撞一次。
+		return startFailure{message: "Port 53 is already in use, so the DNS proxy could not start."}
+	case errors.Is(err, dnslifecycle.ErrProxyStartFailed):
+		return startFailure{message: "The DNS proxy could not be started."}
+	case errors.Is(err, dnslifecycle.ErrVerifyFailed):
+		// 读回验证失败已经回滚了，但不能说成「打不开」：要说明接管没生效，
+		// 详情里带着是谁在覆盖系统 DNS。
+		return startFailure{
+			message:  "The system DNS could not be pointed at this app, so DNS mode is not in effect.",
+			canForce: true,
+		}
+	default:
+		return startFailure{}
+	}
+}
+
 // StartDNSMode 开启 DNS 模式。
 //
 // 接管系统 DNS 要提权：会弹管理员授权框，可能要等用户输密码，所以放
 // 在 worker 侧做。
 func (m *DNSWorkbenchModel) StartDNSMode() {
+	m.startDNSMode(false)
+}
+
+// StartDNSModeForce 开启 DNS 模式，跳过「系统 DNS 被外部改过 / 已指向本机」
+// 两道闸门。
+//
+// 用户在界面上点「仍然接管」时用它：VPN / TUN 存在时默认路径会被闸门挡住，
+// 而界面从前没有任何出路（#157）。
+func (m *DNSWorkbenchModel) StartDNSModeForce() {
+	m.startDNSMode(true)
+}
+
+func (m *DNSWorkbenchModel) startDNSMode(force bool) {
 	if m.busy() || m.Runtime == nil {
 		return
 	}
@@ -198,7 +252,11 @@ func (m *DNSWorkbenchModel) StartDNSMode() {
 			}
 		}
 		if err == nil {
-			err = m.Runtime.Start(ctx)
+			if force {
+				err = m.Runtime.StartForce(ctx)
+			} else {
+				err = m.Runtime.Start(ctx)
+			}
 		}
 		m.dispatch(func() {
 			if !m.current(id) {
@@ -207,10 +265,23 @@ func (m *DNSWorkbenchModel) StartDNSMode() {
 			m.Phase = DNSPhaseIdle
 			m.finishOperation()
 			if err != nil {
-				m.setError("start_dns", err)
+				failure := classifyStartError(err)
+				if failure.message == "" {
+					m.ProblemCanForce = false
+					m.setError("start_dns", err)
+				} else {
+					m.Problem = &app.UIError{
+						Kind:    app.ErrorInternal,
+						Message: failure.message,
+						Detail:  err.Error(),
+					}
+					m.ProblemCanForce = failure.canForce
+					m.finishOperation()
+				}
 				m.RefreshStatus()
 				return
 			}
+			m.ProblemCanForce = false
 			m.Info = "DNS mode is on."
 			m.RefreshStatus()
 		})
