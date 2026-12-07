@@ -100,9 +100,50 @@ func synthesizeAddressAnswer(query parsedQuery, ip netip.Addr, ttl uint32) ([]by
 	return packet, nil
 }
 
+// syntheticNegativeTTL 是合成否定应答里 SOA 的 TTL 与 MINIMUM（秒）。
+//
+// 刻意做成固定的短值，而不是跟着 ruleTTL 走：ruleTTL 是给正向规则应答的，
+// 用户可以调大；否定应答的 TTL 决定「关掉屏蔽之后客户端还要多久才恢复」，
+// 必须一直很短。
+const syntheticNegativeTTL uint32 = 60
+
+// 合成 SOA 里的名字用 RFC 2606 保留的 .invalid：它们永远不会解析到真实的
+// 主机，客户端也不会拿它们去别处重试。
+var (
+	syntheticSOANameserver = dnsmessage.MustNewName("mhost.invalid.")
+	syntheticSOAMailbox    = dnsmessage.MustNewName("hostmaster.mhost.invalid.")
+)
+
+// negativeSOA 生成否定应答 authority 段里那条 SOA。
+//
+// RFC 2308：客户端的负缓存时长 = min(SOA.TTL, SOA.MINIMUM)。两个都填同一个
+// 短值，负缓存时间才是我们说了算的。
+func negativeSOA(name dnsmessage.Name) dnsmessage.Resource {
+	return dnsmessage.Resource{
+		Header: dnsmessage.ResourceHeader{
+			Name:  name,
+			Type:  dnsmessage.TypeSOA,
+			Class: dnsmessage.ClassINET,
+			TTL:   syntheticNegativeTTL,
+		},
+		Body: &dnsmessage.SOAResource{
+			NS:      syntheticSOANameserver,
+			MBox:    syntheticSOAMailbox,
+			Serial:  1,
+			Refresh: 3600,
+			Retry:   600,
+			Expire:  86400,
+			MinTTL:  syntheticNegativeTTL,
+		},
+	}
+}
+
 // nxdomainResponse 生成 NXDOMAIN 应答。
 //
 // 广告屏蔽的 NXDOMAIN 来源、AAAA 查询命中 IPv4 规则都走这里。
+//
+// authority 段必须带 SOA：没有 SOA 时客户端按自己的默认值缓存 NXDOMAIN，
+// 用户关掉屏蔽之后仍然解析不了，要等缓存过期或手动 flush（真机反馈 #156）。
 func nxdomainResponse(query parsedQuery) ([]byte, error) {
 	message := dnsmessage.Message{
 		Header: dnsmessage.Header{
@@ -113,7 +154,8 @@ func nxdomainResponse(query parsedQuery) ([]byte, error) {
 			RecursionAvailable: true,
 			RCode:              dnsmessage.RCodeNameError,
 		},
-		Questions: []dnsmessage.Question{query.Question},
+		Questions:   []dnsmessage.Question{query.Question},
+		Authorities: []dnsmessage.Resource{negativeSOA(query.Question.Name)},
 	}
 	packet, err := message.Pack()
 	if err != nil {
@@ -129,6 +171,9 @@ func nxdomainResponse(query parsedQuery) ([]byte, error) {
 }
 
 // servfailResponse 生成 SERVFAIL 应答。
+//
+// 不带 SOA：RFC 2308 的负缓存只覆盖 NXDOMAIN 与 NODATA，SERVFAIL 表达的是
+// 「这次查询失败了」，客户端不会按 SOA 缓存它。
 func servfailResponse(query parsedQuery) ([]byte, error) {
 	message := dnsmessage.Message{
 		Header: dnsmessage.Header{
