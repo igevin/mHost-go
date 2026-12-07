@@ -254,3 +254,31 @@ func TestNetworkSetupDiagnoseSurvivesAMissingLsof(t *testing.T) {
 		t.Fatalf("loopback resolvers = %+v, want the resolver to still be reported", diagnosis.LoopbackResolvers)
 	}
 }
+
+func TestNetworkSetupCaptureReportsALoopbackSystemDNSAsATypedError(t *testing.T) {
+	// 运行时第一步就读 Capture（拿上游兜底）：它必须类型化，否则界面认不出
+	// 「系统 DNS 已经被别的程序占着」，给不出「仍然接管」的出路（#157）。
+	runner := &stubRunner{outputs: map[string][]byte{
+		"route -n get default":               []byte("   interface: en0\n"),
+		"networksetup -listallhardwareports": []byte("Hardware Port: Wi-Fi\nDevice: en0\n"),
+		"networksetup -getdnsservers Wi-Fi":  []byte("127.0.0.1\n"),
+	}}
+	setup := NewNetworkSetupWithRunner(runner)
+
+	_, err := setup.Capture(context.Background())
+	if !errors.Is(err, ErrDNSIsLoopback) {
+		t.Fatalf("error = %v, want ErrDNSIsLoopback", err)
+	}
+}
+
+func TestSystemDNSIsLocal(t *testing.T) {
+	if !SystemDNSIsLocal(loopbackDNS) {
+		t.Fatal("a loopback system DNS must be reported as local")
+	}
+	if SystemDNSIsLocal(originalDNS) {
+		t.Fatal("public resolvers must not be reported as local")
+	}
+	if SystemDNSIsLocal(DNSState{Service: "Wi-Fi", Kind: KindDHCPEmpty}) {
+		t.Fatal("an empty system DNS is not local")
+	}
+}

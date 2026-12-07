@@ -50,7 +50,10 @@ func (n *NetworkSetup) Capture(ctx context.Context) (DNSState, error) {
 		filtered = append(filtered, server)
 	}
 	if len(filtered) == 0 {
-		return DNSState{}, fmt.Errorf("system DNS on %q contains only local resolvers; restore it before starting", service)
+		// 类型化：运行时第一步就读它（captureUpstreamFallback），不类型化的话
+		// 界面认不出「系统 DNS 已经被别的程序占着」，也就给不出「仍然接管」
+		// 的出路（#157）。
+		return DNSState{}, fmt.Errorf("%w: system DNS on %q contains only local resolvers; restore it before starting", ErrDNSIsLoopback, service)
 	}
 	return DNSState{Service: service, Kind: KindManual, Servers: filtered}, nil
 }

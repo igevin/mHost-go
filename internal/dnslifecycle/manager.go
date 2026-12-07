@@ -558,7 +558,21 @@ func (m *Manager) capture(ctx context.Context, force bool) (DNSState, error) {
 	return m.dns.Capture(ctx)
 }
 
+// SystemDNSIsLocal 判断系统 DNS 是不是指向本机地址。
+func SystemDNSIsLocal(state DNSState) bool {
+	for _, server := range state.Servers {
+		address, parseErr := netip.ParseAddr(server)
+		if parseErr == nil && (address.IsLoopback() || address.IsUnspecified()) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkLocalSystemDNS 判断系统 DNS 是不是已经指向本机地址。
+//
+// 真实的 NetworkSetup 在 Capture 阶段就会拒绝并报 ErrDNSIsLoopback；这道闸门
+// 兜住的是「Capture 不拒绝、但状态里有本机地址」的实现。
 func checkLocalSystemDNS(state DNSState) error {
 	for _, server := range state.Servers {
 		address, parseErr := netip.ParseAddr(server)

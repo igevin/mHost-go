@@ -854,10 +854,30 @@ func (r *Runtime) captureUpstreamFallback(ctx context.Context, force bool) error
 func (r *Runtime) captureSystemDNS(ctx context.Context, force bool) (dnslifecycle.DNSState, error) {
 	if force {
 		if provider, ok := r.options.SystemDNS.(dnslifecycle.RawCaptureProvider); ok {
-			return provider.CaptureIncludingLocal(ctx)
+			state, err := provider.CaptureIncludingLocal(ctx)
+			if err != nil {
+				return dnslifecycle.DNSState{}, err
+			}
+			return normalizeForcedCapture(state), nil
 		}
 	}
 	return r.options.SystemDNS.Capture(ctx)
+}
+
+// normalizeForcedCapture 把强制接管读到的「全是本机地址」按 DHCP 处理。
+//
+// 系统 DNS 原本就指向 127.0.0.1（clash / stash 的 TUN）时，这份地址不能当
+// 上游（自己问自己），而把 dhcp 置成 false 又会让 DHCP 层不启用 —— 结果是
+// 接管之后一个上游都没有。交给 DHCP 层去拿真正的上游更贴近现场：TUN 之外
+// 的网卡仍然有 DHCP 下发的 DNS。
+//
+// 只影响上游兜底：恢复记录用的仍是接管前原样的状态（由 dnslifecycle 自己
+// 记），停掉时原样还回去。
+func normalizeForcedCapture(state dnslifecycle.DNSState) dnslifecycle.DNSState {
+	if state.Kind == dnslifecycle.KindDHCPEmpty || !dnslifecycle.SystemDNSIsLocal(state) {
+		return state
+	}
+	return dnslifecycle.DNSState{Service: state.Service, Kind: dnslifecycle.KindDHCPEmpty}
 }
 
 // setUpstream 把新的上游接给本地 DNS server。

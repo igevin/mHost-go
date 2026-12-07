@@ -3,6 +3,7 @@ package dnsruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"sync"
 	"testing"
@@ -22,7 +23,11 @@ type localOnlySystemDNS struct {
 }
 
 func (s *localOnlySystemDNS) Capture(context.Context) (dnslifecycle.DNSState, error) {
-	return dnslifecycle.DNSState{}, errors.New(`system DNS on "Wi-Fi" contains only local resolvers; restore it before starting`)
+	// 与真实的 NetworkSetup 一致：类型化的 ErrDNSIsLoopback —— 界面靠它给出
+	// 「仍然接管」的出路（#157）。
+	return dnslifecycle.DNSState{}, fmt.Errorf(
+		"%w: system DNS on %q contains only local resolvers; restore it before starting",
+		dnslifecycle.ErrDNSIsLoopback, "Wi-Fi")
 }
 
 func (s *localOnlySystemDNS) CaptureIncludingLocal(context.Context) (dnslifecycle.DNSState, error) {
@@ -73,9 +78,15 @@ func newLocalOnlyRuntime(t *testing.T) *Runtime {
 
 func TestStartRefusesALoopbackSystemDNS(t *testing.T) {
 	runtime := newLocalOnlyRuntime(t)
-	if err := runtime.Start(context.Background()); err == nil {
+	err := runtime.Start(context.Background())
+	if err == nil {
 		_ = runtime.Stop(context.Background())
 		t.Fatal("a plain Start must still refuse a loopback system DNS")
+	}
+	// 必须一路类型化到界面：运行时第一步读 Capture 就失败，不类型化的话
+	// classifyStartError 认不出来，用户拿不到「仍然接管」。
+	if !errors.Is(err, dnslifecycle.ErrDNSIsLoopback) {
+		t.Fatalf("error = %v, want it to wrap ErrDNSIsLoopback", err)
 	}
 	if runtime.Running() {
 		t.Fatal("the runtime must not be running after a refused start")
@@ -90,5 +101,18 @@ func TestStartForceTakesOverALoopbackSystemDNS(t *testing.T) {
 	t.Cleanup(func() { _ = runtime.Stop(context.Background()) })
 	if !runtime.Running() {
 		t.Fatal("the runtime should be running after a forced start")
+	}
+}
+
+func TestNormalizeForcedCaptureTreatsALocalSystemDNSAsDHCP(t *testing.T) {
+	// 强制接管拿到的全是本机地址时不能当上游（自己问自己），也不能因此把
+	// DHCP 层关掉 —— 那样接管之后一个上游都没有。
+	local := dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"127.0.0.1"}}
+	if got := normalizeForcedCapture(local); got.Kind != dnslifecycle.KindDHCPEmpty || len(got.Servers) != 0 {
+		t.Fatalf("state = %+v, want an empty DHCP state", got)
+	}
+	remote := dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}}
+	if got := normalizeForcedCapture(remote); got.Kind != dnslifecycle.KindManual || len(got.Servers) != 1 {
+		t.Fatalf("state = %+v, want it untouched", got)
 	}
 }
