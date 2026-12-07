@@ -138,3 +138,44 @@ func TestEvaluatePreemptedWhenTheAppIsNotRunning(t *testing.T) {
 		t.Fatalf("state = %q, want %q", verdict.State, StateOff)
 	}
 }
+
+// 上游不可达（#158）：上游地址「还在」不等于「还通」。VPN / TUN 上下线之后
+// 沿用的上游会变成死地址，状态卡不能显示「运行中」。
+
+func TestEvaluateReportsAnUnreachableUpstream(t *testing.T) {
+	snapshot := runningSnapshot(localResolver(200000))
+	snapshot.UpstreamUnreachable = []string{"198.18.0.2"}
+	verdict := Evaluate(snapshot)
+	if verdict.State != StateUpstreamUnreachable {
+		t.Fatalf("state = %q, want %q", verdict.State, StateUpstreamUnreachable)
+	}
+	if !verdict.Warning {
+		t.Fatal("an unreachable upstream must be a warning")
+	}
+	if !strings.Contains(verdict.Detail, "198.18.0.2") {
+		t.Fatalf("detail = %q, want it to name the unreachable upstream", verdict.Detail)
+	}
+	// 影响范围要说清楚：规则里的域名照常解析，profile 之外的解析不了。
+	if !strings.Contains(verdict.Detail, "outside your DNS profiles") {
+		t.Fatalf("detail = %q, want it to explain what stops resolving", verdict.Detail)
+	}
+	if len(verdict.Actions) != 1 || verdict.Actions[0] != ActionStop {
+		t.Fatalf("actions = %v, want [stop]", verdict.Actions)
+	}
+}
+
+func TestEvaluateNoUpstreamWinsOverUnreachable(t *testing.T) {
+	// 一个上游都没有比「有上游但探不通」更彻底：先说没有上游。
+	snapshot := runningSnapshot(localResolver(200000))
+	snapshot.UpstreamServers = nil
+	snapshot.UpstreamUnreachable = []string{"198.18.0.2"}
+	if verdict := Evaluate(snapshot); verdict.State != StateNoUpstream {
+		t.Fatalf("state = %q, want %q", verdict.State, StateNoUpstream)
+	}
+}
+
+func TestEvaluateRunningWhenTheUpstreamIsReachable(t *testing.T) {
+	if verdict := Evaluate(runningSnapshot(localResolver(200000))); verdict.State != StateRunning {
+		t.Fatalf("state = %q, want %q", verdict.State, StateRunning)
+	}
+}

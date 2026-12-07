@@ -102,3 +102,23 @@ func TestEvaluateForgetsTheMissAfterTheResolverShowsUp(t *testing.T) {
 		t.Fatalf("state = %q: one miss after a healthy refresh must not alarm", verdict.State)
 	}
 }
+
+func TestDNSStatusCardReportsAnUnreachableUpstream(t *testing.T) {
+	runtime := newFakeDNSRuntime()
+	runtime.status = dnsruntime.Status{
+		Running:             true,
+		ProxyAlive:          true,
+		SystemServers:       []string{"127.0.0.1"},
+		LocalServers:        []string{"127.0.0.1"},
+		UpstreamServers:     []string{"198.18.0.2"},
+		UpstreamUnreachable: []string{"198.18.0.2"},
+	}
+	harness := newDNSWorkbenchWithRuntime(runtime)
+	harness.model.RefreshStatus()
+	harness.waitFor(func() bool {
+		return harness.model.Verdict.State == dnsstatus.StateUpstreamUnreachable
+	})
+	if !harness.model.Verdict.Warning {
+		t.Fatal("an unreachable upstream must be a warning")
+	}
+}

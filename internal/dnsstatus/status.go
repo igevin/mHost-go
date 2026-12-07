@@ -50,6 +50,13 @@ const (
 	// StateNotRegistered 表示解析器列表里根本没有本应用的地址：接管没进
 	// 系统解析器，规则不生效。
 	StateNotRegistered State = "not_registered"
+	// StateUpstreamUnreachable 表示上游地址还在配置里，但已经答不上话
+	// （连续几次探测都不通）。
+	//
+	// 上游「还在」不等于「还通」：VPN / TUN 上下线之后，沿用的上游会变成
+	// 不可达的死地址，而状态卡还显示一切正常（#158）。规则里的域名照常
+	// 解析，profile 之外的域名全部解析不了 —— 影响范围必须说清楚。
+	StateUpstreamUnreachable State = "upstream_unreachable"
 )
 
 // Resolver 是系统解析器列表里的一项（来自 `scutil --dns`）。
@@ -106,6 +113,11 @@ type Snapshot struct {
 	// 空 = 没能读到（平台不支持、scutil 失败、DNS 模式没开）：这时不对
 	// 「是否被抢先」下任何判断，行为与从前一致 —— 探测失败不能变成报警。
 	Resolvers []Resolver
+	// UpstreamUnreachable 是探测不通的上游服务器。
+	//
+	// 非空 = 这些地址还在配置里、但已经答不上话：profile 之外的域名全部
+	// 解析不了。空 = 没有探测、或者上游正常。
+	UpstreamUnreachable []string
 }
 
 // Verdict 是判定结果：状态、说明与可执行的动作。
@@ -187,6 +199,18 @@ func Evaluate(snapshot Snapshot) Verdict {
 			Title:   "No upstream DNS is available",
 			Detail:  "DNS mode is on, but there is no DNS server to forward the other domains to. The domains in your DNS profiles still resolve; everything else fails to resolve until this is fixed.",
 			Actions: []Action{ActionStop, ActionRestore},
+			Warning: true,
+		}
+	}
+
+	// 上游不可达：一个上游都不剩比「有上游但探不通」更彻底，所以放在它
+	// 后面。
+	if len(snapshot.UpstreamUnreachable) > 0 {
+		return Verdict{
+			State:   StateUpstreamUnreachable,
+			Title:   "The upstream DNS server is unreachable",
+			Detail:  fmt.Sprintf("DNS mode is on, but the upstream DNS server %s no longer answers, so the domains outside your DNS profiles cannot be resolved. The domains in your DNS profiles still resolve. This often happens after a VPN or TUN mode is turned off; it usually clears once the network settles.", DescribeServers(snapshot.UpstreamUnreachable)),
+			Actions: []Action{ActionStop},
 			Warning: true,
 		}
 	}

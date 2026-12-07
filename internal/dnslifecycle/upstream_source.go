@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/igevin/mHost-go/internal/dnsprobe"
 )
 
 // UpstreamTier 说明上游来自哪一层。
@@ -66,6 +68,11 @@ func selectUpstream(candidates []upstreamCandidate) ([]string, UpstreamTier) {
 const (
 	upstreamProbeTimeout = 10 * time.Second
 	upstreamTierTimeout  = 4 * time.Second
+	// upstreamReuseProbeTimeout 是沿用 lastGood 之前的可达性探测预算。
+	//
+	// 单独给一份、不继承分层探测链的总预算：那条链走完时预算可能已经耗尽，
+	// 继承它会让探测必然失败。
+	upstreamReuseProbeTimeout = 5 * time.Second
 )
 
 // publicUpstreamFallback 是公共 DNS 兜底。
@@ -107,10 +114,21 @@ type UpstreamSource struct {
 	lastGood        []string
 	lastGoodTier    UpstreamTier
 	lastGoodService string
+	// prober 探测上游是否还可达；为空表示不做可达性判断。
+	prober dnsprobe.Prober
 	// public 报告用户是否同意用公共 DNS 兜底。
 	public bool
 	// tier 是上一次选中的上游层级，界面要显示它。
 	tier UpstreamTier
+}
+
+// SetProber 装上可达性探测器。
+//
+// 没装时行为与从前完全一致（沿用 lastGood 不做探测）。
+func (s *UpstreamSource) SetProber(prober dnsprobe.Prober) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.prober = prober
 }
 
 // NewUpstreamSource 创建上游来源，使用系统 networksetup。
@@ -124,6 +142,8 @@ func NewUpstreamSourceWithRunner(runner CommandRunner) *UpstreamSource {
 }
 
 // SetFallback 记下接管前的原始 DNS，作为读不到上游时的兜底。
+//
+// 也在这里清掉上一轮的环境签名：新会话必须重新读。
 //
 // dhcp 表示接管前没有手动 DNS（DNS 由 DHCP 下发）：这种时候上游要跟着
 // 当前网络走，用 ipconfig 读 DHCP 下发的地址；手动 DNS 则跟着系统设置走，
@@ -205,8 +225,8 @@ func (s *UpstreamSource) Servers(ctx context.Context) ([]string, error) {
 	if len(fallback) > 0 {
 		candidates = append(candidates, upstreamCandidate{tier: UpstreamTierManual, servers: fallback})
 	}
-	if system, err := s.probeTier(ctx, s.setup.SCUtilServers); err == nil {
-		candidates = append(candidates, upstreamCandidate{tier: UpstreamTierSystem, servers: system})
+	if snapshot, err := s.probeSCUtil(ctx); err == nil {
+		candidates = append(candidates, upstreamCandidate{tier: UpstreamTierSystem, servers: snapshot.Nameservers()})
 	}
 	if dhcp {
 		// 接管前是 DHCP：上游跟着当前网络走，切 Wi-Fi、DHCP 续租都能
@@ -221,6 +241,34 @@ func (s *UpstreamSource) Servers(ctx context.Context) ([]string, error) {
 
 	servers, tier := selectUpstream(candidates)
 
+	// 先在锁外把「能不能沿用 lastGood」定下来：沿用之前要发探测包，不能
+	// 拿着锁等网络。
+	s.mu.Lock()
+	lastGood := append([]string(nil), s.lastGood...)
+	lastGoodService := s.lastGoodService
+	s.mu.Unlock()
+
+	// 各层都读不到、而且还是同一张网：才考虑沿用上一次读到的上游。
+	//
+	// 沿用之前必须先探一次：地址「还在」不等于「还通」。VPN / TUN 上下线
+	// 之后，上一次读到的上游（典型是 clash 的 fake-ip DNS）会变成不可达的
+	// 死地址，而它在配置里仍然是一份完全合法的上游（#158）。死上游不能
+	// 充数：探不通就如实报「没有上游」，下一轮刷新会重新走一遍分层探测
+	// （VPN 关掉之后真正的 DNS 会重新出现）。
+	//
+	// 刻意**不**用解析器列表判断「环境变了」：接管之前 scutil 里是真实
+	// resolver，接管之后只剩我们自己 —— 拿它当对照，接管这个动作本身就
+	// 恒等于「环境变了」，lastGood 会被永远拒绝（#133 回归）。
+	var reused []string
+	if len(servers) == 0 && len(lastGood) > 0 && sameNetwork(service, lastGoodService) {
+		// 探测用**独立**的 context：走到这一步时整条分层探测链的总预算
+		// （upstreamProbeTimeout）很可能已经用完，继承它会让探测必然失败
+		// —— 正好在最需要沿用（命令慢、网络慢）的场景下把 lastGood 判死。
+		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), upstreamReuseProbeTimeout)
+		reused = s.reachable(probeCtx, lastGood)
+		cancel()
+	}
+
 	s.mu.Lock()
 	switch {
 	case len(servers) > 0 && tier != UpstreamTierPublic:
@@ -232,14 +280,14 @@ func (s *UpstreamSource) Servers(ctx context.Context) ([]string, error) {
 		// 公共兜底：只在用户此刻同意时用，绝不记住 —— 关掉开关之后不能
 		// 还把查询送到公共 DNS。
 		s.tier = tier
-	case len(s.lastGood) > 0 && sameNetwork(service, s.lastGoodService):
-		// 各层都读不到、而且还是同一张网：继续用上一次读到的上游。层级报
-		// last_known —— 界面要说的是「这是之前读到的」，不是某一层。
-		servers = append([]string(nil), s.lastGood...)
+	case len(reused) > 0:
+		// 层级报 last_known —— 界面要说的是「这是之前读到的」，不是某一层。
+		servers = reused
 		s.tier = UpstreamTierLastKnown
 	default:
-		// 一次都没读到过，或者已经换了网络：如实报「没有上游」。解析器会
-		// 保留手里那份，运行时在状态里说明「没能重新读到」。
+		// 一次都没读到过、换了网络 / 环境、或者沿用的上游已经死了：如实报
+		// 「没有上游」。解析器会保留手里那份，运行时在状态里说明「没能重新
+		// 读到」。
 		s.tier = ""
 	}
 	s.mu.Unlock()
@@ -248,6 +296,33 @@ func (s *UpstreamSource) Servers(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("no upstream DNS server could be found")
 	}
 	return servers, nil
+}
+
+// probeSCUtil 读一次 `scutil --dns`，带单层超时。
+func (s *UpstreamSource) probeSCUtil(ctx context.Context) (SCUtilSnapshot, error) {
+	tierCtx, cancel := tierContext(ctx)
+	defer cancel()
+	return s.setup.SCUtilSnapshot(tierCtx)
+}
+
+// reachable 挑出还答得上话的上游。
+//
+// 没装探测器时原样返回：探测是可选能力（平台差异、测试替身），拿不到就
+// 按改动前的行为处理，不能因此把上游清空。
+func (s *UpstreamSource) reachable(ctx context.Context, servers []string) []string {
+	s.mu.Lock()
+	prober := s.prober
+	s.mu.Unlock()
+	if prober == nil {
+		return append([]string(nil), servers...)
+	}
+	kept := make([]string, 0, len(servers))
+	for _, server := range servers {
+		if err := prober.Probe(ctx, server); err == nil {
+			kept = append(kept, server)
+		}
+	}
+	return kept
 }
 
 // activeService 读当前活动网络服务名；读不到返回空串（未知）。

@@ -44,16 +44,17 @@ const dnsStatusTimeout = 5 * time.Second
 // snapshotFrom 把运行时状态转成状态判定的输入。
 func snapshotFrom(status dnsruntime.Status) dnsstatus.Snapshot {
 	return dnsstatus.Snapshot{
-		Running:         status.Running,
-		ProxyAlive:      status.ProxyAlive,
-		SystemServers:   status.SystemServers,
-		LocalServers:    status.LocalServers,
-		Encrypted:       status.Encrypted.Enabled,
-		PendingRecovery: status.PendingRecovery,
-		ManualRecovery:  status.ManualRecovery,
-		UpstreamServers: status.UpstreamServers,
-		UpstreamTier:    status.UpstreamTier,
-		Resolvers:       resolversFrom(status.Resolvers),
+		Running:             status.Running,
+		ProxyAlive:          status.ProxyAlive,
+		SystemServers:       status.SystemServers,
+		LocalServers:        status.LocalServers,
+		Encrypted:           status.Encrypted.Enabled,
+		PendingRecovery:     status.PendingRecovery,
+		ManualRecovery:      status.ManualRecovery,
+		UpstreamServers:     status.UpstreamServers,
+		UpstreamTier:        status.UpstreamTier,
+		Resolvers:           resolversFrom(status.Resolvers),
+		UpstreamUnreachable: status.UpstreamUnreachable,
 	}
 }
 

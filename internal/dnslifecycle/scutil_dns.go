@@ -61,16 +61,53 @@ type ResolverListProvider interface {
 // SCUtilResolvers 读系统解析器列表：每个 resolver 的 nameserver、order 与
 // 限定域。
 func (n *NetworkSetup) SCUtilResolvers(ctx context.Context) ([]SCUtilResolver, error) {
+	snapshot, err := n.SCUtilSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return snapshot.Resolvers, nil
+}
+
+// SCUtilSnapshot 读一次 `scutil --dns`：解析器列表与整段输出。
+//
+// 上游发现要的是「地址」，状态卡要的是「顺序」：两者共用这一次命令，省得
+// 每 5 秒跑两遍 scutil。
+type SCUtilSnapshot struct {
+	// Output 是 `scutil --dns` 的整段输出。
+	Output string
+	// Resolvers 是按块解析出来的解析器列表。
+	Resolvers []SCUtilResolver
+}
+
+// Nameservers 汇总可当上游的地址：去重、剔掉本机地址。
+//
+// 表头（`resolver #N`）一个都对不上时退回整段扫描 nameserver 行：上游发现
+// 不能依赖表头格式，格式一变就静默变空、状态卡直接报「没有上游」。
+func (s SCUtilSnapshot) Nameservers() []string {
+	if len(s.Resolvers) == 0 {
+		servers := make([]string, 0, 4)
+		seen := map[string]bool{}
+		for _, match := range scutilNameserverPattern.FindAllStringSubmatch(s.Output, -1) {
+			servers = appendUsableServer(servers, seen, match[1])
+		}
+		return servers
+	}
+	return nameserversFromResolvers(s.Resolvers)
+}
+
+// SCUtilSnapshot 读一次 `scutil --dns`。
+func (n *NetworkSetup) SCUtilSnapshot(ctx context.Context) (SCUtilSnapshot, error) {
 	if n.runner == nil {
-		return nil, fmt.Errorf("scutil is only supported on macOS")
+		return SCUtilSnapshot{}, fmt.Errorf("scutil is only supported on macOS")
 	}
 	ctx, cancel := n.withTimeout(ctx)
 	defer cancel()
 	output, err := n.runner.Run(ctx, "/usr/sbin/scutil", "--dns")
 	if err != nil {
-		return nil, fmt.Errorf("read the DNS configuration: %w", err)
+		return SCUtilSnapshot{}, fmt.Errorf("read the DNS configuration: %w", err)
 	}
-	return parseSCUtilResolvers(string(output)), nil
+	text := string(output)
+	return SCUtilSnapshot{Output: text, Resolvers: parseSCUtilResolvers(text)}, nil
 }
 
 // parseSCUtilResolvers 把 `scutil --dns` 的输出拆成 resolver 块。
@@ -130,19 +167,15 @@ func (n *NetworkSetup) SCUtilServers(ctx context.Context) ([]string, error) {
 //
 // 本机地址（127.0.0.1、::1）要剔掉：接管之后系统 DNS 指向我们自己，
 // 把它当上游就是自己问自己。
-//
-// 表头（`resolver #N`）一个都对不上时退回整段扫描 nameserver 行：上游发现
-// 不能依赖表头格式，格式一变就静默变空、状态卡直接报「没有上游」。
 func parseSCUtilNameservers(output string) []string {
+	return SCUtilSnapshot{Output: output, Resolvers: parseSCUtilResolvers(output)}.Nameservers()
+}
+
+// nameserversFromResolvers 把解析器列表里的地址汇总成上游候选：去重、剔掉
+// 本机地址。
+func nameserversFromResolvers(resolvers []SCUtilResolver) []string {
 	servers := make([]string, 0, 4)
 	seen := map[string]bool{}
-	resolvers := parseSCUtilResolvers(output)
-	if len(resolvers) == 0 {
-		for _, match := range scutilNameserverPattern.FindAllStringSubmatch(output, -1) {
-			servers = appendUsableServer(servers, seen, match[1])
-		}
-		return servers
-	}
 	for _, resolver := range resolvers {
 		for _, server := range resolver.Nameservers {
 			servers = appendUsableServer(servers, seen, server)
