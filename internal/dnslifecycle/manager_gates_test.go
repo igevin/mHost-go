@@ -379,3 +379,29 @@ func TestDiagnoseErrorCanIgnoreOurOwnLoopbackResolver(t *testing.T) {
 		t.Fatalf("error = %v, want the port signal to survive", err)
 	}
 }
+
+func TestParseLsofOwnersIgnoresWarningLines(t *testing.T) {
+	// lsof 的告警走 stderr，而命令跑的是 CombinedOutput：把它当成占用者会
+	// 得到「port 53 is held by lsof: (pid WARNING:)」，还会让界面撤掉
+	// 「仍然接管」入口。
+	output := `lsof: WARNING: can't stat() /Volumes/foo: Permission denied
+COMMAND   PID USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
+clash   4242 alice   25u  IPv4 0x1234567890abcdef      0t0  UDP *:53
+`
+	owners := parseLsofOwners(output)
+	if !reflect.DeepEqual(owners, []string{"clash (pid 4242)"}) {
+		t.Fatalf("owners = %v, want only the real process", owners)
+	}
+	diagnosis := Diagnosis{Port53Owners: owners, Port53Checked: true}
+	if !diagnosis.Port53Held() {
+		t.Fatal("a real blocker must still count")
+	}
+
+	onlyWarnings := Diagnosis{
+		Port53Owners:  parseLsofOwners("lsof: WARNING: can't stat() /Volumes/foo: Permission denied\n"),
+		Port53Checked: true,
+	}
+	if onlyWarnings.Port53Held() {
+		t.Fatal("warnings alone must not count as a blocker")
+	}
+}

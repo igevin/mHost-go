@@ -177,6 +177,11 @@ func resolverPointsAtLocal(resolver SCUtilResolver) bool {
 }
 
 // parseLsofOwners 从 `lsof -nP -i :53` 的输出里取出「进程 (pid N)」。
+//
+// 只认第二列是纯数字 PID 的行：命令跑的是 CombinedOutput，stderr 也进来了，
+// 而 lsof 的告警行长这样 —— `lsof: WARNING: can't stat() ...: Permission
+// denied`。把它当成占用者会得到「port 53 is held by lsof: (pid WARNING:)」，
+// 更糟的是 Port53Held() 因此为真，界面会撤掉「仍然接管」入口。
 func parseLsofOwners(output string) []string {
 	owners := make([]string, 0, 2)
 	seen := map[string]bool{}
@@ -188,6 +193,9 @@ func parseLsofOwners(output string) []string {
 		if strings.EqualFold(fields[0], "COMMAND") {
 			continue
 		}
+		if !isPID(fields[1]) {
+			continue
+		}
 		owner := fmt.Sprintf("%s (pid %s)", fields[0], fields[1])
 		if seen[owner] {
 			continue
@@ -196,4 +204,17 @@ func parseLsofOwners(output string) []string {
 		owners = append(owners, owner)
 	}
 	return owners
+}
+
+// isPID 判断一个字段是不是纯数字的 PID。
+func isPID(field string) bool {
+	if field == "" {
+		return false
+	}
+	for _, digit := range field {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	return true
 }
