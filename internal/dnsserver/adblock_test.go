@@ -13,9 +13,12 @@ import (
 	"github.com/igevin/mHost-go/internal/dnsrule"
 )
 
-// 广告屏蔽接进查询路径：顺序是**广告 → 本地规则 → 缓存 → 上游**。
+// 广告屏蔽接进查询路径：顺序是**本地规则 → 广告 → 缓存 → 上游**。
 //
-// 与源项目的唯一有意差别：源项目「先查缓存、再判广告」，所以一个在开启
+// 本地规则优先于广告（#155）：本地规则是用户逐条手写的明确意图，广告屏蔽
+// 是批量过滤，不能盖住明确意图。
+//
+// 与源项目的另一处有意差别：源项目「先查缓存、再判广告」，所以一个在开启
 // 屏蔽之前被缓存的域名，在 TTL 内仍会返回旧答案 —— 用户看到的是「我明明
 // 开了屏蔽，广告还在」。本项目先判广告：内存里的后缀匹配很便宜，换来
 // 「开了就立刻生效」。
@@ -258,25 +261,69 @@ func TestAdBlockDisabled(t *testing.T) {
 	}
 }
 
-// TestAdBlockTakesPrecedenceOverLocalRules 广告屏蔽优先于本地 DNS 规则。
-func TestAdBlockTakesPrecedenceOverLocalRules(t *testing.T) {
-	upstream := answerUpstream("203.0.113.10", 300)
-	rules := rulesWith(t, "v1", rule(t, "r1", dnsrule.KindExact, "ads.example.com", "10.0.0.1"))
-	engine := NewEngine(EngineOptions{Upstream: upstream, Rules: rules})
-	engine.SetAdBlock(newAdBlockEngine(adblock.Rules{ZeroAddress: []string{"ads.example.com"}}))
+// TestLocalRulesTakePrecedenceOverAdBlock 本地 DNS 规则优先于广告屏蔽。
+//
+// 本地规则是用户**逐条手写的明确意图**，广告屏蔽是批量过滤：批量过滤盖住
+// 明确意图时用户无从察觉（#155）。一条本地规则相当于「带地址的白名单」——
+// 广告屏蔽对这个域名不再生效，这是显式的语义选择。
+func TestLocalRulesTakePrecedenceOverAdBlock(t *testing.T) {
+	tests := []struct {
+		name     string
+		local    dnsrule.Rule
+		blocked  adblock.Rules
+		question string
+		want     string
+	}{
+		{
+			name:     "exact local rule vs ad block rule for the same name",
+			local:    rule(t, "r1", dnsrule.KindExact, "ads.example.com", "10.0.0.1"),
+			blocked:  adblock.Rules{ZeroAddress: []string{"ads.example.com"}},
+			question: "ads.example.com.",
+			want:     "10.0.0.1",
+		},
+		{
+			// 真机现场：来源里有 dns.com，用户手写 127.0.0.1 test3.dns.com。
+			// 广告屏蔽按后缀匹配，会把这条手写规则盖成 NXDOMAIN。
+			name:     "exact local rule vs suffix ad block rule",
+			local:    rule(t, "r1", dnsrule.KindExact, "test3.dns.com", "127.0.0.1"),
+			blocked:  adblock.Rules{NXDomain: []string{"dns.com"}},
+			question: "test3.dns.com.",
+			want:     "127.0.0.1",
+		},
+		{
+			name:     "suffix local rule vs ad block rule",
+			local:    rule(t, "r1", dnsrule.KindSuffix, "example.com", "10.0.0.2"),
+			blocked:  adblock.Rules{ZeroAddress: []string{"ads.example.com"}},
+			question: "ads.example.com.",
+			want:     "10.0.0.2",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			upstream := answerUpstream("203.0.113.10", 300)
+			engine := NewEngine(EngineOptions{Upstream: upstream, Rules: rulesWith(t, "v1", test.local)})
+			engine.SetAdBlock(newAdBlockEngine(test.blocked))
 
-	query := queryPacket(t, 1, "ads.example.com.", dnsmessage.TypeA, false)
-	response, err := engine.Resolve(context.Background(), query)
-	if err != nil {
-		t.Fatalf("resolve: %v", err)
-	}
-	message := parseAnswer(t, response)
-	if len(message.Answers) != 1 {
-		t.Fatalf("answers = %d", len(message.Answers))
-	}
-	body, ok := message.Answers[0].Body.(*dnsmessage.AResource)
-	if !ok || netip.AddrFrom4(body.A) != netip.MustParseAddr("0.0.0.0") {
-		t.Fatalf("answer = %+v, want the ad block answer (0.0.0.0), not the local rule", message.Answers[0])
+			query := queryPacket(t, 1, test.question, dnsmessage.TypeA, false)
+			response, err := engine.Resolve(context.Background(), query)
+			if err != nil {
+				t.Fatalf("resolve: %v", err)
+			}
+			message := parseAnswer(t, response)
+			if message.Header.RCode != dnsmessage.RCodeSuccess {
+				t.Fatalf("rcode = %v, want the local rule to answer", message.Header.RCode)
+			}
+			if len(message.Answers) != 1 {
+				t.Fatalf("answers = %d, want the local rule answer", len(message.Answers))
+			}
+			body, ok := message.Answers[0].Body.(*dnsmessage.AResource)
+			if !ok || netip.AddrFrom4(body.A) != netip.MustParseAddr(test.want) {
+				t.Fatalf("answer = %+v, want the local rule answer (%s), not the ad block answer", message.Answers[0], test.want)
+			}
+			if upstream.callCount() != 0 {
+				t.Fatal("a locally answered domain must not reach the upstream")
+			}
+		})
 	}
 }
 

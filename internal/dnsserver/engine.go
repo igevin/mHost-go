@@ -153,16 +153,20 @@ func (e *Engine) Resolve(ctx context.Context, query []byte) ([]byte, error) {
 		return nil, fmt.Errorf("not a DNS query")
 	}
 
-	// 广告屏蔽排在最前面 —— 也在缓存之前：开了就立刻生效（见 adblock.go）。
-	if answer, ok, err := e.answerFromAdBlock(parsed); ok {
+	// 本地规则排在最前面：它是用户逐条手写的明确意图，广告屏蔽是批量
+	// 过滤 —— 批量过滤不能盖住明确意图（#155）。一条本地规则相当于
+	// 「带地址的白名单」，广告屏蔽对这个域名不再生效。
+	//
+	// 规则也优先于缓存：规则随时可能被改，缓存里的旧应答不能压在规则上面。
+	if answer, ok, err := e.answerFromRules(parsed); ok {
 		if err != nil {
 			return nil, err
 		}
 		return answer, nil
 	}
 
-	// 规则优先于缓存：规则随时可能被改，缓存里的旧应答不能压在规则上面。
-	if answer, ok, err := e.answerFromRules(parsed); ok {
+	// 广告屏蔽排在缓存之前：开了就立刻生效（见 adblock.go）。
+	if answer, ok, err := e.answerFromAdBlock(parsed); ok {
 		if err != nil {
 			return nil, err
 		}
