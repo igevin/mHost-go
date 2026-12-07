@@ -10,6 +10,7 @@ import (
 	"github.com/igevin/mHost-go/internal/adblock"
 	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/dnslifecycle"
+	"github.com/igevin/mHost-go/internal/dnsprobe"
 	"github.com/igevin/mHost-go/internal/dnsreload"
 	"github.com/igevin/mHost-go/internal/dnsrule"
 	"github.com/igevin/mHost-go/internal/dnsruntime"
@@ -39,6 +40,10 @@ func dnsRuntime(dataDir string, adBlockEngine *adblock.Engine) (*dnsruntime.Runt
 	systemDNS := dnslifecycle.NewNetworkSetup()
 	launcher := dnslifecycle.NewOSProxyLauncher(proxyPath, runtimeDir)
 	upstream := dnslifecycle.NewUpstreamSource()
+	// 可达性探测器：上游地址「还在」不等于「还通」。沿用上一次读到的上游
+	// 之前先探一次，运行时也周期性地探当前上游（#158）。
+	prober := dnsprobe.NewUDPProber(dnsprobe.Options{})
+	upstream.SetProber(prober)
 
 	source := dnsreload.NewSource(filepath.Join(dataDir, storage.DirProfiles, string(storage.ModeDNS)))
 	// 目录先建出来：用户第一次建 DNS Profile 时不用等第一次写入失败。
@@ -79,7 +84,8 @@ func dnsRuntime(dataDir string, adBlockEngine *adblock.Engine) (*dnsruntime.Runt
 		SettingsPath: dnsruntime.SettingsPath(runtimeDir),
 		// 广告屏蔽的引擎由 adblocksvc 长期持有：规则与开关变化在引擎内部
 		// 原子换入，运行中的本地 DNS server 立刻生效。
-		AdBlock: adBlockEngine,
+		AdBlock:        adBlockEngine,
+		UpstreamProber: prober,
 	})
 	if err != nil {
 		return nil, nil, nil, err

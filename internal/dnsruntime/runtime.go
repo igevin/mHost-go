@@ -22,6 +22,7 @@ import (
 
 	"github.com/igevin/mHost-go/internal/adblock"
 	"github.com/igevin/mHost-go/internal/dnslifecycle"
+	"github.com/igevin/mHost-go/internal/dnsprobe"
 	"github.com/igevin/mHost-go/internal/dnsrule"
 	"github.com/igevin/mHost-go/internal/dnsserver"
 	"github.com/igevin/mHost-go/internal/dnsupstream"
@@ -35,6 +36,12 @@ const defaultServerListen = "127.0.0.1:1053"
 
 // defaultUpstreamInterval 是上游刷新间隔。
 const defaultUpstreamInterval = 5 * time.Second
+
+// upstreamUnreachableThreshold 是连续几次探测全失败才报「上游不可达」。
+//
+// 一次失败可能是瞬时抖动（丢一个 UDP 包、切网络的那一下）。#133 的教训
+// 是「上游还在用时不误报警」：探不通也得连着几次都这样才说。
+const upstreamUnreachableThreshold = 2
 
 // EncryptedDNSDetector 探测系统自带加密 DNS。
 type EncryptedDNSDetector interface {
@@ -72,6 +79,11 @@ type Options struct {
 	// 是原子快照，所以这一层只需要把同一个实例交给本地 DNS server，运行
 	// 中不需要再通知它。
 	AdBlock *adblock.Engine
+	// UpstreamProber 探测上游是否还可达，可为空（不做可达性判断）。
+	//
+	// 上游地址「还在」不等于「还通」：VPN / TUN 上下线之后，上一次读到的
+	// 上游会变成不可达的死地址，而状态卡还显示一切正常（#158）。
+	UpstreamProber dnsprobe.Prober
 	// ManagerOptions 透传给 dnslifecycle.Manager 的选项。
 	//
 	// 主要是实例标识与进程探测这类平台差异，测试里用来构造“另一个实例
@@ -110,6 +122,13 @@ type Runtime struct {
 	// 但完全不说也不行 —— 手里那份可能已经随网络切换失效，用户只看到
 	// 「解析不了」却没有任何原因。
 	upstreamNote atomic.Value
+	// probeMu 保护上游可达性探测的状态。
+	probeMu sync.Mutex
+	// probeFailures 是连续几次探测都「所有上游都不应答」。
+	probeFailures int
+	// upstreamUnreachable 是已经确认不可达的上游（连续
+	// upstreamUnreachableThreshold 次探测全失败）。
+	upstreamUnreachable []string
 	// settingsPath 是设置文件路径（为空表示不落盘）。
 	settingsPath string
 	// settingsErr 是设置读不出来时的原因（设置文件坏了）。
@@ -377,6 +396,8 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	r.stopUpstreamWatcher()
 	// 上游的说明属于这一轮会话：关掉之后不该还挂着一行警告。
 	r.setUpstreamNote("")
+	// 「上游不可达」同理：DNS 模式都关了，不能还报着上一轮的死上游。
+	r.setUpstreamUnreachable(nil, 0)
 	managerErr := r.manager.Stop(ctx)
 	// 恢复失败（尤其是 ErrManualRecoveryRequired）时要记住：那种情况下
 	// 系统 DNS 可能还指着 127.0.0.1，界面必须把它显示出来。
@@ -417,6 +438,16 @@ func (r *Runtime) ServerAddr() string {
 
 // RefreshUpstream 重新读取系统 DNS 并刷新上游。
 func (r *Runtime) RefreshUpstream(ctx context.Context) error {
+	err := r.refreshUpstream(ctx)
+	// 每次刷新都顺便探一下当前上游：地址「还在」不等于「还通」（#158）。
+	// 探不通不会影响本次刷新的返回值 —— 刷新失败但上游可达时不报警
+	// （#133），刷新成功但上游已死则由状态卡说。
+	r.probeUpstream(ctx)
+	return err
+}
+
+// refreshUpstream 重新读取系统 DNS 并刷新上游。
+func (r *Runtime) refreshUpstream(ctx context.Context) error {
 	if err := r.resolver.Refresh(ctx); err != nil {
 		// 刷新失败时保留旧上游（还能用）。**手里还有上游就不记成错误**：
 		// 接管之后系统 DNS 指向我们自己、DHCP 选项也可能读不到，探测失败
@@ -440,6 +471,56 @@ func (r *Runtime) RefreshUpstream(ctx context.Context) error {
 	r.refreshUpstreamTier()
 	r.setUpstreamNote("")
 	return nil
+}
+
+// probeUpstream 探测当前上游是否还答得上话，并更新状态里的「上游不可达」。
+//
+// 只要还有一个上游应答就算可达：引擎按顺序试各上游，一个活着就够。全部
+// 不应答才计数，连续 upstreamUnreachableThreshold 次才报 —— 一次失败可能
+// 只是丢了个 UDP 包。
+func (r *Runtime) probeUpstream(ctx context.Context) {
+	prober := r.options.UpstreamProber
+	if prober == nil {
+		return
+	}
+	servers := r.UpstreamServers()
+	if !r.Running() || len(servers) == 0 {
+		r.setUpstreamUnreachable(nil, 0)
+		return
+	}
+	reachable := false
+	for _, server := range servers {
+		if err := prober.Probe(ctx, server); err == nil {
+			reachable = true
+			break
+		}
+	}
+	if reachable {
+		r.setUpstreamUnreachable(nil, 0)
+		return
+	}
+	r.probeMu.Lock()
+	r.probeFailures++
+	failures := r.probeFailures
+	r.probeMu.Unlock()
+	if failures >= upstreamUnreachableThreshold {
+		r.setUpstreamUnreachable(servers, failures)
+	}
+}
+
+// setUpstreamUnreachable 记录（或清掉）不可达的上游与连续失败次数。
+func (r *Runtime) setUpstreamUnreachable(servers []string, failures int) {
+	r.probeMu.Lock()
+	defer r.probeMu.Unlock()
+	r.probeFailures = failures
+	r.upstreamUnreachable = append([]string(nil), servers...)
+}
+
+// unreachableUpstream 读出当前确认不可达的上游。
+func (r *Runtime) unreachableUpstream() []string {
+	r.probeMu.Lock()
+	defer r.probeMu.Unlock()
+	return append([]string(nil), r.upstreamUnreachable...)
 }
 
 // retainedUpstreamNote 说明「上游没能重新读到」这件事。
@@ -550,6 +631,12 @@ type Status struct {
 	// UpstreamNote 是上游的补充说明：没能重新读到、沿用之前那份时用它
 	// 解释原因。空串表示没有需要说明的。
 	UpstreamNote string
+	// UpstreamUnreachable 是探测不通的上游服务器（连续几次都探不通才
+	// 报）。
+	//
+	// 非空 = 这些地址还在配置里、但已经答不上话：规则里的域名照常解析，
+	// profile 之外的域名全部解析不了。状态卡不能说「运行中」（#158）。
+	UpstreamUnreachable []string
 	// Resolvers 是系统解析器列表（`scutil --dns`）：每个 resolver 的
 	// nameserver、order 与限定域。
 	//
@@ -677,6 +764,7 @@ func (r *Runtime) Status(ctx context.Context) (Status, error) {
 	if note, ok := r.upstreamNote.Load().(string); ok {
 		status.UpstreamNote = note
 	}
+	status.UpstreamUnreachable = r.unreachableUpstream()
 	return status, nil
 }
 
