@@ -149,7 +149,16 @@ func (m *DNSWorkbenchModel) Title() string {
 // SetDispatch, SetOnSafeToQuit and SetProblem wire the model into App.
 func (m *DNSWorkbenchModel) SetDispatch(fn func(func()))     { m.Dispatch = fn }
 func (m *DNSWorkbenchModel) SetOnSafeToQuit(fn func())       {}
-func (m *DNSWorkbenchModel) SetProblem(problem *app.UIError) { m.Problem = problem }
+func (m *DNSWorkbenchModel) SetProblem(problem *app.UIError) { m.setProblem(problem) }
+
+// setProblem 换掉当前问题。
+//
+// 「仍然接管」的入口只属于「开启 DNS 模式」这一条路径：换问题就必须清掉，
+// 否则它会出现在一个与接管无关的错误上，点下去会直接强制接管系统 DNS。
+func (m *DNSWorkbenchModel) setProblem(problem *app.UIError) {
+	m.Problem = problem
+	m.ProblemCanForce = false
+}
 
 // Load 读取 DNS Profile 列表。
 func (m *DNSWorkbenchModel) Load() {
@@ -871,7 +880,7 @@ func (m *DNSWorkbenchModel) dispatchError(id uint64, operation string, err error
 }
 
 func (m *DNSWorkbenchModel) setError(operation string, err error) {
-	m.Problem = classifyUIError(operation, err)
+	m.setProblem(classifyUIError(operation, err))
 	m.Phase = DNSPhaseIdle
 	m.finishOperation()
 }

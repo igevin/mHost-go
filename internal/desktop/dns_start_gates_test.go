@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/dnslifecycle"
 )
 
@@ -46,10 +47,12 @@ func TestStartFailuresAreDistinguishable(t *testing.T) {
 			canForce: false,
 		},
 		{
+			// 强制接管不绕过写回验证：被别的程序持续覆盖时再点一次只会得到
+			// 同样的失败，所以不给入口。
 			name:     "read-back verification failed",
 			err:      fmt.Errorf("start: %w", dnslifecycle.ErrVerifyFailed),
 			message:  "The system DNS could not be pointed at this app, so DNS mode is not in effect.",
-			canForce: true,
+			canForce: false,
 		},
 		{
 			name:     "another instance is already in control",
@@ -132,3 +135,24 @@ func TestSuccessfulStartClearsTheForceOffer(t *testing.T) {
 }
 
 var _ DNSRuntime = (*fakeDNSRuntime)(nil)
+
+func TestAnotherFailureClearsTheTakeOverAnywayOffer(t *testing.T) {
+	// 「仍然接管」只属于开启 DNS 模式这一条路径：换成别的问题之后不能还挂着
+	// 那个按钮 —— 点下去会直接强制接管系统 DNS。
+	model := NewDNSWorkbenchModel(nil)
+	model.ProblemCanForce = true
+
+	model.setError("save_profile", errors.New("boom"))
+	if model.Problem == nil {
+		t.Fatal("the problem should have been set")
+	}
+	if model.ProblemCanForce {
+		t.Fatal("setError must clear the take-over-anyway offer")
+	}
+
+	model.ProblemCanForce = true
+	model.SetProblem(&app.UIError{Kind: app.ErrorInternal, Message: "something else"})
+	if model.ProblemCanForce {
+		t.Fatal("SetProblem must clear the take-over-anyway offer")
+	}
+}

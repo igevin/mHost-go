@@ -200,9 +200,12 @@ func classifyStartError(err error) startFailure {
 	case errors.Is(err, dnslifecycle.ErrVerifyFailed):
 		// 读回验证失败已经回滚了，但不能说成「打不开」：要说明接管没生效，
 		// 详情里带着是谁在覆盖系统 DNS。
+		//
+		// 不给「仍然接管」：强制接管只跳过「被外部改过 / 已指向本机」两道
+		// 闸门，写入 + 读回验证与普通路径完全一样 —— 被别的程序持续覆盖时
+		// 再点一次只会得到同样的失败，用户拿不到新信息。
 		return startFailure{
-			message:  "The system DNS could not be pointed at this app, so DNS mode is not in effect.",
-			canForce: true,
+			message: "The system DNS could not be pointed at this app, so DNS mode is not in effect.",
 		}
 	default:
 		return startFailure{}
@@ -232,10 +235,10 @@ func (m *DNSWorkbenchModel) startDNSMode(force bool) {
 	}
 	if m.recovering.Load() {
 		// 启动恢复还在跑：这时开启会话会被恢复流程撤掉接管。
-		m.Problem = &app.UIError{
+		m.setProblem(&app.UIError{
 			Kind:    app.ErrorInternal,
 			Message: "Still restoring the system DNS from the last session; try again in a moment.",
-		}
+		})
 		return
 	}
 	id, ctx := m.beginOperation()
@@ -270,11 +273,11 @@ func (m *DNSWorkbenchModel) startDNSMode(force bool) {
 					m.ProblemCanForce = false
 					m.setError("start_dns", err)
 				} else {
-					m.Problem = &app.UIError{
+					m.setProblem(&app.UIError{
 						Kind:    app.ErrorInternal,
 						Message: failure.message,
 						Detail:  err.Error(),
-					}
+					})
 					m.ProblemCanForce = failure.canForce
 					m.finishOperation()
 				}
