@@ -76,6 +76,15 @@ func resolversFrom(resolvers []dnslifecycle.SCUtilResolver) []dnsstatus.Resolver
 	return converted
 }
 
+// resolverListSettleRefreshes 是报「解析器列表里没有本应用」之前需要连续
+// 看到的次数。
+//
+// networksetup 写进去到 mDNSResponder 生效之间有延迟：刚开启 DNS 模式的头
+// 一两次采集可能「配置写成功但列表里还没有我们」。立刻报警会让状态卡闪一次
+// 误报，还建议用户把 DNS 模式关掉重开。状态每 3 秒刷新一次，等两次也就几
+// 秒。
+const resolverListSettleRefreshes = 2
+
 // RefreshStatus 采集运行时状态并更新判定。
 //
 // 采集在 worker 侧做（要跑系统命令），结果回到界面线程。状态是给人
@@ -100,9 +109,29 @@ func (m *DNSWorkbenchModel) RefreshStatus() {
 			m.statusErr = nil
 			m.Status = status
 			m.publicFallback = publicFallback
-			m.Verdict = dnsstatus.Evaluate(snapshotFrom(status))
+			m.Verdict = m.evaluate(status)
 		})
 	}()
+}
+
+// evaluate 判定状态卡要显示什么。
+//
+// 唯一比 dnsstatus.Evaluate 多做的事：「解析器列表里没有本应用」要连续看到
+// resolverListSettleRefreshes 次才报；第一次先按「不知道」处理（去掉解析器
+// 列表重新判定），因为 mDNSResponder 可能还没跟上刚写入的系统 DNS。
+func (m *DNSWorkbenchModel) evaluate(status dnsruntime.Status) dnsstatus.Verdict {
+	snapshot := snapshotFrom(status)
+	verdict := dnsstatus.Evaluate(snapshot)
+	if verdict.State != dnsstatus.StateNotRegistered {
+		m.resolverMisses = 0
+		return verdict
+	}
+	m.resolverMisses++
+	if m.resolverMisses >= resolverListSettleRefreshes {
+		return verdict
+	}
+	snapshot.Resolvers = nil
+	return dnsstatus.Evaluate(snapshot)
 }
 
 // watchRuntimeErrors 盯着运行期的错误：proxy 猝死之类的事必须让用户

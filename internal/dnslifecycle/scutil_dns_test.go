@@ -132,3 +132,16 @@ func TestSCUtilResolversReadsTheResolverList(t *testing.T) {
 		t.Fatalf("first resolver = %+v, want order 101200", resolvers[0])
 	}
 }
+
+func TestParseSCUtilNameserversFallsBackWhenTheHeadersDoNotMatch(t *testing.T) {
+	// 上游发现不能依赖 resolver 表头的格式：表头一旦对不上，整份上游列表
+	// 会静默变空，状态卡直接报「没有上游」。对不上时退回整段扫描 nameserver
+	// 行（改动前的做法）。
+	servers := parseSCUtilNameservers(`DNS configuration
+  nameserver[0] : 9.9.9.9
+  nameserver[1] : 127.0.0.1
+`)
+	if !reflect.DeepEqual(servers, []string{"9.9.9.9"}) {
+		t.Fatalf("servers = %v, want [9.9.9.9]", servers)
+	}
+}

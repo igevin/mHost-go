@@ -130,26 +130,43 @@ func (n *NetworkSetup) SCUtilServers(ctx context.Context) ([]string, error) {
 //
 // 本机地址（127.0.0.1、::1）要剔掉：接管之后系统 DNS 指向我们自己，
 // 把它当上游就是自己问自己。
+//
+// 表头（`resolver #N`）一个都对不上时退回整段扫描 nameserver 行：上游发现
+// 不能依赖表头格式，格式一变就静默变空、状态卡直接报「没有上游」。
 func parseSCUtilNameservers(output string) []string {
 	servers := make([]string, 0, 4)
 	seen := map[string]bool{}
-	for _, resolver := range parseSCUtilResolvers(output) {
+	resolvers := parseSCUtilResolvers(output)
+	if len(resolvers) == 0 {
+		for _, match := range scutilNameserverPattern.FindAllStringSubmatch(output, -1) {
+			servers = appendUsableServer(servers, seen, match[1])
+		}
+		return servers
+	}
+	for _, resolver := range resolvers {
 		for _, server := range resolver.Nameservers {
-			address, err := netip.ParseAddr(server)
-			if err != nil {
-				continue
-			}
-			if address.IsLoopback() || address.IsUnspecified() {
-				continue
-			}
-			if seen[server] {
-				continue
-			}
-			seen[server] = true
-			servers = append(servers, server)
+			servers = appendUsableServer(servers, seen, server)
 		}
 	}
 	return servers
+}
+
+// appendUsableServer 把一个地址加进上游候选：非法地址、本机地址与重复的
+// 都不要。
+func appendUsableServer(servers []string, seen map[string]bool, candidate string) []string {
+	address, err := netip.ParseAddr(candidate)
+	if err != nil {
+		return servers
+	}
+	if address.IsLoopback() || address.IsUnspecified() {
+		return servers
+	}
+	text := address.String()
+	if seen[text] {
+		return servers
+	}
+	seen[text] = true
+	return append(servers, text)
 }
 
 // dhcpDevices 列出要试 DHCP 选项的设备。

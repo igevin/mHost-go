@@ -46,3 +46,59 @@ func TestDNSStatusCardStaysRunningWithoutAResolverList(t *testing.T) {
 	harness.model.RefreshStatus()
 	harness.waitFor(func() bool { return harness.model.Verdict.State == dnsstatus.StateRunning })
 }
+
+// 去抖直接测 evaluate（同步、确定性）：RefreshStatus 每次都起一个 goroutine，
+// 中途改运行时状态既会竞态，也不能保证几次采集按顺序落地。
+
+func notRegisteredStatus() dnsruntime.Status {
+	return dnsruntime.Status{
+		Running:         true,
+		ProxyAlive:      true,
+		SystemServers:   []string{"127.0.0.1"},
+		LocalServers:    []string{"127.0.0.1"},
+		UpstreamServers: []string{"9.9.9.9"},
+		Resolvers: []dnslifecycle.SCUtilResolver{
+			{Nameservers: []string{"192.168.1.1"}, Order: 200000, HasOrder: true},
+		},
+	}
+}
+
+func registeredStatus() dnsruntime.Status {
+	status := notRegisteredStatus()
+	status.Resolvers = []dnslifecycle.SCUtilResolver{
+		{Nameservers: []string{"127.0.0.1"}, Order: 200000, HasOrder: true},
+	}
+	return status
+}
+
+func TestEvaluateWaitsBeforeReportingTheAppIsNotRegistered(t *testing.T) {
+	// networksetup 写进去到 mDNSResponder 生效之间有延迟：刚开启 DNS 模式的
+	// 头一两次采集可能「配置写成功但解析器列表里还没有我们」。这时不能立刻
+	// 报警（还会建议用户关掉重开），要连着两次都这样才说。
+	model := NewDNSWorkbenchModel(nil)
+
+	if verdict := model.evaluate(notRegisteredStatus()); verdict.State == dnsstatus.StateNotRegistered {
+		t.Fatalf("state = %q on the first refresh: mDNSResponder may not have caught up yet", verdict.State)
+	}
+	verdict := model.evaluate(notRegisteredStatus())
+	if verdict.State != dnsstatus.StateNotRegistered {
+		t.Fatalf("state = %q, want %q once the miss is confirmed", verdict.State, dnsstatus.StateNotRegistered)
+	}
+	if !verdict.Warning {
+		t.Fatal("a confirmed miss must be a warning")
+	}
+}
+
+func TestEvaluateForgetsTheMissAfterTheResolverShowsUp(t *testing.T) {
+	// 解析器列表里出现本应用之后，之前的「没看到」要清零：不能把一次瞬时
+	// 抖动攒成下一次的误报。
+	model := NewDNSWorkbenchModel(nil)
+	model.evaluate(notRegisteredStatus())
+
+	if verdict := model.evaluate(registeredStatus()); verdict.State != dnsstatus.StateRunning {
+		t.Fatalf("state = %q, want %q", verdict.State, dnsstatus.StateRunning)
+	}
+	if verdict := model.evaluate(notRegisteredStatus()); verdict.State == dnsstatus.StateNotRegistered {
+		t.Fatalf("state = %q: one miss after a healthy refresh must not alarm", verdict.State)
+	}
+}

@@ -251,11 +251,19 @@ func findLocalResolver(resolvers []Resolver, local []string) (Resolver, bool) {
 
 // preemptingResolver 找出优先级高于本应用的解析器；没有就返回 nil。
 //
+// 口径按 macOS 的解析器选择语义：带 `domain :` 的解析器只负责那个域，其它
+// 名字在**无限定域**的解析器里按 order 小的先问。
+//
 // 不算抢先的：
 //   - 指向本应用地址的解析器（另一个 loopback resolver 不是「别的 DNS」，
 //     那是 loopback 被占用，属于启动闸门的事，#157）；
 //   - 带 `domain :` 的解析器：它只负责那个域，不会抢走其它名字；
 //   - 没报 order 的解析器：无法比较优先级。
+//
+// 已知局限：`scutil --dns` 不说某个无限定域的 resolver 属于哪个网络服务，
+// 也没法从输出里判断它是不是当前默认路由上的那个。已停用服务留下的
+// 无限定域 resolver 理论上会造成误报；真机上没遇到过，遇到了再把判定收
+// 窄到活动服务（#154 真机验收会看这一条）。
 func preemptingResolver(resolvers []Resolver, local []string, ourOrder int) *Resolver {
 	var winner *Resolver
 	for index := range resolvers {
