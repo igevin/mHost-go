@@ -4,10 +4,15 @@
 # 职责边界：gofmt / go vet / go test / go test -race 这些检查由 ci.yml 负责
 # （ubuntu runner，更快更便宜，每个 PR 和 master push 都跑）。本文件只保留
 # 必须在 macOS 上做的打包、签名与包内校验，避免 macOS 分钟被重复的检查步骤吃掉。
+#
+# 为什么不在 PR 上跑：macOS runner 是排队最紧的资源，一个打包 job 排队常常比
+# 真正构建的时间还长（实测排了 11 分钟都没拿到 runner），而 PR 上拿到的产物
+# 没人用——发版只看 master 上的包与 tag 上的 Release。PR 上的编译问题由 ci.yml
+# 的 darwin/arm64 交叉编译 + vet 兜住，打包本身的校验留在 master 上做。
+# 代价：打包被改坏时，PR 阶段看不出来，要等合进 master 才暴露。
 name: Alpha packaging
 
 on:
-  pull_request:
   push:
     branches:
       - master
@@ -16,9 +21,17 @@ on:
 permissions:
   contents: read
 
+# master 上连续合并多个 PR 时，只保留最后一次的打包：前面几次的结果马上就是
+# 过期的，白白占着 macOS 分钟。手动触发按事件名分开，不去取消 push 触发的。
+concurrency:
+  group: alpha-packaging-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   darwin-arm64:
     runs-on: macos-latest
+    # 卡住的 job 不该一直占着 macOS runner：超时后自动失败，等价于「这次没验成」。
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -63,7 +76,7 @@ jobs:
           built_tag=$(sed -n 's/^tag=//p' build/darwin-arm64/build-metadata.txt | head -n 1)
           # 演练用的 tag 优先用构建时记下来的那个：真发版发的就是它，
           # publish 里「构建的 tag 要跟要发布的 tag 对得上」的校验才过得去。
-          # PR 上的构建没有 tag，退回应用版本号。
+          # 分支上的构建没有 tag（master 也没有），退回应用版本号。
           tag="$built_tag"
           [ -n "$tag" ] || tag="v${version}"
           # 两个都读不到就别演练了：空 tag 也能通过脚本的校验，演练会
