@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/igevin/mHost-go/internal/dnslifecycle"
 	"github.com/igevin/mHost-go/internal/dnsprobe"
@@ -143,4 +144,41 @@ func TestStatusDoesNotProbeWithoutAProber(t *testing.T) {
 	if got := unreachableServers(t, runtime); len(got) != 0 {
 		t.Fatalf("unreachable = %v, want none without a prober", got)
 	}
+}
+
+func TestLivenessIsProbedForManualDNSWithoutTheUpstreamWatcher(t *testing.T) {
+	// 接管前是手动 DNS：上游是用户的意图，session 内不替他改，所以上游监视
+	// 器不刷新。但仍然要探它还通不通 —— 否则状态卡永远不会说「上游不可达」
+	// （#158 的真机现场正是手动/沿用场景）。
+	prober := &stubProber{reachable: map[string]bool{}}
+	system := &stubSystemDNS{
+		capture: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"198.18.0.2"}},
+		current: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"198.18.0.2"}},
+	}
+	runtime, err := New(Options{
+		Store:            dnslifecycle.NewFileStore(t.TempDir()),
+		SystemDNS:        system,
+		Launcher:         &stubLauncher{},
+		UpstreamSource:   &stubUpstreamSource{servers: []string{"198.18.0.2"}},
+		LocalAddresses:   func() ([]netip.Addr, error) { return nil, nil },
+		ServerListen:     "127.0.0.1:0",
+		UpstreamProber:   prober,
+		UpstreamInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Stop(context.Background()) })
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := unreachableServers(t, runtime); len(got) > 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("a manual-DNS session never reported the unreachable upstream")
 }

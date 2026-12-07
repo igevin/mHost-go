@@ -109,12 +109,6 @@ type UpstreamSource struct {
 	lastGood        []string
 	lastGoodTier    UpstreamTier
 	lastGoodService string
-	// lastGoodEnvironment 是读到 lastGood 时的解析器环境签名。
-	//
-	// 只看网络服务名不够：VPN / TUN 上下线不会改服务名（还是 Wi-Fi），
-	// 但解析器列表会变。拿上一套环境的上游继续用，界面显示一切正常，
-	// 查询却全部超时（#158）。
-	lastGoodEnvironment environment
 	// prober 探测上游是否还可达；为空表示不做可达性判断。
 	prober dnsprobe.Prober
 	// public 报告用户是否同意用公共 DNS 兜底。
@@ -161,7 +155,6 @@ func (s *UpstreamSource) SetFallback(servers []string, dhcp bool) {
 	s.lastGood = nil
 	s.lastGoodTier = ""
 	s.lastGoodService = ""
-	s.lastGoodEnvironment = environment{}
 }
 
 // SetPublicFallback 决定要不要用公共 DNS 兜底。
@@ -227,16 +220,8 @@ func (s *UpstreamSource) Servers(ctx context.Context) ([]string, error) {
 	if len(fallback) > 0 {
 		candidates = append(candidates, upstreamCandidate{tier: UpstreamTierManual, servers: fallback})
 	}
-	// 解析器列表只读一次：system 层要从里面取 nameserver，沿用 lastGood
-	// 时还要拿它判断「还是不是同一套环境」（VPN / TUN 上下线不会改网络
-	// 服务名，只看服务名会把上一套环境的上游无限期沿用，#158）。
-	currentEnvironment := environment{}
-	if resolvers, err := s.probeResolvers(ctx); err == nil {
-		candidates = append(candidates, upstreamCandidate{
-			tier:    UpstreamTierSystem,
-			servers: nameserversFromResolvers(resolvers),
-		})
-		currentEnvironment = environmentOf(resolvers)
+	if snapshot, err := s.probeSCUtil(ctx); err == nil {
+		candidates = append(candidates, upstreamCandidate{tier: UpstreamTierSystem, servers: snapshot.Nameservers()})
 	}
 	if dhcp {
 		// 接管前是 DHCP：上游跟着当前网络走，切 Wi-Fi、DHCP 续租都能
@@ -256,21 +241,21 @@ func (s *UpstreamSource) Servers(ctx context.Context) ([]string, error) {
 	s.mu.Lock()
 	lastGood := append([]string(nil), s.lastGood...)
 	lastGoodService := s.lastGoodService
-	lastGoodEnvironment := s.lastGoodEnvironment
 	s.mu.Unlock()
 
-	// 各层都读不到、而且还是同一张网、同一套环境：才考虑沿用上一次读到的
-	// 上游。
+	// 各层都读不到、而且还是同一张网：才考虑沿用上一次读到的上游。
 	//
 	// 沿用之前必须先探一次：地址「还在」不等于「还通」。VPN / TUN 上下线
 	// 之后，上一次读到的上游（典型是 clash 的 fake-ip DNS）会变成不可达的
 	// 死地址，而它在配置里仍然是一份完全合法的上游（#158）。死上游不能
 	// 充数：探不通就如实报「没有上游」，下一轮刷新会重新走一遍分层探测
 	// （VPN 关掉之后真正的 DNS 会重新出现）。
+	//
+	// 刻意**不**用解析器列表判断「环境变了」：接管之前 scutil 里是真实
+	// resolver，接管之后只剩我们自己 —— 拿它当对照，接管这个动作本身就
+	// 恒等于「环境变了」，lastGood 会被永远拒绝（#133 回归）。
 	var reused []string
-	if len(servers) == 0 && len(lastGood) > 0 &&
-		sameNetwork(service, lastGoodService) &&
-		sameEnvironment(currentEnvironment, lastGoodEnvironment) {
+	if len(servers) == 0 && len(lastGood) > 0 && sameNetwork(service, lastGoodService) {
 		reused = s.reachable(ctx, lastGood)
 	}
 
@@ -280,7 +265,6 @@ func (s *UpstreamSource) Servers(ctx context.Context) ([]string, error) {
 		s.lastGood = append([]string(nil), servers...)
 		s.lastGoodTier = tier
 		s.lastGoodService = service
-		s.lastGoodEnvironment = currentEnvironment
 		s.tier = tier
 	case len(servers) > 0:
 		// 公共兜底：只在用户此刻同意时用，绝不记住 —— 关掉开关之后不能
@@ -304,11 +288,11 @@ func (s *UpstreamSource) Servers(ctx context.Context) ([]string, error) {
 	return servers, nil
 }
 
-// probeResolvers 读系统解析器列表，带单层超时。
-func (s *UpstreamSource) probeResolvers(ctx context.Context) ([]SCUtilResolver, error) {
+// probeSCUtil 读一次 `scutil --dns`，带单层超时。
+func (s *UpstreamSource) probeSCUtil(ctx context.Context) (SCUtilSnapshot, error) {
 	tierCtx, cancel := tierContext(ctx)
 	defer cancel()
-	return s.setup.SCUtilResolvers(tierCtx)
+	return s.setup.SCUtilSnapshot(tierCtx)
 }
 
 // reachable 挑出还答得上话的上游。

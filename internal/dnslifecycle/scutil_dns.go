@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -62,16 +61,53 @@ type ResolverListProvider interface {
 // SCUtilResolvers 读系统解析器列表：每个 resolver 的 nameserver、order 与
 // 限定域。
 func (n *NetworkSetup) SCUtilResolvers(ctx context.Context) ([]SCUtilResolver, error) {
+	snapshot, err := n.SCUtilSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return snapshot.Resolvers, nil
+}
+
+// SCUtilSnapshot 读一次 `scutil --dns`：解析器列表与整段输出。
+//
+// 上游发现要的是「地址」，状态卡要的是「顺序」：两者共用这一次命令，省得
+// 每 5 秒跑两遍 scutil。
+type SCUtilSnapshot struct {
+	// Output 是 `scutil --dns` 的整段输出。
+	Output string
+	// Resolvers 是按块解析出来的解析器列表。
+	Resolvers []SCUtilResolver
+}
+
+// Nameservers 汇总可当上游的地址：去重、剔掉本机地址。
+//
+// 表头（`resolver #N`）一个都对不上时退回整段扫描 nameserver 行：上游发现
+// 不能依赖表头格式，格式一变就静默变空、状态卡直接报「没有上游」。
+func (s SCUtilSnapshot) Nameservers() []string {
+	if len(s.Resolvers) == 0 {
+		servers := make([]string, 0, 4)
+		seen := map[string]bool{}
+		for _, match := range scutilNameserverPattern.FindAllStringSubmatch(s.Output, -1) {
+			servers = appendUsableServer(servers, seen, match[1])
+		}
+		return servers
+	}
+	return nameserversFromResolvers(s.Resolvers)
+}
+
+// SCUtilSnapshot 读一次 `scutil --dns`。
+func (n *NetworkSetup) SCUtilSnapshot(ctx context.Context) (SCUtilSnapshot, error) {
 	if n.runner == nil {
-		return nil, fmt.Errorf("scutil is only supported on macOS")
+		return SCUtilSnapshot{}, fmt.Errorf("scutil is only supported on macOS")
 	}
 	ctx, cancel := n.withTimeout(ctx)
 	defer cancel()
 	output, err := n.runner.Run(ctx, "/usr/sbin/scutil", "--dns")
 	if err != nil {
-		return nil, fmt.Errorf("read the DNS configuration: %w", err)
+		return SCUtilSnapshot{}, fmt.Errorf("read the DNS configuration: %w", err)
 	}
-	return parseSCUtilResolvers(string(output)), nil
+	text := string(output)
+	return SCUtilSnapshot{Output: text, Resolvers: parseSCUtilResolvers(text)}, nil
 }
 
 // parseSCUtilResolvers 把 `scutil --dns` 的输出拆成 resolver 块。
@@ -131,20 +167,8 @@ func (n *NetworkSetup) SCUtilServers(ctx context.Context) ([]string, error) {
 //
 // 本机地址（127.0.0.1、::1）要剔掉：接管之后系统 DNS 指向我们自己，
 // 把它当上游就是自己问自己。
-//
-// 表头（`resolver #N`）一个都对不上时退回整段扫描 nameserver 行：上游发现
-// 不能依赖表头格式，格式一变就静默变空、状态卡直接报「没有上游」。
 func parseSCUtilNameservers(output string) []string {
-	resolvers := parseSCUtilResolvers(output)
-	if len(resolvers) == 0 {
-		servers := make([]string, 0, 4)
-		seen := map[string]bool{}
-		for _, match := range scutilNameserverPattern.FindAllStringSubmatch(output, -1) {
-			servers = appendUsableServer(servers, seen, match[1])
-		}
-		return servers
-	}
-	return nameserversFromResolvers(resolvers)
+	return SCUtilSnapshot{Output: output, Resolvers: parseSCUtilResolvers(output)}.Nameservers()
 }
 
 // nameserversFromResolvers 把解析器列表里的地址汇总成上游候选：去重、剔掉
@@ -158,59 +182,6 @@ func nameserversFromResolvers(resolvers []SCUtilResolver) []string {
 		}
 	}
 	return servers
-}
-
-// environment 是「解析器环境」的签名：用来判断两次读上游之间是不是同一套
-// 环境。
-//
-// 只认**无限定域、非本机**的解析器地址：
-//   - 带 `domain :` 的解析器只负责那个域，出现或消失不影响全局解析；
-//   - 接管之后多出来的 loopback 解析器是我们自己 —— 不能因此判成「环境
-//     变了」而拒绝沿用上一次读到的上游（那会让 #133 回归）。
-//
-// VPN / TUN 上下线正是靠这个签名发现的：网络服务名不变（还是 Wi-Fi），
-// 但解析器列表变了。
-type environment struct {
-	// known 表示真的读到了解析器列表。读不到时不能判成「换了环境」。
-	known bool
-	// signature 是排序后的无限定域、非本机 nameserver。
-	signature string
-}
-
-// environmentOf 计算解析器列表的环境签名。
-func environmentOf(resolvers []SCUtilResolver) environment {
-	addresses := make([]string, 0, len(resolvers))
-	seen := map[string]bool{}
-	for _, resolver := range resolvers {
-		if resolver.Domain != "" {
-			continue
-		}
-		for _, server := range resolver.Nameservers {
-			address, err := netip.ParseAddr(server)
-			if err != nil || address.IsLoopback() || address.IsUnspecified() {
-				continue
-			}
-			text := address.String()
-			if seen[text] {
-				continue
-			}
-			seen[text] = true
-			addresses = append(addresses, text)
-		}
-	}
-	slices.Sort(addresses)
-	return environment{known: true, signature: strings.Join(addresses, ",")}
-}
-
-// sameEnvironment 判断两次读上游之间是不是同一套环境。
-//
-// 有一边未知就无法证明换了环境：按「没换」处理，否则读不到解析器列表
-// （平台不支持、scutil 失败）时会把正常会话误报成没有上游。
-func sameEnvironment(current, recorded environment) bool {
-	if !current.known || !recorded.known {
-		return true
-	}
-	return current.signature == recorded.signature
 }
 
 // appendUsableServer 把一个地址加进上游候选：非法地址、本机地址与重复的

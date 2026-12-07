@@ -33,7 +33,7 @@ Phase 4 由 #68（DNS 内核）→ #69（提权 proxy 与系统 DNS 生命周期
 - **DNS 内核**（`internal/dnsserver` / `dnsrule` / `dnscache`）：规则优先应答，其余转发上游；应答缓存按规则版本作废，命中时按剩余 TTL 回写。
 - **提权 proxy 与系统 DNS 生命周期**（`internal/dnslifecycle` / `dnsproxy`）：接管前记下原始 DNS，写回后读回验证；提权 proxy 以 root 运行，主人进程消失时自己把系统 DNS 恢复回去（恢复不需要再弹授权框）。
 - **上游分层**（`internal/dnslifecycle`）：`networksetup` → 接管前快照 → `scutil --dns` → DHCP（遍历所有接口）→ 公共 DNS 兜底（默认关闭，用户显式勾选）。状态卡显示当前上游与来源。
-- **上游可达性**（`internal/dnsprobe`）：沿用上一次读到的上游之前先探一次（地址「还在」不等于「还通」），探不通就不再沿用、重新走分层探测；运行时也周期性地探当前上游，连续几次都不应答就在状态卡上明确报「上游不可达」并说明影响范围（规则里的域名照常解析，profile 之外的解析不了）。「还是不是同一套环境」除了比对网络服务名，还比对解析器列表 —— VPN / TUN 上下线不改服务名，只改解析器。
+- **上游可达性**（`internal/dnsprobe`）：沿用上一次读到的上游之前先探一次（地址「还在」不等于「还通」），探不通就不再沿用、重新走分层探测；运行时也周期性地探当前上游（手动 DNS 场景不刷新上游，但照样探测），连续几次都不应答就在状态卡上明确报「上游不可达」并说明影响范围（规则里的域名照常解析，profile 之外的解析不了）。
 - **DNS Profile UI**（`internal/dnsprofile` / `internal/desktop`）：域名写法三档（精确 `example.com`、后缀 `.example.com`、通配 `*.example.com`），启停立即热加载并刷新系统 DNS 缓存。
 - **安全边界**：没有上游、也没有规则时**不接管**系统 DNS；有规则时接管但明确显示「没有上游」。规则变化后刷新系统缓存时会先确认接管还在，不在了就写回去。
 - **接管是否真的生效**（`internal/dnsstatus`）：状态卡不只看「网络服务上的 DNS 列表」，还会读 `scutil --dns` 的 resolver 列表与 `order` —— 被更高优先级的 resolver（典型是 VPN / TUN 注册的 supplemental resolver）抢先时不再显示「运行中」，而是说明是谁抢先、怎么解决；解析器列表里没有本应用时同样说明。读不到列表时不做判断，行为与从前一致。

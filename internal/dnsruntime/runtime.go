@@ -304,23 +304,40 @@ func (r *Runtime) Start(ctx context.Context) error {
 // 上游要跟着当前网络走时（接管前是 DHCP），切 Wi-Fi、DHCP 续租都会换
 // 上游：不刷新就一直是旧地址，查询要么超时要么打到别人的服务器。
 //
-// 手动 DNS 是用户的意图，session 内不替他改 —— 那就不监视。
+// 手动 DNS 是用户的意图，session 内不替他改 —— 那就不**刷新**。但仍然要
+// 探它还通不通（#158）：只刷新不探测的话，手动 DNS 场景下状态卡永远不会
+// 说出「上游不可达」。
 //
 // 监视器用独立的 context：开启 DNS 模式的操作 context 会被界面收走
 // （finishOperation 会 cancel 它），用它监视器会立刻死掉。
 func (r *Runtime) startUpstreamWatcher() {
-	if !r.upstreamFollowsNetwork.Load() {
-		return
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r.mu.Lock()
 	r.watchCancel = cancel
 	r.mu.Unlock()
 	go func() {
-		if err := r.WatchUpstream(ctx); err != nil {
-			r.manager.ReportError(fmt.Errorf("watch the DNS upstream: %w", err))
+		if r.upstreamFollowsNetwork.Load() {
+			if err := r.WatchUpstream(ctx); err != nil {
+				r.manager.ReportError(fmt.Errorf("watch the DNS upstream: %w", err))
+			}
+			return
 		}
+		r.watchUpstreamLiveness(ctx)
 	}()
+}
+
+// watchUpstreamLiveness 定期探测当前上游是否还答得上话（不刷新上游）。
+func (r *Runtime) watchUpstreamLiveness(ctx context.Context) {
+	ticker := time.NewTicker(r.options.UpstreamInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		r.probeUpstream(ctx)
+	}
 }
 
 // stopUpstreamWatcher 停掉上游监视器。

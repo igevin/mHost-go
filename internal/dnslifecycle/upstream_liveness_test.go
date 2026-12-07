@@ -141,21 +141,21 @@ func TestUpstreamSourceProbesBeforeReusingTheLastKnownUpstream(t *testing.T) {
 	}
 }
 
-func TestUpstreamSourceRefusesTheLastKnownUpstreamWhenTheResolversChanged(t *testing.T) {
-	// 同一张网（还是 Wi-Fi），但解析器列表变了：VPN / TUN 上下线就是这种
-	// 现场。上一套环境里读到的上游不能继续用。
+func TestUpstreamSourceReusesTheLastKnownUpstreamAfterTakingOverTheSystemDNS(t *testing.T) {
+	// 真机路径：接管**之前** scutil 里是真实 resolver，接管**之后**只剩我们
+	// 自己（127.0.0.1）。这不能算「环境变了」—— 拿解析器列表当对照的话，
+	// 接管这个动作本身就会让 lastGood 永远被拒绝，#133 回归。
 	runner := &switchingRunner{
 		before: map[string][]byte{
 			"route -n get default":               []byte("   interface: en0\n"),
 			"networksetup -listallhardwareports": []byte("Hardware Port: Wi-Fi\nDevice: en0\n"),
-			"networksetup -getdnsservers Wi-Fi":  []byte("198.18.0.2\n"),
+			"networksetup -getdnsservers Wi-Fi":  []byte("192.168.1.1\n"),
 			"/usr/sbin/scutil --dns": []byte(`resolver #1
-  nameserver[0] : 198.18.0.2
-  order    : 101200
+  nameserver[0] : 192.168.1.1
+  order    : 200000
 `),
 		},
 		after: map[string][]byte{
-			// TUN 关掉了：解析器列表里只剩我们自己，DHCP 也读不到。
 			"route -n get default":                                []byte("   interface: en0\n"),
 			"networksetup -listallhardwareports":                  []byte("Hardware Port: Wi-Fi\nDevice: en0\n"),
 			"networksetup -getdnsservers Wi-Fi":                   []byte("127.0.0.1\n"),
@@ -164,57 +164,51 @@ func TestUpstreamSourceRefusesTheLastKnownUpstreamWhenTheResolversChanged(t *tes
 		},
 	}
 	source := NewUpstreamSourceWithRunner(runner)
-	// 上游其实还「答得上话」（探测不出问题），但环境已经换了。
-	source.SetProber(&stubProber{reachable: map[string]bool{"198.18.0.2": true}})
+	source.SetProber(&stubProber{reachable: map[string]bool{"192.168.1.1": true}})
 
 	if _, err := source.Servers(context.Background()); err != nil {
 		t.Fatalf("first Servers(): %v", err)
 	}
 	runner.takeover = true
-	if _, err := source.Servers(context.Background()); err == nil {
-		t.Fatal("an upstream read in another environment must not be reused")
+	servers, err := source.Servers(context.Background())
+	if err != nil {
+		t.Fatalf("Servers() after the takeover: %v", err)
+	}
+	if !reflect.DeepEqual(servers, []string{"192.168.1.1"}) {
+		t.Fatalf("servers = %v, want the last known upstream to be reused", servers)
+	}
+	if source.Tier() != UpstreamTierLastKnown {
+		t.Fatalf("tier = %q, want last_known", source.Tier())
 	}
 }
 
-func TestResolverSignatureIgnoresScopedAndLocalResolvers(t *testing.T) {
-	// 环境签名只认「无限定域、非本机」的解析器地址：
-	//   - 带 `domain :` 的解析器只负责那个域，出现或消失不算换了环境；
-	//   - 接管之后多出来的那个 loopback 解析器是我们自己，不能因此判成
-	//     「环境变了」而拒绝沿用上一次读到的上游（#133 会回归）。
-	before := []SCUtilResolver{
-		{Nameservers: []string{"192.168.1.1"}, Order: 200000, HasOrder: true},
-	}
-	after := []SCUtilResolver{
-		{Nameservers: []string{"10.0.0.53"}, Order: 100000, HasOrder: true, Domain: "corp.example"},
-		{Nameservers: []string{"192.168.1.1"}, Order: 200000, HasOrder: true},
-		{Nameservers: []string{"127.0.0.1"}, Order: 200001, HasOrder: true},
-	}
-	if environmentOf(before) != environmentOf(after) {
-		t.Fatalf("environment changed: %+v vs %+v", environmentOf(before), environmentOf(after))
+func TestSCUtilSnapshotFallsBackWhenTheHeadersDoNotMatch(t *testing.T) {
+	// 上游发现不能依赖 resolver 表头的格式：表头一个都对不上时要退回整段
+	// 扫描 nameserver 行，否则上游列表会静默变空、状态卡直接报「没有上游」。
+	snapshot := SCUtilSnapshot{Output: `DNS configuration
+  nameserver[0] : 9.9.9.9
+  nameserver[1] : 127.0.0.1
+`}
+	if !reflect.DeepEqual(snapshot.Nameservers(), []string{"9.9.9.9"}) {
+		t.Fatalf("nameservers = %v, want [9.9.9.9]", snapshot.Nameservers())
 	}
 }
 
-func TestResolverSignatureNoticesAVanishedResolver(t *testing.T) {
-	// TUN 关掉：clash 的 fake-ip 解析器消失了 —— 这就是「换了环境」。
-	before := []SCUtilResolver{
-		{Nameservers: []string{"198.18.0.2"}, Order: 101200, HasOrder: true},
-	}
-	after := []SCUtilResolver{
-		{Nameservers: []string{"127.0.0.1"}, Order: 200000, HasOrder: true},
-	}
-	if environmentOf(before) == environmentOf(after) {
-		t.Fatal("a vanished resolver must change the environment signature")
-	}
-}
+func TestSCUtilSnapshotReadsTheResolverList(t *testing.T) {
+	runner := &stubRunner{outputs: map[string][]byte{
+		"/usr/sbin/scutil --dns": []byte(preemptingResolverOutput),
+	}}
+	setup := NewNetworkSetupWithRunner(runner)
 
-func TestSameEnvironmentTreatsUnknownAsUnchanged(t *testing.T) {
-	// 读不到解析器列表（平台不支持、scutil 失败）时不能判成「换了环境」：
-	// 那是把「不知道」当成「变了」，会把正常会话误报成没有上游。
-	known := environmentOf([]SCUtilResolver{{Nameservers: []string{"192.168.1.1"}}})
-	if !sameEnvironment(environment{}, known) {
-		t.Fatal("an unknown environment must not count as a change")
+	snapshot, err := setup.SCUtilSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("SCUtilSnapshot(): %v", err)
 	}
-	if !sameEnvironment(known, environment{}) {
-		t.Fatal("an unknown recorded environment must not count as a change")
+	if len(snapshot.Resolvers) != 2 {
+		t.Fatalf("resolvers = %d, want 2", len(snapshot.Resolvers))
+	}
+	// 汇总出来的上游候选不能含我们自己。
+	if !reflect.DeepEqual(snapshot.Nameservers(), []string{"1.0.0.1"}) {
+		t.Fatalf("nameservers = %v, want [1.0.0.1]", snapshot.Nameservers())
 	}
 }
