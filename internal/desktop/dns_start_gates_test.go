@@ -3,6 +3,7 @@ package desktop
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	app "github.com/igevin/mHost-go/internal/app"
@@ -154,5 +155,40 @@ func TestAnotherFailureClearsTheTakeOverAnywayOffer(t *testing.T) {
 	model.SetProblem(&app.UIError{Kind: app.ErrorInternal, Message: "something else"})
 	if model.ProblemCanForce {
 		t.Fatal("SetProblem must clear the take-over-anyway offer")
+	}
+}
+
+func TestTakeOverAnywayIsNotOfferedWhenPort53IsHeld(t *testing.T) {
+	// TUN 通常也占着 53 端口：强制接管只会再撞一次墙。诊断里已经点名是谁，
+	// 直接告诉用户先关掉它。
+	err := fmt.Errorf("start: %w (the system resolvers point at 127.0.0.1; port 53 is held by clash (pid 4242))",
+		dnslifecycle.ErrDNSIsLoopback)
+	failure := classifyStartError(err)
+	if failure.canForce {
+		t.Fatal("a held port 53 must not offer the take-over-anyway entry")
+	}
+	if !strings.Contains(failure.message, "port 53") {
+		t.Fatalf("message = %q, want it to say what to close first", failure.message)
+	}
+}
+
+func TestDNSNotificationCarriesTheTakeOverAnywayAction(t *testing.T) {
+	// 发布版走壳层托管，页面横幅不画：出路必须在通知位上。
+	model := NewDNSWorkbenchModel(nil)
+	model.Problem = &app.UIError{Kind: app.ErrorInternal, Message: "Another program is already using the system DNS."}
+	model.ProblemCanForce = true
+
+	items := model.Notifications()
+	if len(items) == 0 {
+		t.Fatal("the problem should be exposed as a notification")
+	}
+	if items[0].ActionLabel != "Take Over Anyway" || items[0].Action == nil {
+		t.Fatalf("notification = %+v, want a take-over-anyway action", items[0])
+	}
+
+	model.ProblemCanForce = false
+	items = model.Notifications()
+	if items[0].ActionLabel != "" || items[0].Action != nil {
+		t.Fatalf("notification = %+v, want no action without the offer", items[0])
 	}
 }

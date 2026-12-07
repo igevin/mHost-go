@@ -762,6 +762,9 @@ func (m *AlphaModel) notificationSlot(c *ui.Context) {
 				if top.Retryable && top.Retry != nil && ui.Button(c, "Retry").Clicked() {
 					top.Retry()
 				}
+				if top.ActionLabel != "" && top.Action != nil && ui.Button(c, top.ActionLabel).Clicked() {
+					top.Action()
+				}
 				if top.Detail != "" && ui.Button(c, "Copy Details").Clicked() {
 					mygo.Clipboard.WriteText(top.Detail)
 				}

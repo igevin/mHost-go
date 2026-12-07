@@ -3,6 +3,7 @@ package desktop
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	app "github.com/igevin/mHost-go/internal/app"
@@ -189,9 +190,9 @@ func classifyStartError(err error) startFailure {
 	case errors.Is(err, dnslifecycle.ErrAnotherInstanceRunning):
 		return startFailure{message: "Another mHost is already controlling the system DNS."}
 	case errors.Is(err, dnslifecycle.ErrDNSChangedManually):
-		return startFailure{message: "The system DNS was changed outside mHost.", canForce: true}
+		return withPortHint(startFailure{message: "The system DNS was changed outside mHost.", canForce: true}, err)
 	case errors.Is(err, dnslifecycle.ErrDNSIsLoopback):
-		return startFailure{message: "Another program is already using the system DNS.", canForce: true}
+		return withPortHint(startFailure{message: "Another program is already using the system DNS.", canForce: true}, err)
 	case errors.Is(err, dnslifecycle.ErrPortInUse):
 		// 强制接管绕不过端口占用：给「仍然接管」只会让用户再撞一次。
 		return startFailure{message: "Port 53 is already in use, so the DNS proxy could not start."}
@@ -210,6 +211,24 @@ func classifyStartError(err error) startFailure {
 	default:
 		return startFailure{}
 	}
+}
+
+// portHeldMarker 是诊断里「53 端口被别人占着」的说法（见
+// dnslifecycle.Diagnosis.Describe）。
+const portHeldMarker = "port 53 is held by"
+
+// withPortHint：诊断显示 53 端口被别人占着时不给「仍然接管」。
+//
+// 占用方（clash / stash 的 TUN）通常也占着 53 端口，提权 proxy bind 不上，
+// 强制接管只会落到「端口被占」再撞一次墙。诊断里已经点名是谁了，直接告诉
+// 用户先关掉它。
+func withPortHint(failure startFailure, err error) startFailure {
+	if !strings.Contains(err.Error(), portHeldMarker) {
+		return failure
+	}
+	failure.canForce = false
+	failure.message += " Close the program holding port 53 first, then turn DNS mode on again."
+	return failure
 }
 
 // StartDNSMode 开启 DNS 模式。

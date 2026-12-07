@@ -62,6 +62,14 @@ type Notification struct {
 	Retryable bool
 	// Retry 是重试动作。
 	Retry func()
+	// ActionLabel 是额外动作按钮上的字；空表示没有额外动作。
+	//
+	// 「重试」之外的出路用它给：例如启动被闸门挡住时的「仍然接管」（#157）。
+	// 发布版走壳层托管，页面横幅根本不画 —— 只在页面横幅上放按钮，真实
+	// 用户是看不到的。
+	ActionLabel string
+	// Action 是额外动作。
+	Action func()
 	// Dismiss 是关闭动作（没有就只展示，不给关闭按钮）。
 	Dismiss func()
 }
