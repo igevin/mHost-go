@@ -39,7 +39,30 @@ const (
 	// 上游空 = 未命中规则的域名没有地方转发，全部 SERVFAIL：规则里的
 	// 域名照常解析，其他域名一律解析不了。这种状态不能说“运行中”。
 	StateNoUpstream State = "no_upstream"
+	// StatePreempted 表示系统解析器先问的是另一个 resolver（典型是 VPN /
+	// TUN 注册的 supplemental resolver），本应用的接管被抢先：规则一条都
+	// 不生效。
+	//
+	// 这个判定只能来自 `scutil --dns`：networksetup 上的 DNS 列表看不到
+	// NetworkExtension 注册的 resolver，配置写成功了不等于解析真的走我们
+	// （#154）。
+	StatePreempted State = "preempted"
+	// StateNotRegistered 表示解析器列表里根本没有本应用的地址：接管没进
+	// 系统解析器，规则不生效。
+	StateNotRegistered State = "not_registered"
 )
+
+// Resolver 是系统解析器列表里的一项（来自 `scutil --dns`）。
+type Resolver struct {
+	// Nameservers 是这个解析器用的 DNS 服务器。
+	Nameservers []string
+	// Order 是优先级：数字小的先被问。
+	Order int
+	// HasOrder 表示这一项真的报了 order；没报就不能参与优先级比较。
+	HasOrder bool
+	// Domain 是这个解析器只负责的域；空表示它不限定域。
+	Domain string
+}
 
 // Action 是状态页可以提供的动作。
 type Action string
@@ -78,6 +101,11 @@ type Snapshot struct {
 	// UpstreamTier 说明上游来自哪一层（手动设置 / 系统解析器 / DHCP /
 	// 公共兜底）。
 	UpstreamTier string
+	// Resolvers 是系统解析器列表（`scutil --dns`）。
+	//
+	// 空 = 没能读到（平台不支持、scutil 失败、DNS 模式没开）：这时不对
+	// 「是否被抢先」下任何判断，行为与从前一致 —— 探测失败不能变成报警。
+	Resolvers []Resolver
 }
 
 // Verdict 是判定结果：状态、说明与可执行的动作。
@@ -145,6 +173,13 @@ func Evaluate(snapshot Snapshot) Verdict {
 		}
 	}
 
+	// 解析器优先级检查排在网络服务上的 DNS 检查之后、上游检查之前：
+	// 「系统 DNS 指向我们」只是配置写成功了，解析是不是真的先问我们要看
+	// `scutil --dns`。被抢先比没有上游更根本 —— 规则一条都不生效。
+	if verdict, ok := evaluateResolvers(snapshot); ok {
+		return verdict
+	}
+
 	// 上游检查放在最后：proxy 没了、系统 DNS 被改了这两种情况更急。
 	if len(snapshot.UpstreamServers) == 0 {
 		return Verdict{
@@ -168,6 +203,95 @@ func Evaluate(snapshot Snapshot) Verdict {
 		verdict.Warning = true
 	}
 	return verdict
+}
+
+// evaluateResolvers 按解析器列表判断接管是否真的生效。
+//
+// 返回 ok=false 表示不下判断：列表没读到、或者比较不了（缺 order）。宁可
+// 不说，也不能把「不知道」说成「被抢先」。
+func evaluateResolvers(snapshot Snapshot) (Verdict, bool) {
+	if len(snapshot.Resolvers) == 0 {
+		return Verdict{}, false
+	}
+	ours, found := findLocalResolver(snapshot.Resolvers, snapshot.LocalServers)
+	if !found {
+		return Verdict{
+			State:   StateNotRegistered,
+			Title:   "This app is not in the system resolver list",
+			Detail:  "The system resolvers do not include this app, so the domains in your DNS profiles are not answered locally. Turn DNS mode off and on again; if a VPN or TUN mode is running, it may be holding the system DNS.",
+			Actions: []Action{ActionStop},
+			Warning: true,
+		}, true
+	}
+	if !ours.HasOrder {
+		return Verdict{}, false
+	}
+	preempting := preemptingResolver(snapshot.Resolvers, snapshot.LocalServers, ours.Order)
+	if preempting == nil {
+		return Verdict{}, false
+	}
+	return Verdict{
+		State:   StatePreempted,
+		Title:   "Another DNS resolver is asked before this app",
+		Detail:  fmt.Sprintf("The system asks %s before this app, so the domains in your DNS profiles are not answered locally. Turn off that resolver's DNS (a VPN or TUN mode often registers one) or make this app the first resolver.", DescribeServers(preempting.Nameservers)),
+		Actions: []Action{ActionStop},
+		Warning: true,
+	}, true
+}
+
+// findLocalResolver 找出指向本应用地址的那个解析器。
+func findLocalResolver(resolvers []Resolver, local []string) (Resolver, bool) {
+	for _, resolver := range resolvers {
+		if resolverServesLocal(resolver, local) {
+			return resolver, true
+		}
+	}
+	return Resolver{}, false
+}
+
+// preemptingResolver 找出优先级高于本应用的解析器；没有就返回 nil。
+//
+// 口径按 macOS 的解析器选择语义：带 `domain :` 的解析器只负责那个域，其它
+// 名字在**无限定域**的解析器里按 order 小的先问。
+//
+// 不算抢先的：
+//   - 指向本应用地址的解析器（另一个 loopback resolver 不是「别的 DNS」，
+//     那是 loopback 被占用，属于启动闸门的事，#157）；
+//   - 带 `domain :` 的解析器：它只负责那个域，不会抢走其它名字；
+//   - 没报 order 的解析器：无法比较优先级。
+//
+// 已知局限：`scutil --dns` 不说某个无限定域的 resolver 属于哪个网络服务，
+// 也没法从输出里判断它是不是当前默认路由上的那个。已停用服务留下的
+// 无限定域 resolver 理论上会造成误报；真机上没遇到过，遇到了再把判定收
+// 窄到活动服务（#154 真机验收会看这一条）。
+func preemptingResolver(resolvers []Resolver, local []string, ourOrder int) *Resolver {
+	var winner *Resolver
+	for index := range resolvers {
+		resolver := resolvers[index]
+		if !resolver.HasOrder || resolver.Order >= ourOrder {
+			continue
+		}
+		if resolver.Domain != "" || resolverServesLocal(resolver, local) {
+			continue
+		}
+		if winner == nil || resolver.Order < winner.Order {
+			candidate := resolver
+			winner = &candidate
+		}
+	}
+	return winner
+}
+
+// resolverServesLocal 判断一个解析器是否指向本应用写入的地址。
+func resolverServesLocal(resolver Resolver, local []string) bool {
+	for _, server := range resolver.Nameservers {
+		for _, want := range local {
+			if strings.TrimSpace(server) == strings.TrimSpace(want) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // pointsToLocal 判断系统当前用的 DNS 是否就是应用接管时写入的那些。

@@ -35,6 +35,7 @@ Phase 4 由 #68（DNS 内核）→ #69（提权 proxy 与系统 DNS 生命周期
 - **上游分层**（`internal/dnslifecycle`）：`networksetup` → 接管前快照 → `scutil --dns` → DHCP（遍历所有接口）→ 公共 DNS 兜底（默认关闭，用户显式勾选）。状态卡显示当前上游与来源。
 - **DNS Profile UI**（`internal/dnsprofile` / `internal/desktop`）：域名写法三档（精确 `example.com`、后缀 `.example.com`、通配 `*.example.com`），启停立即热加载并刷新系统 DNS 缓存。
 - **安全边界**：没有上游、也没有规则时**不接管**系统 DNS；有规则时接管但明确显示「没有上游」。规则变化后刷新系统缓存时会先确认接管还在，不在了就写回去。
+- **接管是否真的生效**（`internal/dnsstatus`）：状态卡不只看「网络服务上的 DNS 列表」，还会读 `scutil --dns` 的 resolver 列表与 `order` —— 被更高优先级的 resolver（典型是 VPN / TUN 注册的 supplemental resolver）抢先时不再显示「运行中」，而是说明是谁抢先、怎么解决；解析器列表里没有本应用时同样说明。读不到列表时不做判断，行为与从前一致。
 
 > ⚠️ **域名语义与源项目不同**：源项目里 `example.com` 含整棵子树；本项目 `example.com` 只匹配域名本身，要管子树请写 `.example.com`（含本身）或 `*.example.com`（仅子域）。导入旧版 Profile 后请检查并补全前缀。
 

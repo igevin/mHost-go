@@ -97,6 +97,11 @@ type DNSWorkbenchModel struct {
 	Verdict dnsstatus.Verdict
 	// statusErr 是最近一次状态采集的错误（保留上一次的判定）。
 	statusErr error
+	// resolverMisses 是连续几次采集都发现「解析器列表里没有本应用」。
+	//
+	// mDNSResponder 跟上刚写入的系统 DNS 有延迟：头一两次没看到我们不算
+	// 证据，连着几次都没有才报（见 dns_controller.go 的 evaluate）。
+	resolverMisses int
 	// publicFallback 是「读不到上游时是否用公共 DNS 兜底」的开关。
 	//
 	// 默认关：公共 DNS 会绕过用户自己的 DNS 选择，必须由用户自己打开。
