@@ -528,21 +528,9 @@ type RawCaptureProvider interface {
 	CaptureIncludingLocal(context.Context) (DNSState, error)
 }
 
-// Diagnose 给错误补一句「谁在抢」的说明；读不到诊断就原样返回。
+// withDiagnosis 给错误补一句「谁在抢」的说明；读不到诊断就原样返回。
 func (m *Manager) withDiagnosis(ctx context.Context, err error) error {
-	diagnoser, ok := m.dns.(Diagnoser)
-	if !ok {
-		return err
-	}
-	diagnosis, diagErr := diagnoser.Diagnose(ctx)
-	if diagErr != nil {
-		return err
-	}
-	text := diagnosis.Describe()
-	if text == "" {
-		return err
-	}
-	return fmt.Errorf("%w (%s)", err, text)
+	return DiagnoseError(ctx, m.dns, err)
 }
 
 // capture 读接管前的系统 DNS。

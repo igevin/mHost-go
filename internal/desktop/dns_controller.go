@@ -3,7 +3,6 @@ package desktop
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
 
 	app "github.com/igevin/mHost-go/internal/app"
@@ -213,17 +212,16 @@ func classifyStartError(err error) startFailure {
 	}
 }
 
-// portHeldMarker 是诊断里「53 端口被别人占着」的说法（见
-// dnslifecycle.Diagnosis.Describe）。
-const portHeldMarker = "port 53 is held by"
-
 // withPortHint：诊断显示 53 端口被别人占着时不给「仍然接管」。
 //
 // 占用方（clash / stash 的 TUN）通常也占着 53 端口，提权 proxy bind 不上，
 // 强制接管只会落到「端口被占」再撞一次墙。诊断里已经点名是谁了，直接告诉
 // 用户先关掉它。
+//
+// 判定用结构化的 ErrPort53Held，不去匹配渲染出来的句子 —— 措辞一改判定就
+// 会静默失效。
 func withPortHint(failure startFailure, err error) startFailure {
-	if !strings.Contains(err.Error(), portHeldMarker) {
+	if !errors.Is(err, dnslifecycle.ErrPort53Held) {
 		return failure
 	}
 	failure.canForce = false

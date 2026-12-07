@@ -291,3 +291,45 @@ func TestDiagnosisNeverClaimsPort53IsFree(t *testing.T) {
 		t.Fatalf("Describe() = %q, want no claim about the port being free", text)
 	}
 }
+
+func TestDiagnoseErrorMarksAHeldPort53(t *testing.T) {
+	source := &diagnosingDNS{
+		fakeDNS: &fakeDNS{},
+		diagnosis: Diagnosis{
+			LoopbackResolvers: []SCUtilResolver{{Nameservers: []string{"127.0.0.1"}}},
+			Port53Owners:      []string{"clash (pid 4242)"},
+			Port53Checked:     true,
+		},
+	}
+	cause := errors.New("boom")
+	err := DiagnoseError(context.Background(), source, cause)
+	if !errors.Is(err, cause) {
+		t.Fatalf("error = %v, want the original cause to stay reachable", err)
+	}
+	if !errors.Is(err, ErrPort53Held) {
+		t.Fatalf("error = %v, want ErrPort53Held", err)
+	}
+}
+
+func TestDiagnoseErrorWithoutAHeldPort(t *testing.T) {
+	source := &diagnosingDNS{
+		fakeDNS:   &fakeDNS{},
+		diagnosis: Diagnosis{LoopbackResolvers: []SCUtilResolver{{Nameservers: []string{"127.0.0.1"}}}},
+	}
+	cause := errors.New("boom")
+	err := DiagnoseError(context.Background(), source, cause)
+	if errors.Is(err, ErrPort53Held) {
+		t.Fatalf("error = %v, must not claim the port is held", err)
+	}
+	if !strings.Contains(err.Error(), "127.0.0.1") {
+		t.Fatalf("error = %v, want the resolver diagnosis", err)
+	}
+}
+
+func TestDiagnoseErrorKeepsTheErrorWhenTheDiagnosisFails(t *testing.T) {
+	source := &diagnosingDNS{fakeDNS: &fakeDNS{}, err: errors.New("lsof is not available")}
+	cause := errors.New("boom")
+	if err := DiagnoseError(context.Background(), source, cause); err != cause {
+		t.Fatalf("error = %v, want the original error untouched", err)
+	}
+}

@@ -873,19 +873,7 @@ func (r *Runtime) captureSystemDNS(ctx context.Context, force bool) (dnslifecycl
 
 // withDiagnosis 给错误补一句「谁在抢」的现场；读不到诊断就原样返回。
 func (r *Runtime) withDiagnosis(ctx context.Context, err error) error {
-	diagnoser, ok := r.options.SystemDNS.(dnslifecycle.Diagnoser)
-	if !ok {
-		return err
-	}
-	diagnosis, diagErr := diagnoser.Diagnose(ctx)
-	if diagErr != nil {
-		return err
-	}
-	text := diagnosis.Describe()
-	if text == "" {
-		return err
-	}
-	return fmt.Errorf("%w (%s)", err, text)
+	return dnslifecycle.DiagnoseError(ctx, r.options.SystemDNS, err)
 }
 
 // normalizeForcedCapture 把强制接管读到的「全是本机地址」按 DHCP 处理。

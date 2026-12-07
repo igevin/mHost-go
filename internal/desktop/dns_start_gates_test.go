@@ -161,8 +161,8 @@ func TestAnotherFailureClearsTheTakeOverAnywayOffer(t *testing.T) {
 func TestTakeOverAnywayIsNotOfferedWhenPort53IsHeld(t *testing.T) {
 	// TUN 通常也占着 53 端口：强制接管只会再撞一次墙。诊断里已经点名是谁，
 	// 直接告诉用户先关掉它。
-	err := fmt.Errorf("start: %w (the system resolvers point at 127.0.0.1; port 53 is held by clash (pid 4242))",
-		dnslifecycle.ErrDNSIsLoopback)
+	err := fmt.Errorf("start: %w (%w: the system resolvers point at 127.0.0.1; port 53 is held by clash (pid 4242))",
+		dnslifecycle.ErrDNSIsLoopback, dnslifecycle.ErrPort53Held)
 	failure := classifyStartError(err)
 	if failure.canForce {
 		t.Fatal("a held port 53 must not offer the take-over-anyway entry")
@@ -190,5 +190,14 @@ func TestDNSNotificationCarriesTheTakeOverAnywayAction(t *testing.T) {
 	items = model.Notifications()
 	if items[0].ActionLabel != "" || items[0].Action != nil {
 		t.Fatalf("notification = %+v, want no action without the offer", items[0])
+	}
+}
+
+func TestTakeOverAnywaySurvivesADiagnosisWordingChange(t *testing.T) {
+	// 判定不能靠匹配渲染出来的句子：措辞改了也照样成立。
+	err := fmt.Errorf("start: %w (something completely different about port fifty-three)",
+		dnslifecycle.ErrDNSIsLoopback)
+	if failure := classifyStartError(err); !failure.canForce {
+		t.Fatal("without the structured signal the offer must stay")
 	}
 }

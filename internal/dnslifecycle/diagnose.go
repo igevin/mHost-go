@@ -2,6 +2,7 @@ package dnslifecycle
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -49,6 +50,44 @@ func (d Diagnosis) Describe() string {
 // Diagnoser 可选：能说出「谁在抢」的系统 DNS 实现。
 type Diagnoser interface {
 	Diagnose(context.Context) (Diagnosis, error)
+}
+
+// ErrPort53Held 表示现场诊断发现 53 端口被别的进程占着。
+//
+// 结构化信号：界面靠它判断「强制接管也起不来」（提权 proxy bind 不上），不
+// 靠匹配渲染出来的英文句子 —— 措辞一改判定就会静默失效。
+var ErrPort53Held = errors.New("port 53 is held by another program")
+
+// Port53Held 判断诊断里 53 端口是不是被别人占着。
+func (d Diagnosis) Port53Held() bool {
+	return d.Port53Checked && len(d.Port53Owners) > 0
+}
+
+// DiagnoseError 给错误补上现场诊断。
+//
+// 读不到诊断就原样返回（不能凭空编一个占用者）；端口被别人占着时额外包上
+// ErrPort53Held，errors.Is 链路保持不变。
+func DiagnoseError(ctx context.Context, source any, err error) error {
+	if err == nil {
+		return nil
+	}
+	diagnoser, ok := source.(Diagnoser)
+	if !ok {
+		return err
+	}
+	diagnosis, diagErr := diagnoser.Diagnose(ctx)
+	if diagErr != nil {
+		return err
+	}
+	text := diagnosis.Describe()
+	held := diagnosis.Port53Held()
+	if text == "" && !held {
+		return err
+	}
+	if held {
+		return fmt.Errorf("%w (%w: %s)", err, ErrPort53Held, text)
+	}
+	return fmt.Errorf("%w (%s)", err, text)
 }
 
 // Diagnose 读一次现场：指向本机的解析器 + 占着 53 端口的进程。
