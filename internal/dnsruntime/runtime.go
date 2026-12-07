@@ -856,12 +856,36 @@ func (r *Runtime) captureSystemDNS(ctx context.Context, force bool) (dnslifecycl
 		if provider, ok := r.options.SystemDNS.(dnslifecycle.RawCaptureProvider); ok {
 			state, err := provider.CaptureIncludingLocal(ctx)
 			if err != nil {
-				return dnslifecycle.DNSState{}, err
+				return dnslifecycle.DNSState{}, r.withDiagnosis(ctx, err)
 			}
 			return normalizeForcedCapture(state), nil
 		}
 	}
-	return r.options.SystemDNS.Capture(ctx)
+	state, err := r.options.SystemDNS.Capture(ctx)
+	if err != nil {
+		// TUN 场景下最先失败的就是这里（Capture 拒绝「全是本机地址」）：不带
+		// 诊断的话用户只看到「别的程序占着系统 DNS」，不知道该关掉 clash 还是
+		// stash。
+		return dnslifecycle.DNSState{}, r.withDiagnosis(ctx, err)
+	}
+	return state, nil
+}
+
+// withDiagnosis 给错误补一句「谁在抢」的现场；读不到诊断就原样返回。
+func (r *Runtime) withDiagnosis(ctx context.Context, err error) error {
+	diagnoser, ok := r.options.SystemDNS.(dnslifecycle.Diagnoser)
+	if !ok {
+		return err
+	}
+	diagnosis, diagErr := diagnoser.Diagnose(ctx)
+	if diagErr != nil {
+		return err
+	}
+	text := diagnosis.Describe()
+	if text == "" {
+		return err
+	}
+	return fmt.Errorf("%w (%s)", err, text)
 }
 
 // normalizeForcedCapture 把强制接管读到的「全是本机地址」按 DHCP 处理。

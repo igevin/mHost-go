@@ -282,3 +282,12 @@ func TestSystemDNSIsLocal(t *testing.T) {
 		t.Fatal("an empty system DNS is not local")
 	}
 }
+
+func TestDiagnosisNeverClaimsPort53IsFree(t *testing.T) {
+	// lsof 以普通用户运行时看不到其它用户的 socket：「查过但没看到占用者」
+	// 不能说成「端口空闲」。
+	diagnosis := Diagnosis{Port53Checked: true}
+	if text := diagnosis.Describe(); strings.Contains(text, "free") {
+		t.Fatalf("Describe() = %q, want no claim about the port being free", text)
+	}
+}

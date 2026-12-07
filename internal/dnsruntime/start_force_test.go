@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 
@@ -114,5 +115,53 @@ func TestNormalizeForcedCaptureTreatsALocalSystemDNSAsDHCP(t *testing.T) {
 	remote := dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"1.1.1.1"}}
 	if got := normalizeForcedCapture(remote); got.Kind != dnslifecycle.KindManual || len(got.Servers) != 1 {
 		t.Fatalf("state = %+v, want it untouched", got)
+	}
+}
+
+// diagnosingLocalSystemDNS 在 localOnlySystemDNS 上加一个现场诊断。
+type diagnosingLocalSystemDNS struct {
+	*localOnlySystemDNS
+	diagnosis dnslifecycle.Diagnosis
+}
+
+func (d *diagnosingLocalSystemDNS) Diagnose(context.Context) (dnslifecycle.Diagnosis, error) {
+	return d.diagnosis, nil
+}
+
+func TestStartFailureCarriesTheDiagnosis(t *testing.T) {
+	// TUN 场景下最先失败的是读接管前的系统 DNS：报错里要带着是谁占着，
+	// 否则用户只看到「别的程序占着系统 DNS」，不知道该关掉 clash 还是 stash。
+	system := &diagnosingLocalSystemDNS{
+		localOnlySystemDNS: &localOnlySystemDNS{
+			current: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindManual, Servers: []string{"127.0.0.1"}},
+		},
+		diagnosis: dnslifecycle.Diagnosis{
+			LoopbackResolvers: []dnslifecycle.SCUtilResolver{{Nameservers: []string{"127.0.0.1"}, Order: 101200, HasOrder: true}},
+			Port53Owners:      []string{"stash (pid 777)"},
+			Port53Checked:     true,
+		},
+	}
+	runtime, err := New(Options{
+		Store:          dnslifecycle.NewFileStore(t.TempDir()),
+		SystemDNS:      system,
+		Launcher:       &stubLauncher{},
+		UpstreamSource: &stubUpstreamSource{servers: []string{"1.1.1.1"}},
+		LocalAddresses: func() ([]netip.Addr, error) { return nil, nil },
+		ServerListen:   "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+
+	startErr := runtime.Start(context.Background())
+	if startErr == nil {
+		_ = runtime.Stop(context.Background())
+		t.Fatal("a plain Start must still refuse a loopback system DNS")
+	}
+	if !errors.Is(startErr, dnslifecycle.ErrDNSIsLoopback) {
+		t.Fatalf("error = %v, want it to still wrap ErrDNSIsLoopback", startErr)
+	}
+	if !strings.Contains(startErr.Error(), "stash") {
+		t.Fatalf("error = %v, want it to name who holds the system DNS / port 53", startErr)
 	}
 }

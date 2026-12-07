@@ -37,13 +37,11 @@ func (d Diagnosis) Describe() string {
 		}
 		parts = append(parts, "the system resolvers point at "+strings.Join(addresses, ", "))
 	}
-	switch {
-	case !d.Port53Checked:
-		// 查不成就不下结论。
-	case len(d.Port53Owners) > 0:
+	// 只说「谁占着」，不说「没人占」：lsof 以普通用户运行时看不到其它用户的
+	// socket，占着 53 端口的进程在别的用户下时会查不出来 —— 说错比不说更
+	// 糟（用户会以为端口没问题）。
+	if d.Port53Checked && len(d.Port53Owners) > 0 {
 		parts = append(parts, "port 53 is held by "+strings.Join(d.Port53Owners, ", "))
-	default:
-		parts = append(parts, "port 53 looks free")
 	}
 	return strings.Join(parts, "; ")
 }
