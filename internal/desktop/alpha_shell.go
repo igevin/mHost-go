@@ -779,8 +779,15 @@ func (m *AlphaModel) notificationSlot(c *ui.Context) {
 			}
 			if rest := otherNotifications(items, top); len(rest) > 0 {
 				ui.Collapsible(c, fmt.Sprintf("%d more", len(rest)), &m.moreNotificationsOpen, func() {
-					for _, line := range formatNotificationList(rest) {
-						ui.Text(c, line).FontSize(fontSecondary).TextColor(theme.TextMuted)
+					for _, item := range rest {
+						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, notificationLine(item)).FontSize(fontSecondary).TextColor(theme.TextMuted).Grow(1).MinWidth(0)
+							// 折叠起来的通知也要有出路：只给最上面那条渲染动作
+							// 的话，一条更早的全局错误会把「仍然接管」挤掉（#157）。
+							if item.ActionLabel != "" && item.Action != nil && ui.Button(c, item.ActionLabel).Clicked() {
+								item.Action()
+							}
+						})
 					}
 				})
 			}

@@ -405,3 +405,47 @@ clash   4242 alice   25u  IPv4 0x1234567890abcdef      0t0  UDP *:53
 		t.Fatal("warnings alone must not count as a blocker")
 	}
 }
+
+// warningRunner 让某一条命令同时返回输出与非零错误（lsof 有告警时的样子）。
+type warningRunner struct {
+	*stubRunner
+	key    string
+	output []byte
+	err    error
+}
+
+func (r *warningRunner) Run(ctx context.Context, name string, arguments ...string) ([]byte, error) {
+	key := strings.TrimSpace(name + " " + strings.Join(arguments, " "))
+	if key == r.key {
+		return r.output, r.err
+	}
+	return r.stubRunner.Run(ctx, name, arguments...)
+}
+
+func TestNetworkSetupDiagnoseReadsOwnersWhenLsofExitsNonZero(t *testing.T) {
+	// lsof 出现告警时退出码就是 1：真机上最常见的路径。只在 err == nil 时解析
+	// 等于把「谁占着 53」整个丢掉。
+	runner := &warningRunner{
+		stubRunner: &stubRunner{outputs: map[string][]byte{
+			"/usr/sbin/scutil --dns": []byte("resolver #1\n  nameserver[0] : 127.0.0.1\n"),
+		}},
+		key: "/usr/sbin/lsof -nP -i :53",
+		output: []byte(`lsof: WARNING: can't stat() /Volumes/foo: Permission denied
+COMMAND   PID USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
+clash   4242 alice   25u  IPv4 0x1234567890abcdef      0t0  UDP *:53
+`),
+		err: errors.New("exit status 1"),
+	}
+	setup := NewNetworkSetupWithRunner(runner)
+
+	diagnosis, err := setup.Diagnose(context.Background())
+	if err != nil {
+		t.Fatalf("Diagnose(): %v", err)
+	}
+	if !diagnosis.Port53Held() {
+		t.Fatalf("diagnosis = %+v, want the real blocker to be reported", diagnosis)
+	}
+	if !reflect.DeepEqual(diagnosis.Port53Owners, []string{"clash (pid 4242)"}) {
+		t.Fatalf("owners = %v, want only the real process", diagnosis.Port53Owners)
+	}
+}

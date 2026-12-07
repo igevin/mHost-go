@@ -170,16 +170,20 @@ func notificationDetailText(problem *app.UIError) string {
 	return problem.Detail
 }
 
+// notificationLine 把一条通知渲染成一行文字。
+func notificationLine(item Notification) string {
+	line := item.Severity.Label()
+	if scope := notificationScopeLabel(item); scope != "" {
+		line += " · " + scope
+	}
+	return line + " · " + item.Message
+}
+
 // formatNotificationList 把其余通知渲染成详情行。
 func formatNotificationList(items []Notification) []string {
 	lines := make([]string, 0, len(items))
 	for _, item := range items {
-		line := item.Severity.Label()
-		if scope := notificationScopeLabel(item); scope != "" {
-			line += " · " + scope
-		}
-		line += " · " + item.Message
-		lines = append(lines, line)
+		lines = append(lines, notificationLine(item))
 	}
 	return lines
 }

@@ -155,9 +155,17 @@ func (n *NetworkSetup) Diagnose(ctx context.Context) (Diagnosis, error) {
 			}
 		}
 	}
-	if output, err := n.runner.Run(ctx, "/usr/sbin/lsof", "-nP", "-i", ":53"); err == nil {
+	// lsof 出现 `can't stat() ...: Permission denied` 这类告警时退出码就是 1
+	// （macOS 上挂着卷时很常见），而命令执行器在出错时**仍然返回 output**。
+	// 只在 err == nil 时才解析，等于真机上最常见的路径上把「谁占着 53」整个
+	// 丢掉 —— 那正是这条诊断存在的理由。
+	//
+	// 解析器只认第二列是纯数字 PID 的行，告警行不会被算成占用者。
+	output, runErr := n.runner.Run(ctx, "/usr/sbin/lsof", "-nP", "-i", ":53")
+	owners := parseLsofOwners(string(output))
+	if runErr == nil || len(owners) > 0 {
 		diagnosis.Port53Checked = true
-		diagnosis.Port53Owners = parseLsofOwners(string(output))
+		diagnosis.Port53Owners = owners
 	}
 	return diagnosis, nil
 }
