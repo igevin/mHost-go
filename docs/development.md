@@ -252,7 +252,7 @@ mHost v0.4.0 的产物——它的 app 是 ad-hoc 签名、DMG 未签名，我�
 
 ### 从 CI 获取正式产物
 
-master 或 PR 的 macOS CI（`.github/workflows/phase-2.yml`）会自动产出并上传 artifact，包含 `.dmg`、`build-metadata.txt`、`SHA256SUMS`，可作为本地构建的对照基线。
+master 的 macOS CI（`.github/workflows/phase-2.yml`）会自动产出并上传 artifact，包含 `.dmg`、`build-metadata.txt`、`SHA256SUMS`，可作为本地构建的对照基线。PR 上不跑这条流水线：macOS runner 排队常常比构建本身还久，而 PR 的产物没人用。
 
 artifact 里不放裸 `.app`：artifact 打包不保留符号链接与可执行位，解压出来的 `.app` 跑不起来，容易被误判成构建坏了。要拿可直接运行的 app 包，用 Release 里的 `mHost-go.app.zip`（`ditto` 打的，权限位与符号链接都在）。
 
@@ -284,7 +284,7 @@ tag 必须等于应用版本：发布脚本（`scripts/publish-release.sh`）会
 | 工作流 | 触发 | 跑在哪 | 内容 |
 | --- | --- | --- | --- |
 | `CI`（`ci.yml`） | push master / PR | ubuntu | 格式、vet、单测、竞态、交叉编译 |
-| `Alpha packaging`（`phase-2.yml`） | push master / PR | macOS | 打包 `.app` / DMG + 校验（含挂载 DMG 验镜像内容），上传 artifact |
+| `Alpha packaging`（`phase-2.yml`） | push master / 手动触发 | macOS | 打包 `.app` / DMG + 校验（含挂载 DMG 验镜像内容），上传 artifact |
 | `Release`（`release.yml`） | push `v*` tag | macOS | 打包 + 校验 + 发布该 tag 的 Release（预发布标志按 tag 判定） |
 
 tag 的发布路径只在 `release.yml` 里，`phase-2.yml` 不监听 tag——否则同一个 tag 会打两次包，白白吃掉 macOS 分钟。
@@ -310,13 +310,14 @@ scripts/publish-release.sh publish v0.1 --dry-run
 
 ## PR 会自动跑什么
 
-每个指向 master 的 PR 会并行触发三个工作流：
+每个指向 master 的 PR 会并行触发两个工作流：
 
 | 工作流 | 跑在哪 | 内容 |
 | --- | --- | --- |
 | `CI`（`ci.yml`） | ubuntu | `gofmt` 格式门禁、`go vet`、单元测试 + 覆盖率、`go test -race` 竞态检测、`go build`、darwin/arm64 交叉编译 + vet |
-| `Alpha packaging`（`phase-2.yml`） | macOS | 打包 `.app` / DMG、签名、包内校验（DMG 镜像内容也校验） |
 | `AI Code Review`（`ai-review.yml`） | ubuntu | 以 `gevinyu` 身份在 PR 上发一条 AI 审查意见 |
+
+macOS 打包（`Alpha packaging`）不在 PR 上跑：它的产物在 PR 阶段没人用，而 macOS runner 排队常常比构建本身还久（实测排了 11 分钟都没拿到 runner）。PR 上的编译问题由 `CI` 的 darwin/arm64 交叉编译 + vet 兜住；打包本身的校验等到合进 master 后再做。代价是打包被改坏时，PR 阶段看不出来，要等合进 master 才暴露。
 
 ### AI 审查的性质
 

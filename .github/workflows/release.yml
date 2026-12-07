@@ -2,8 +2,9 @@
 # 并把产物挂到该 tag 的 GitHub Release 上。
 #
 # 职责边界：gofmt / go vet / go test 由 ci.yml 负责（ubuntu runner）；
-# phase-2.yml 负责 PR 与 master 上的 Alpha 打包演练。tag 的发布路径只在本
-# 文件里，避免同一个 tag 触发两次 macOS 打包，白白吃掉 macOS 分钟。
+# phase-2.yml 负责 master 上的 Alpha 打包演练（PR 上不跑，macOS runner 排
+# 队太紧，而 PR 的产物没人用）。tag 的发布路径只在本文件里，避免同一个 tag
+# 触发两次 macOS 打包，白白吃掉 macOS 分钟。
 #
 # 设计沿用源项目（igevin/mHost）的 release.yml：tag 触发 + macOS runner。
 # Release 建成已发布的（不建 draft）：draft 的 Release 不出现在 tag
