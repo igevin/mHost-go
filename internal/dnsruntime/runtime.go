@@ -550,6 +550,13 @@ type Status struct {
 	// UpstreamNote 是上游的补充说明：没能重新读到、沿用之前那份时用它
 	// 解释原因。空串表示没有需要说明的。
 	UpstreamNote string
+	// Resolvers 是系统解析器列表（`scutil --dns`）：每个 resolver 的
+	// nameserver、order 与限定域。
+	//
+	// 状态卡靠它判断「本应用是不是排在第一」—— 被 VPN 的 resolver 抢先时
+	// 规则一条都不生效，而网络服务上的 DNS 列表看不出这件事（#154）。
+	// 空 = 没能读到或 DNS 模式没开：这时不对「是否被抢先」下判断。
+	Resolvers []dnslifecycle.SCUtilResolver
 }
 
 // Running 报告本地 DNS server 是否在跑（DNS 模式是否开着）。
@@ -648,6 +655,17 @@ func (r *Runtime) Status(ctx context.Context) (Status, error) {
 	}
 	if encrypted, err := r.EncryptedDNS(ctx); err == nil {
 		status.Encrypted = encrypted
+	}
+	// 解析器列表只在 DNS 模式开着时读：那时才谈得上「我们排第几」；没开
+	// 时解析器列表里没有我们是天经地义，读它只是白跑一次 scutil。
+	//
+	// 读不到就留空：单项探测失败不能变成「被抢先」的误报。
+	if status.Running {
+		if provider, ok := r.options.SystemDNS.(dnslifecycle.ResolverListProvider); ok {
+			if resolvers, err := provider.SCUtilResolvers(ctx); err == nil {
+				status.Resolvers = resolvers
+			}
+		}
 	}
 	status.UpstreamServers = r.UpstreamServers()
 	if message, ok := r.upstreamError.Load().(string); ok {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -17,6 +18,92 @@ import (
 //	  nameserver[0] : 192.168.1.1
 //	  nameserver[1] : 2001:db8::1
 var scutilNameserverPattern = regexp.MustCompile(`(?m)^\s*nameserver\[\d+\]\s*:\s*(\S+)\s*$`)
+
+// scutilResolverPattern 匹配一个 resolver 块的表头（`resolver #1`）。
+var scutilResolverPattern = regexp.MustCompile(`(?m)^resolver\s+#\d+\s*$`)
+
+// scutilOrderPattern 匹配 resolver 的 order 行。
+//
+// order 小的先被问：VPN / TUN 注册的 supplemental resolver 常常比网络服务
+// 上的默认 resolver 优先级更高（#154 的真机现场：101200 对 200000）。
+var scutilOrderPattern = regexp.MustCompile(`(?m)^\s*order\s*:\s*(\d+)\s*$`)
+
+// scutilDomainPattern 匹配 resolver 的 `domain :` 行 —— 这个解析器**只**负责
+// 那个域，不会抢走其它名字。
+//
+// 刻意不匹配 `search domain[i] :`：search domain 是搜索后缀，不是限定域；
+// #154 里的 VPN resolver 正是只有 search domain，它确实会抢先。
+var scutilDomainPattern = regexp.MustCompile(`(?m)^\s*domain\s*:\s*(\S+)\s*$`)
+
+// SCUtilResolver 是 `scutil --dns` 里的一个 resolver 块。
+type SCUtilResolver struct {
+	// Nameservers 是这个解析器用的 DNS 服务器（保留 loopback：接管之后
+	// 本应用自己就是其中一个）。
+	Nameservers []string
+	// Order 是优先级：数字小的先被问。
+	Order int
+	// HasOrder 表示这一块真的报了 order。没报就不能参与优先级比较。
+	HasOrder bool
+	// Domain 是这个解析器只负责的域；空表示它不限定域。
+	Domain string
+}
+
+// ResolverListProvider 可选：能列出系统解析器（`scutil --dns`）的系统 DNS
+// 实现。
+//
+// 状态卡靠这份列表判断「本应用是不是排在第一」：networksetup 上的 DNS 列表
+// 看不到 NetworkExtension 注册的 supplemental resolver，只看它会把「被 VPN
+// 抢先」误报成「运行中」（#154）。
+type ResolverListProvider interface {
+	SCUtilResolvers(context.Context) ([]SCUtilResolver, error)
+}
+
+// SCUtilResolvers 读系统解析器列表：每个 resolver 的 nameserver、order 与
+// 限定域。
+func (n *NetworkSetup) SCUtilResolvers(ctx context.Context) ([]SCUtilResolver, error) {
+	if n.runner == nil {
+		return nil, fmt.Errorf("scutil is only supported on macOS")
+	}
+	ctx, cancel := n.withTimeout(ctx)
+	defer cancel()
+	output, err := n.runner.Run(ctx, "/usr/sbin/scutil", "--dns")
+	if err != nil {
+		return nil, fmt.Errorf("read the DNS configuration: %w", err)
+	}
+	return parseSCUtilResolvers(string(output)), nil
+}
+
+// parseSCUtilResolvers 把 `scutil --dns` 的输出拆成 resolver 块。
+func parseSCUtilResolvers(output string) []SCUtilResolver {
+	headers := scutilResolverPattern.FindAllStringIndex(output, -1)
+	resolvers := make([]SCUtilResolver, 0, len(headers))
+	for index, header := range headers {
+		end := len(output)
+		if index+1 < len(headers) {
+			end = headers[index+1][0]
+		}
+		block := output[header[1]:end]
+		resolver := SCUtilResolver{}
+		for _, match := range scutilNameserverPattern.FindAllStringSubmatch(block, -1) {
+			address, err := netip.ParseAddr(match[1])
+			if err != nil {
+				continue
+			}
+			resolver.Nameservers = append(resolver.Nameservers, address.String())
+		}
+		if match := scutilOrderPattern.FindStringSubmatch(block); match != nil {
+			if order, err := strconv.Atoi(match[1]); err == nil {
+				resolver.Order = order
+				resolver.HasOrder = true
+			}
+		}
+		if match := scutilDomainPattern.FindStringSubmatch(block); match != nil {
+			resolver.Domain = match[1]
+		}
+		resolvers = append(resolvers, resolver)
+	}
+	return resolvers
+}
 
 // SCUtilServers 读系统解析器当前实际在用的 DNS 服务器。
 //
@@ -44,23 +131,23 @@ func (n *NetworkSetup) SCUtilServers(ctx context.Context) ([]string, error) {
 // 本机地址（127.0.0.1、::1）要剔掉：接管之后系统 DNS 指向我们自己，
 // 把它当上游就是自己问自己。
 func parseSCUtilNameservers(output string) []string {
-	matches := scutilNameserverPattern.FindAllStringSubmatch(output, -1)
-	servers := make([]string, 0, len(matches))
+	servers := make([]string, 0, 4)
 	seen := map[string]bool{}
-	for _, match := range matches {
-		address, err := netip.ParseAddr(match[1])
-		if err != nil {
-			continue
+	for _, resolver := range parseSCUtilResolvers(output) {
+		for _, server := range resolver.Nameservers {
+			address, err := netip.ParseAddr(server)
+			if err != nil {
+				continue
+			}
+			if address.IsLoopback() || address.IsUnspecified() {
+				continue
+			}
+			if seen[server] {
+				continue
+			}
+			seen[server] = true
+			servers = append(servers, server)
 		}
-		if address.IsLoopback() || address.IsUnspecified() {
-			continue
-		}
-		text := address.String()
-		if seen[text] {
-			continue
-		}
-		seen[text] = true
-		servers = append(servers, text)
 	}
 	return servers
 }

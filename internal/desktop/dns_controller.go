@@ -53,7 +53,27 @@ func snapshotFrom(status dnsruntime.Status) dnsstatus.Snapshot {
 		ManualRecovery:  status.ManualRecovery,
 		UpstreamServers: status.UpstreamServers,
 		UpstreamTier:    status.UpstreamTier,
+		Resolvers:       resolversFrom(status.Resolvers),
 	}
+}
+
+// resolversFrom 把运行时采集的解析器列表转成判定层的输入。
+//
+// 读不到时保持空：判定层对空列表不下任何判断，行为与从前一致。
+func resolversFrom(resolvers []dnslifecycle.SCUtilResolver) []dnsstatus.Resolver {
+	if len(resolvers) == 0 {
+		return nil
+	}
+	converted := make([]dnsstatus.Resolver, 0, len(resolvers))
+	for _, resolver := range resolvers {
+		converted = append(converted, dnsstatus.Resolver{
+			Nameservers: resolver.Nameservers,
+			Order:       resolver.Order,
+			HasOrder:    resolver.HasOrder,
+			Domain:      resolver.Domain,
+		})
+	}
+	return converted
 }
 
 // RefreshStatus 采集运行时状态并更新判定。
