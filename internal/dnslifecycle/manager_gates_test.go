@@ -333,3 +333,49 @@ func TestDiagnoseErrorKeepsTheErrorWhenTheDiagnosisFails(t *testing.T) {
 		t.Fatalf("error = %v, want the original error untouched", err)
 	}
 }
+
+func TestPort53HeldIgnoresTheSystemResolver(t *testing.T) {
+	// mDNSResponder 常驻在 53 上，用户关不掉它：不能把它算成「占用者」，
+	// 否则界面会以「先关掉占着 53 端口的程序」为由撤掉「仍然接管」入口。
+	onlySystem := Diagnosis{
+		Port53Owners:  []string{"mDNSResponder (pid 123)"},
+		Port53Checked: true,
+	}
+	if onlySystem.Port53Held() {
+		t.Fatal("the system resolver alone must not count as a blocker")
+	}
+	if text := onlySystem.Describe(); !strings.Contains(text, "system resolver") {
+		t.Fatalf("Describe() = %q, want it to say only the system resolver holds it", text)
+	}
+	withBlocker := Diagnosis{
+		Port53Owners:  []string{"mDNSResponder (pid 123)", "clash (pid 4242)"},
+		Port53Checked: true,
+	}
+	if !withBlocker.Port53Held() {
+		t.Fatal("a real blocker must count")
+	}
+	if got := withBlocker.Port53Blockers(); !reflect.DeepEqual(got, []string{"clash (pid 4242)"}) {
+		t.Fatalf("blockers = %v, want only clash", got)
+	}
+}
+
+func TestDiagnoseErrorCanIgnoreOurOwnLoopbackResolver(t *testing.T) {
+	// 读回验证失败发生在「已经写过 127.0.0.1」之后：那时 scutil 里指向
+	// loopback 的解析器就是我们自己，再写成「别的程序占着」会与主提示矛盾。
+	source := &diagnosingDNS{
+		fakeDNS: &fakeDNS{},
+		diagnosis: Diagnosis{
+			LoopbackResolvers: []SCUtilResolver{{Nameservers: []string{"127.0.0.1"}}},
+			Port53Owners:      []string{"clash (pid 4242)"},
+			Port53Checked:     true,
+		},
+	}
+	cause := errors.New("boom")
+	err := DiagnoseErrorWith(context.Background(), source, cause, DiagnoseOptions{IgnoreLoopbackResolvers: true})
+	if strings.Contains(err.Error(), "system resolvers point at") {
+		t.Fatalf("error = %v, want no claim about loopback resolvers", err)
+	}
+	if !errors.Is(err, ErrPort53Held) {
+		t.Fatalf("error = %v, want the port signal to survive", err)
+	}
+}

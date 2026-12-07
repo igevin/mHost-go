@@ -41,10 +41,39 @@ func (d Diagnosis) Describe() string {
 	// 只说「谁占着」，不说「没人占」：lsof 以普通用户运行时看不到其它用户的
 	// socket，占着 53 端口的进程在别的用户下时会查不出来 —— 说错比不说更
 	// 糟（用户会以为端口没问题）。
-	if d.Port53Checked && len(d.Port53Owners) > 0 {
-		parts = append(parts, "port 53 is held by "+strings.Join(d.Port53Owners, ", "))
+	if blockers := d.Port53Blockers(); len(blockers) > 0 {
+		parts = append(parts, "port 53 is held by "+strings.Join(blockers, ", "))
+	} else if d.Port53Checked && len(d.Port53Owners) > 0 {
+		// 只有系统自带的解析器占着：用户关不掉它，也不该被劝去关。
+		parts = append(parts, "port 53 is only held by the system resolver")
 	}
 	return strings.Join(parts, "; ")
+}
+
+// systemPort53Owners 是系统自带、用户关不掉的 53 端口占用者。
+//
+// macOS 的 mDNSResponder 常驻在 53 上：把它算成「占用者」会让界面以「先关掉
+// 占着 53 端口的程序」为由撤掉「仍然接管」入口，而用户根本关不掉它。
+var systemPort53Owners = map[string]bool{"mDNSResponder": true}
+
+// Port53Blockers 是真正会挡住提权 proxy 的占用者（去掉系统自带的）。
+func (d Diagnosis) Port53Blockers() []string {
+	blockers := make([]string, 0, len(d.Port53Owners))
+	for _, owner := range d.Port53Owners {
+		if systemPort53Owners[ownerCommand(owner)] {
+			continue
+		}
+		blockers = append(blockers, owner)
+	}
+	return blockers
+}
+
+// ownerCommand 从「命令 (pid N)」里取出命令名。
+func ownerCommand(owner string) string {
+	if index := strings.Index(owner, " (pid "); index >= 0 {
+		return owner[:index]
+	}
+	return owner
 }
 
 // Diagnoser 可选：能说出「谁在抢」的系统 DNS 实现。
@@ -58,9 +87,19 @@ type Diagnoser interface {
 // 靠匹配渲染出来的英文句子 —— 措辞一改判定就会静默失效。
 var ErrPort53Held = errors.New("port 53 is held by another program")
 
-// Port53Held 判断诊断里 53 端口是不是被别人占着。
+// Port53Held 判断诊断里 53 端口是不是被**别的程序**占着。
+//
+// 系统自带的解析器（mDNSResponder）不算：用户关不掉它，也不是真正的阻塞者。
 func (d Diagnosis) Port53Held() bool {
-	return d.Port53Checked && len(d.Port53Owners) > 0
+	return d.Port53Checked && len(d.Port53Blockers()) > 0
+}
+
+// DiagnoseOptions 调整诊断的呈现。
+type DiagnoseOptions struct {
+	// IgnoreLoopbackResolvers 表示本应用已经把系统 DNS 写成了 loopback：
+	// 这时 `scutil --dns` 里指向 127.0.0.1 的解析器就是我们自己，不能再当成
+	// 「别的程序占着」写进详情 —— 那会与「接管未生效」的主提示互相矛盾。
+	IgnoreLoopbackResolvers bool
 }
 
 // DiagnoseError 给错误补上现场诊断。
@@ -68,6 +107,11 @@ func (d Diagnosis) Port53Held() bool {
 // 读不到诊断就原样返回（不能凭空编一个占用者）；端口被别人占着时额外包上
 // ErrPort53Held，errors.Is 链路保持不变。
 func DiagnoseError(ctx context.Context, source any, err error) error {
+	return DiagnoseErrorWith(ctx, source, err, DiagnoseOptions{})
+}
+
+// DiagnoseErrorWith 与 DiagnoseError 相同，但可以调整呈现。
+func DiagnoseErrorWith(ctx context.Context, source any, err error, options DiagnoseOptions) error {
 	if err == nil {
 		return nil
 	}
@@ -78,6 +122,9 @@ func DiagnoseError(ctx context.Context, source any, err error) error {
 	diagnosis, diagErr := diagnoser.Diagnose(ctx)
 	if diagErr != nil {
 		return err
+	}
+	if options.IgnoreLoopbackResolvers {
+		diagnosis.LoopbackResolvers = nil
 	}
 	text := diagnosis.Describe()
 	held := diagnosis.Port53Held()

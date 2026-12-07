@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -242,7 +243,7 @@ func (m *Manager) start(ctx context.Context, force bool) error {
 		recoveryErr := m.restorePendingWithPolicyLocked(context.Background(), true, false)
 		// 回滚照做（不能把系统 DNS 留在一个没在服务的地址上），但不能静默：
 		// 错误里要说清「系统 DNS 被谁覆盖、接管未生效」（#157）。
-		return errors.Join(m.withDiagnosis(ctx, err), stopErr, recoveryErr)
+		return errors.Join(m.withDiagnosisAfterTakeover(ctx, err), stopErr, recoveryErr)
 	}
 	go m.monitor(process)
 	return nil
@@ -533,6 +534,13 @@ func (m *Manager) withDiagnosis(ctx context.Context, err error) error {
 	return DiagnoseError(ctx, m.dns, err)
 }
 
+// withDiagnosisAfterTakeover 用于「已经写过 127.0.0.1 之后」的失败（读回
+// 验证）：那时 scutil 里指向 loopback 的解析器就是我们自己，不能再当成
+// 「别的程序占着」。
+func (m *Manager) withDiagnosisAfterTakeover(ctx context.Context, err error) error {
+	return DiagnoseErrorWith(ctx, m.dns, err, DiagnoseOptions{IgnoreLoopbackResolvers: true})
+}
+
 // capture 读接管前的系统 DNS。
 //
 // 强制接管时优先用原样读的那一份：系统 DNS 已经是 loopback 时普通 Capture
@@ -583,7 +591,10 @@ func proxyStartError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if strings.Contains(strings.ToLower(err.Error()), "address already in use") {
+	// 文本匹配之外再认系统错误：proxy 的日志尾巴是字符串，但错误也可能直接
+	// 来自本进程里的 net（那时 errors.Is 更可靠）。
+	if errors.Is(err, syscall.EADDRINUSE) ||
+		strings.Contains(strings.ToLower(err.Error()), "address already in use") {
 		return fmt.Errorf("%w (%w): %v", ErrPortInUse, ErrProxyStartFailed, err)
 	}
 	return fmt.Errorf("%w: %v", ErrProxyStartFailed, err)
