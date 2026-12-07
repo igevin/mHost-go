@@ -67,7 +67,7 @@ func problemKey(problem *app.UIError) string {
 func (m *DNSWorkbenchModel) Notifications() []Notification {
 	var items []Notification
 	if m.Problem != nil {
-		items = append(items, Notification{
+		item := Notification{
 			ID:        "dns.problem",
 			Key:       problemKey(m.Problem),
 			Scope:     "DNS",
@@ -75,8 +75,15 @@ func (m *DNSWorkbenchModel) Notifications() []Notification {
 			Message:   notificationMessageText(m.Problem),
 			Detail:    notificationDetailText(m.Problem),
 			Retryable: m.Problem.Retryable,
-			Dismiss:   func() { m.Problem = nil },
-		})
+			Dismiss:   func() { m.setProblem(nil) },
+		}
+		// 「仍然接管」必须出现在壳层的通知位上：发布版不画页面横幅，只在
+		// 横幅上放按钮等于真实用户没有出路（#157）。
+		if m.ProblemCanForce {
+			item.ActionLabel = "Take Over Anyway"
+			item.Action = m.StartDNSModeForce
+		}
+		items = append(items, item)
 	}
 	if m.Info != "" {
 		items = append(items, Notification{

@@ -26,6 +26,10 @@ type fakeDNSRuntime struct {
 	stopped    bool
 	running    bool
 	errors     chan error
+	// startErr 让 Start 失败；forceErr 让 StartForce 失败。
+	startErr     error
+	forceErr     error
+	forceStarted bool
 	// publicFallback 记录公共兜底开关的状态。
 	publicFallback bool
 }
@@ -34,7 +38,24 @@ func newFakeDNSRuntime() *fakeDNSRuntime {
 	return &fakeDNSRuntime{errors: make(chan error, 1)}
 }
 
-func (f *fakeDNSRuntime) Start(context.Context) error    { f.started = true; f.running = true; return nil }
+func (f *fakeDNSRuntime) Start(context.Context) error {
+	if f.startErr != nil {
+		return f.startErr
+	}
+	f.started = true
+	f.running = true
+	return nil
+}
+
+func (f *fakeDNSRuntime) StartForce(context.Context) error {
+	f.forceStarted = true
+	if f.forceErr != nil {
+		return f.forceErr
+	}
+	f.started = true
+	f.running = true
+	return nil
+}
 func (f *fakeDNSRuntime) Stop(context.Context) error     { f.stopped = true; f.running = false; return nil }
 func (f *fakeDNSRuntime) Shutdown(context.Context) error { f.stopped = true; return nil }
 func (f *fakeDNSRuntime) RecoverLeftovers(context.Context) error {

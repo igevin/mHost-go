@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -22,6 +23,18 @@ var (
 	// ErrDNSChangedManually 表示系统 DNS 与上次记录的不一致。可能是用户
 	// 手动改的，也可能是 DHCP 换了服务器。默认不接管，让用户确认。
 	ErrDNSChangedManually = errors.New("the system DNS changed outside mHost-go")
+	// ErrDNSIsLoopback 表示系统 DNS 已经指向本机地址，而且没有恢复记录：
+	// 多半是别的程序（clash / stash 的 TUN）正在接管系统 DNS。
+	//
+	// 默认不接管；用户明确确认后可以用 StartForce 仍然接管（#157）。
+	ErrDNSIsLoopback = errors.New("the system DNS already points to a local address")
+	// ErrProxyStartFailed 表示提权 proxy 起不来。
+	ErrProxyStartFailed = errors.New("the DNS proxy could not be started")
+	// ErrPortInUse 表示 53 端口被别的进程占着，proxy 起不来。
+	//
+	// 和「授权被取消」「helper 不存在」不是一回事：用户该做的是关掉占端口
+	// 的那个程序，而不是重试。
+	ErrPortInUse = errors.New("port 53 is already in use")
 	// ErrVerifyFailed 表示写入系统 DNS 后读回验证没过。
 	ErrVerifyFailed = errors.New("system DNS verification failed")
 	// ErrManualRecoveryRequired 表示系统 DNS 没能恢复回去，需要用户手动
@@ -171,19 +184,17 @@ func (m *Manager) start(ctx context.Context, force bool) error {
 	if err := m.recoverLocked(ctx, false); err != nil {
 		return fmt.Errorf("recover previous DNS session: %w", err)
 	}
-	original, err := m.dns.Capture(ctx)
+	original, err := m.capture(ctx, force)
 	if err != nil {
 		return fmt.Errorf("capture original DNS: %w", err)
 	}
-	for _, server := range original.Servers {
-		if address, parseErr := netip.ParseAddr(server); parseErr == nil && (address.IsLoopback() || address.IsUnspecified()) {
-			return fmt.Errorf(
-				"system DNS already points to %s without a recovery record: another program may already be controlling the system DNS",
-				address,
-			)
-		}
-	}
 	if !force {
+		// 两道闸门都只挡「默认」路径：用户确认「仍然接管」之后要有出口
+		// （#157）。loopback 被占时接管的是同一个地址，真正会被挡住的是
+		// proxy 起不来 —— 那一道会报「53 端口被占」并带上占用者。
+		if err := checkLocalSystemDNS(original); err != nil {
+			return m.withDiagnosis(ctx, err)
+		}
 		if err := m.checkManualChange(original); err != nil {
 			return err
 		}
@@ -208,7 +219,7 @@ func (m *Manager) start(ctx context.Context, force bool) error {
 		staleErr := m.launcher.StopStale(ctx)
 		// 恢复成功就清掉标记（恢复本身失败时它会保留标记）。
 		recoveryErr := m.restorePendingWithPolicyLocked(ctx, true, false)
-		return errors.Join(fmt.Errorf("start DNS proxy: %w", err), staleErr, recoveryErr)
+		return errors.Join(m.withDiagnosis(ctx, proxyStartError(err)), staleErr, recoveryErr)
 	}
 	m.mu.Lock()
 	m.process = process
@@ -230,7 +241,9 @@ func (m *Manager) start(ctx context.Context, force bool) error {
 		m.process = nil
 		m.mu.Unlock()
 		recoveryErr := m.restorePendingWithPolicyLocked(context.Background(), true, false)
-		return errors.Join(err, stopErr, recoveryErr)
+		// 回滚照做（不能把系统 DNS 留在一个没在服务的地址上），但不能静默：
+		// 错误里要说清「系统 DNS 被谁覆盖、接管未生效」（#157）。
+		return errors.Join(m.withDiagnosisAfterTakeover(ctx, err), stopErr, recoveryErr)
 	}
 	go m.monitor(process)
 	return nil
@@ -506,6 +519,85 @@ func (m *Manager) restorePendingWithPolicyLocked(ctx context.Context, clear bool
 		}
 	}
 	return nil
+}
+
+// RawCaptureProvider 可选：能把系统 DNS 原样读出来（含本机地址）的实现。
+//
+// 强制接管时需要它：普通 Capture 遇到「全是本机地址」会直接报错（那是
+// 「别接管」的信号），而用户已经明确说了「仍然接管」（#157）。
+type RawCaptureProvider interface {
+	CaptureIncludingLocal(context.Context) (DNSState, error)
+}
+
+// withDiagnosis 给错误补一句「谁在抢」的说明；读不到诊断就原样返回。
+func (m *Manager) withDiagnosis(ctx context.Context, err error) error {
+	return DiagnoseError(ctx, m.dns, err)
+}
+
+// withDiagnosisAfterTakeover 用于「已经写过 127.0.0.1 之后」的失败（读回
+// 验证）：那时 scutil 里指向 loopback 的解析器就是我们自己，不能再当成
+// 「别的程序占着」。
+func (m *Manager) withDiagnosisAfterTakeover(ctx context.Context, err error) error {
+	return DiagnoseErrorWith(ctx, m.dns, err, DiagnoseOptions{IgnoreLoopbackResolvers: true})
+}
+
+// capture 读接管前的系统 DNS。
+//
+// 强制接管时优先用原样读的那一份：系统 DNS 已经是 loopback 时普通 Capture
+// 会直接报错，用户确认「仍然接管」之后不能还卡在这里。
+func (m *Manager) capture(ctx context.Context, force bool) (DNSState, error) {
+	if force {
+		if provider, ok := m.dns.(RawCaptureProvider); ok {
+			return provider.CaptureIncludingLocal(ctx)
+		}
+	}
+	return m.dns.Capture(ctx)
+}
+
+// SystemDNSIsLocal 判断系统 DNS 是不是指向本机地址。
+func SystemDNSIsLocal(state DNSState) bool {
+	for _, server := range state.Servers {
+		address, parseErr := netip.ParseAddr(server)
+		if parseErr == nil && (address.IsLoopback() || address.IsUnspecified()) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkLocalSystemDNS 判断系统 DNS 是不是已经指向本机地址。
+//
+// 真实的 NetworkSetup 在 Capture 阶段就会拒绝并报 ErrDNSIsLoopback；这道闸门
+// 兜住的是「Capture 不拒绝、但状态里有本机地址」的实现。
+func checkLocalSystemDNS(state DNSState) error {
+	for _, server := range state.Servers {
+		address, parseErr := netip.ParseAddr(server)
+		if parseErr == nil && (address.IsLoopback() || address.IsUnspecified()) {
+			return fmt.Errorf(
+				"%w: %s — another program may already be controlling the system DNS",
+				ErrDNSIsLoopback,
+				address,
+			)
+		}
+	}
+	return nil
+}
+
+// proxyStartError 把 proxy 启动失败分类。
+//
+// 「53 端口被占」与「用户取消了授权」「helper 不在」需要的用户动作完全不
+// 一样，混在一个错误串里用户只会看到「打不开」。
+func proxyStartError(err error) error {
+	if err == nil {
+		return nil
+	}
+	// 文本匹配之外再认系统错误：proxy 的日志尾巴是字符串，但错误也可能直接
+	// 来自本进程里的 net（那时 errors.Is 更可靠）。
+	if errors.Is(err, syscall.EADDRINUSE) ||
+		strings.Contains(strings.ToLower(err.Error()), "address already in use") {
+		return fmt.Errorf("%w (%w): %v", ErrPortInUse, ErrProxyStartFailed, err)
+	}
+	return fmt.Errorf("%w: %v", ErrProxyStartFailed, err)
 }
 
 // ActiveServiceProvider 可选：能说出当前活动网络服务的系统 DNS 实现。

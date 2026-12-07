@@ -33,11 +33,16 @@ func (m *DNSWorkbenchModel) View(c *ui.Context) {
 				ui.Column(c).Gap(4).Padding(10, 20).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
 					ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, problem.Message).Bold().Grow(1).MinWidth(0)
+						// 闸门挡住时给一条出路：用户确认后仍然接管（#157）。
+						if m.ProblemCanForce && ui.Button(c, "Take Over Anyway").Disabled(m.busy()).Clicked() {
+							m.StartDNSModeForce()
+						}
 						if problem.Detail != "" && ui.Button(c, "Copy Details").Clicked() {
 							mygo.Clipboard.WriteText(problem.Detail)
 						}
 						if ui.Button(c, "Dismiss").Clicked() {
 							m.Problem = nil
+							m.ProblemCanForce = false
 						}
 					})
 					if problem.Detail != "" {

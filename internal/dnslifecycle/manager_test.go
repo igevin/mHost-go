@@ -128,7 +128,7 @@ func (l *fakeLauncher) StopStale(context.Context) error {
 	return l.stopStaleErr
 }
 
-func newTestManager(t *testing.T, dns *fakeDNS, launcher *fakeLauncher) (*Manager, *FileStore) {
+func newTestManager(t *testing.T, dns SystemDNS, launcher *fakeLauncher) (*Manager, *FileStore) {
 	t.Helper()
 	store := NewFileStore(t.TempDir())
 	return NewManager(store, dns, launcher), store

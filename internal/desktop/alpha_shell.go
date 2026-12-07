@@ -155,7 +155,9 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 			dns.OnProfileSaved = func() {
 				if err := boot.DNSRules.Reload(); err != nil {
 					problem := classifyUIError("reload_dns_rules", err)
-					dns.Problem = problem
+					// 走 SetProblem：它会复位「仍然接管」入口，否则这个与接管
+					// 无关的错误上会挂着一个会强制接管系统 DNS 的按钮（#157）。
+					dns.SetProblem(problem)
 					if dns.OnProblem != nil {
 						dns.OnProblem(problem)
 					}
@@ -215,7 +217,7 @@ func (m *AlphaModel) startDNS() {
 			_ = m.Boot.DNSRules.Watch(ctx, dnsRulesWatchInterval, func(err error) {
 				m.DNS.Dispatch(func() {
 					problem := classifyUIError("reload_dns_rules", err)
-					m.DNS.Problem = problem
+					m.DNS.SetProblem(problem)
 					// 规则热加载失败要全局可见：用户可能停在 Hosts 页，
 					// 只写在 DNS 页就等于没有提示。同一个错误对象进两处，
 					// 通知位会去重。
@@ -760,6 +762,9 @@ func (m *AlphaModel) notificationSlot(c *ui.Context) {
 				if top.Retryable && top.Retry != nil && ui.Button(c, "Retry").Clicked() {
 					top.Retry()
 				}
+				if top.ActionLabel != "" && top.Action != nil && ui.Button(c, top.ActionLabel).Clicked() {
+					top.Action()
+				}
 				if top.Detail != "" && ui.Button(c, "Copy Details").Clicked() {
 					mygo.Clipboard.WriteText(top.Detail)
 				}
@@ -774,8 +779,15 @@ func (m *AlphaModel) notificationSlot(c *ui.Context) {
 			}
 			if rest := otherNotifications(items, top); len(rest) > 0 {
 				ui.Collapsible(c, fmt.Sprintf("%d more", len(rest)), &m.moreNotificationsOpen, func() {
-					for _, line := range formatNotificationList(rest) {
-						ui.Text(c, line).FontSize(fontSecondary).TextColor(theme.TextMuted)
+					for _, item := range rest {
+						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, notificationLine(item)).FontSize(fontSecondary).TextColor(theme.TextMuted).Grow(1).MinWidth(0)
+							// 折叠起来的通知也要有出路：只给最上面那条渲染动作
+							// 的话，一条更早的全局错误会把「仍然接管」挤掉（#157）。
+							if item.ActionLabel != "" && item.Action != nil && ui.Button(c, item.ActionLabel).Clicked() {
+								item.Action()
+							}
+						})
 					}
 				})
 			}

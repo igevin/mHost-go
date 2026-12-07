@@ -50,9 +50,34 @@ func (n *NetworkSetup) Capture(ctx context.Context) (DNSState, error) {
 		filtered = append(filtered, server)
 	}
 	if len(filtered) == 0 {
-		return DNSState{}, fmt.Errorf("system DNS on %q contains only local resolvers; restore it before starting", service)
+		// 类型化：运行时第一步就读它（captureUpstreamFallback），不类型化的话
+		// 界面认不出「系统 DNS 已经被别的程序占着」，也就给不出「仍然接管」
+		// 的出路（#157）。
+		return DNSState{}, fmt.Errorf("%w: system DNS on %q contains only local resolvers; restore it before starting", ErrDNSIsLoopback, service)
 	}
 	return DNSState{Service: service, Kind: KindManual, Servers: filtered}, nil
+}
+
+// CaptureIncludingLocal 原样读出系统 DNS，**不**因为「全是本机地址」而拒绝。
+//
+// 普通 Capture 遇到本机地址会报错：那是「别接管」的信号。强制接管（用户
+// 明确确认「仍然接管」）时要能拿到接管前的样子，恢复时才能原样还回去
+// （#157）。
+func (n *NetworkSetup) CaptureIncludingLocal(ctx context.Context) (DNSState, error) {
+	ctx, cancel := n.withTimeout(ctx)
+	defer cancel()
+	service, err := n.activeService(ctx)
+	if err != nil {
+		return DNSState{}, err
+	}
+	servers, err := n.readServers(ctx, service)
+	if err != nil {
+		return DNSState{}, err
+	}
+	if len(servers) == 0 {
+		return DNSState{Service: service, Kind: KindDHCPEmpty}, nil
+	}
+	return DNSState{Service: service, Kind: KindManual, Servers: servers}, nil
 }
 
 func (n *NetworkSetup) Set(ctx context.Context, state DNSState) error {

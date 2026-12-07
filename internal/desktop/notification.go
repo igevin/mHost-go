@@ -62,6 +62,14 @@ type Notification struct {
 	Retryable bool
 	// Retry 是重试动作。
 	Retry func()
+	// ActionLabel 是额外动作按钮上的字；空表示没有额外动作。
+	//
+	// 「重试」之外的出路用它给：例如启动被闸门挡住时的「仍然接管」（#157）。
+	// 发布版走壳层托管，页面横幅根本不画 —— 只在页面横幅上放按钮，真实
+	// 用户是看不到的。
+	ActionLabel string
+	// Action 是额外动作。
+	Action func()
 	// Dismiss 是关闭动作（没有就只展示，不给关闭按钮）。
 	Dismiss func()
 }
@@ -162,16 +170,20 @@ func notificationDetailText(problem *app.UIError) string {
 	return problem.Detail
 }
 
+// notificationLine 把一条通知渲染成一行文字。
+func notificationLine(item Notification) string {
+	line := item.Severity.Label()
+	if scope := notificationScopeLabel(item); scope != "" {
+		line += " · " + scope
+	}
+	return line + " · " + item.Message
+}
+
 // formatNotificationList 把其余通知渲染成详情行。
 func formatNotificationList(items []Notification) []string {
 	lines := make([]string, 0, len(items))
 	for _, item := range items {
-		line := item.Severity.Label()
-		if scope := notificationScopeLabel(item); scope != "" {
-			line += " · " + scope
-		}
-		line += " · " + item.Message
-		lines = append(lines, line)
+		lines = append(lines, notificationLine(item))
 	}
 	return lines
 }
