@@ -71,10 +71,11 @@ func resolversFrom(resolvers []dnslifecycle.SCUtilResolver) []dnsstatus.Resolver
 	converted := make([]dnsstatus.Resolver, 0, len(resolvers))
 	for _, resolver := range resolvers {
 		converted = append(converted, dnsstatus.Resolver{
-			Nameservers: resolver.Nameservers,
-			Order:       resolver.Order,
-			HasOrder:    resolver.HasOrder,
-			Domain:      resolver.Domain,
+			Nameservers:   append([]string(nil), resolver.Nameservers...),
+			SearchDomains: append([]string(nil), resolver.SearchDomains...),
+			Order:         resolver.Order,
+			HasOrder:      resolver.HasOrder,
+			Domain:        resolver.Domain,
 		})
 	}
 	return converted

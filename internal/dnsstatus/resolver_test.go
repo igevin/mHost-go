@@ -44,6 +44,54 @@ func TestEvaluatePreemptedWhenAnotherResolverComesFirst(t *testing.T) {
 	}
 }
 
+func TestEvaluatePreemptedIncludesSearchDomains(t *testing.T) {
+	tests := []struct {
+		name          string
+		searchDomains []string
+		wantSubstr    string
+		forbidSubstr  string
+	}{
+		{
+			name:          "single search domain identifies the preempting software",
+			searchDomains: []string{"stash"},
+			wantSubstr:    "1.0.0.1 (stash)",
+		},
+		{
+			name:          "multiple search domains are trimmed, deduplicated, and joined",
+			searchDomains: []string{" stash ", "", "corp.local", "stash"},
+			wantSubstr:    "1.0.0.1 (stash, corp.local)",
+		},
+		{
+			name:          "blank search domains do not leave empty parentheses",
+			searchDomains: []string{" ", ""},
+			wantSubstr:    "The system asks 1.0.0.1 before this app",
+			forbidSubstr:  "()",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			verdict := Evaluate(runningSnapshot(
+				Resolver{
+					Nameservers:   []string{"1.0.0.1"},
+					SearchDomains: tt.searchDomains,
+					Order:         101400,
+					HasOrder:      true,
+				},
+				localResolver(200000),
+			))
+			if verdict.State != StatePreempted {
+				t.Fatalf("state = %q, want %q", verdict.State, StatePreempted)
+			}
+			if !strings.Contains(verdict.Detail, tt.wantSubstr) {
+				t.Fatalf("detail = %q, want substring %q", verdict.Detail, tt.wantSubstr)
+			}
+			if tt.forbidSubstr != "" && strings.Contains(verdict.Detail, tt.forbidSubstr) {
+				t.Fatalf("detail = %q, must not contain %q", verdict.Detail, tt.forbidSubstr)
+			}
+		})
+	}
+}
+
 func TestEvaluatePreemptedBeatsNoUpstream(t *testing.T) {
 	// 两个问题同时存在时，先说更根本的那个：解析根本没走我们，上游有没有
 	// 都无所谓。

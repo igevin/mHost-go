@@ -41,11 +41,67 @@ resolver #2
 func TestParseSCUtilResolversReadsOrderAndNameservers(t *testing.T) {
 	resolvers := parseSCUtilResolvers(preemptingResolverOutput)
 	want := []SCUtilResolver{
-		{Nameservers: []string{"1.0.0.1"}, Order: 101200, HasOrder: true},
+		{Nameservers: []string{"1.0.0.1"}, SearchDomains: []string{"stash"}, Order: 101200, HasOrder: true},
 		{Nameservers: []string{"127.0.0.1"}, Order: 200000, HasOrder: true},
 	}
 	if !reflect.DeepEqual(resolvers, want) {
 		t.Fatalf("resolvers = %+v, want %+v", resolvers, want)
+	}
+}
+
+func TestParseSCUtilResolversReadsSearchDomains(t *testing.T) {
+	tests := []struct {
+		name              string
+		input             string
+		wantDomain        string
+		wantSearchDomains []string
+	}{
+		{
+			name: "single search domain without scoped domain",
+			input: `resolver #1
+  search domain[0] : stash
+  nameserver[0] : 1.0.0.1
+  order    : 101400
+`,
+			wantDomain:        "",
+			wantSearchDomains: []string{"stash"},
+		},
+		{
+			name: "deduplicates multiple search domains preserving order",
+			input: `resolver #1
+  search domain[0] : stash
+  search domain[1] : corp.local
+  search domain[2] : stash
+  nameserver[0] : 1.0.0.1
+  order    : 101400
+`,
+			wantDomain:        "",
+			wantSearchDomains: []string{"stash", "corp.local"},
+		},
+		{
+			name: "keeps scoped domain separate from search domains",
+			input: `resolver #1
+  domain   : stash
+  nameserver[0] : 1.0.0.1
+  order    : 101401
+`,
+			wantDomain:        "stash",
+			wantSearchDomains: nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resolvers := parseSCUtilResolvers(tt.input)
+			if len(resolvers) != 1 {
+				t.Fatalf("resolvers = %d, want 1", len(resolvers))
+			}
+			if resolvers[0].Domain != tt.wantDomain {
+				t.Fatalf("domain = %q, want %q", resolvers[0].Domain, tt.wantDomain)
+			}
+			if !reflect.DeepEqual(resolvers[0].SearchDomains, tt.wantSearchDomains) {
+				t.Fatalf("searchDomains = %v, want %v", resolvers[0].SearchDomains, tt.wantSearchDomains)
+			}
+		})
 	}
 }
 

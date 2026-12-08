@@ -35,11 +35,20 @@ var scutilOrderPattern = regexp.MustCompile(`(?m)^\s*order\s*:\s*(\d+)\s*$`)
 // #154 里的 VPN resolver 正是只有 search domain，它确实会抢先。
 var scutilDomainPattern = regexp.MustCompile(`(?m)^\s*domain\s*:\s*(\S+)\s*$`)
 
+// scutilSearchDomainPattern 匹配 resolver 的 `search domain[i] :` 行。
+//
+// VPN / TUN 注册的 supplemental resolver 常常在这里留下来源标识（例如
+// `search domain[0] : stash`），状态卡带上它能让用户一眼看出是谁在抢先（#168）。
+var scutilSearchDomainPattern = regexp.MustCompile(`(?m)^\s*search domain\[\d+\]\s*:\s*(\S+)\s*$`)
+
 // SCUtilResolver 是 `scutil --dns` 里的一个 resolver 块。
 type SCUtilResolver struct {
 	// Nameservers 是这个解析器用的 DNS 服务器（保留 loopback：接管之后
 	// 本应用自己就是其中一个）。
 	Nameservers []string
+	// SearchDomains 是这个解析器声明的搜索后缀（`search domain[i]`），
+	// 不是限定域；仅用于帮助用户识别抢先的解析器来源。
+	SearchDomains []string
 	// Order 是优先级：数字小的先被问。
 	Order int
 	// HasOrder 表示这一块真的报了 order。没报就不能参与优先级比较。
@@ -136,6 +145,15 @@ func parseSCUtilResolvers(output string) []SCUtilResolver {
 		}
 		if match := scutilDomainPattern.FindStringSubmatch(block); match != nil {
 			resolver.Domain = match[1]
+		}
+		seenSearchDomains := map[string]bool{}
+		for _, match := range scutilSearchDomainPattern.FindAllStringSubmatch(block, -1) {
+			domain := strings.TrimSpace(match[1])
+			if domain == "" || seenSearchDomains[domain] {
+				continue
+			}
+			seenSearchDomains[domain] = true
+			resolver.SearchDomains = append(resolver.SearchDomains, domain)
 		}
 		resolvers = append(resolvers, resolver)
 	}

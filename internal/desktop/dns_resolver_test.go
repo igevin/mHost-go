@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/igevin/mHost-go/internal/dnslifecycle"
@@ -20,7 +21,7 @@ func TestDNSStatusCardReportsAPreemptingResolver(t *testing.T) {
 		LocalServers:    []string{"127.0.0.1"},
 		UpstreamServers: []string{"9.9.9.9"},
 		Resolvers: []dnslifecycle.SCUtilResolver{
-			{Nameservers: []string{"1.0.0.1"}, Order: 101200, HasOrder: true},
+			{Nameservers: []string{"1.0.0.1"}, SearchDomains: []string{"stash"}, Order: 101400, HasOrder: true},
 			{Nameservers: []string{"127.0.0.1"}, Order: 200000, HasOrder: true},
 		},
 	}
@@ -29,6 +30,9 @@ func TestDNSStatusCardReportsAPreemptingResolver(t *testing.T) {
 	harness.waitFor(func() bool { return harness.model.Verdict.State == dnsstatus.StatePreempted })
 	if !harness.model.Verdict.Warning {
 		t.Fatal("the status card must warn when the rules are not being applied")
+	}
+	if !strings.Contains(harness.model.Verdict.Detail, "1.0.0.1 (stash)") {
+		t.Fatalf("detail = %q, want search domain clue (stash)", harness.model.Verdict.Detail)
 	}
 }
 
