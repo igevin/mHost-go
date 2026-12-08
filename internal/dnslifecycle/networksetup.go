@@ -4,10 +4,20 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/igevin/mHost-go/internal/elevate"
+)
+
+var (
+	// nwiInterfaceFlagsPattern 匹配 `scutil --nwi` 中每个接口块的首行，例如：
+	//   en0 : flags      : 0x5 (IPv4,DNS)
+	// 末尾的冒号天然排除汇总行 `REACH : flags 0x00000002 (Reachable)`。
+	nwiInterfaceFlagsPattern = regexp.MustCompile(`^\s*([a-zA-Z0-9._-]+)\s*:\s*flags\s*:`)
+	// nwiSummaryPattern 匹配 `scutil --nwi` 末尾的 `Network interfaces: en0 utun5`。
+	nwiSummaryPattern = regexp.MustCompile(`^\s*Network interfaces:\s*(.+)$`)
 )
 
 type CommandRunner interface {
@@ -150,11 +160,18 @@ func (n *NetworkSetup) activeService(ctx context.Context) (string, error) {
 // 那时记录里的服务已经不是活动的那个，只恢复它的话，当前活动服务仍然
 // 指着 127.0.0.1 —— 用户没有解析能力。
 func (n *NetworkSetup) ActiveService(ctx context.Context) (string, error) {
+	ctx, cancel := n.withTimeout(ctx)
+	defer cancel()
 	return n.activeService(ctx)
 }
 
 // activeDevice 返回默认路由所在的设备名（en0 这样的）与它对应的网络
 // 服务名（Wi-Fi 这样的）。
+//
+// VPN / TUN 开启时默认路由在 utun* 这类虚拟隧道接口上，映射不到硬件端口：
+// 此时从 `scutil --nwi` 找出实际活跃且在白名单内的物理网络服务（#168）。
+// 若默认路由本身已经映射到一个不在白名单内的硬件端口（如 Bluetooth PAN），
+// 不做回退，继续按白名单拒绝。
 func (n *NetworkSetup) activeDevice(ctx context.Context) (string, string, error) {
 	if n.runner == nil {
 		return "", "", fmt.Errorf("networksetup is only supported on macOS")
@@ -176,11 +193,132 @@ func (n *NetworkSetup) activeDevice(ctx context.Context) (string, string, error)
 	if err != nil {
 		return "", "", fmt.Errorf("list hardware ports: %w", err)
 	}
-	service := hardwarePortForDevice(string(ports), device)
+	portsText := string(ports)
+	service := hardwarePortForDevice(portsText, device)
+	if service == "" && isVirtualTunnelDevice(device) {
+		return n.fallbackPhysicalDevice(ctx, portsText, device)
+	}
 	if err := validateService(service); err != nil {
 		return "", "", fmt.Errorf("active device %q: %w", device, err)
 	}
 	return device, service, nil
+}
+
+// fallbackPhysicalDevice 在默认路由为虚拟隧道接口（utun* 等）时，通过
+// `scutil --nwi` 找出按系统服务顺序排列的首个活跃白名单物理网络服务。
+func (n *NetworkSetup) fallbackPhysicalDevice(ctx context.Context, portsText, tunnelDevice string) (string, string, error) {
+	nwi, err := n.runner.Run(ctx, "/usr/sbin/scutil", "--nwi")
+	if err != nil {
+		return "", "", fmt.Errorf("active device %q is a tunnel interface; read active physical interfaces: %w", tunnelDevice, err)
+	}
+	for _, candidate := range parseNWIActiveDevices(string(nwi)) {
+		if candidate == tunnelDevice || isVirtualTunnelDevice(candidate) {
+			continue
+		}
+		service := hardwarePortForDevice(portsText, candidate)
+		if service == "" {
+			continue
+		}
+		if err := validateService(service); err != nil {
+			continue
+		}
+		return candidate, service, nil
+	}
+	return "", "", fmt.Errorf("active device %q is a tunnel interface and no active physical network service is in the Phase 0 allowlist", tunnelDevice)
+}
+
+// isVirtualTunnelDevice 判断接口名是不是虚拟隧道接口（如 utun5、ppp0、ipsec0）。
+func isVirtualTunnelDevice(device string) bool {
+	lower := strings.ToLower(strings.TrimSpace(device))
+	for _, prefix := range []string{"utun", "tun", "tap", "ppp", "ipsec", "wg"} {
+		if !strings.HasPrefix(lower, prefix) {
+			continue
+		}
+		suffix := lower[len(prefix):]
+		if isDigits(suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// isDigits 判断字符串是否非空且全为十进制数字。
+func isDigits(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, ch := range value {
+		if ch < '0' || ch > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// parseNWIActiveDevices 从 `scutil --nwi` 输出中按优先级提取活跃且可达的
+// 接口名。
+//
+// 优先采用 IPv4 / IPv6 信息块里非 `Not Reachable` 的接口，再以末尾的
+// `Network interfaces:` 汇总行兜底（排除已在块中被明确标为不可达的接口）。
+func parseNWIActiveDevices(output string) []string {
+	active := make([]string, 0, 4)
+	seen := map[string]bool{}
+	reachable := map[string]bool{}
+	unreachable := map[string]bool{}
+	var summary []string
+
+	current := ""
+	currentUnreachable := false
+	flush := func() {
+		if current == "" {
+			return
+		}
+		if currentUnreachable {
+			unreachable[current] = true
+		} else {
+			reachable[current] = true
+			if !seen[current] {
+				seen[current] = true
+				active = append(active, current)
+			}
+		}
+		current = ""
+		currentUnreachable = false
+	}
+
+	for _, rawLine := range strings.Split(output, "\n") {
+		if match := nwiSummaryPattern.FindStringSubmatch(rawLine); match != nil {
+			flush()
+			summary = append(summary, strings.Fields(match[1])...)
+			continue
+		}
+		if match := nwiInterfaceFlagsPattern.FindStringSubmatch(rawLine); match != nil {
+			flush()
+			if !strings.EqualFold(match[1], "REACH") {
+				current = match[1]
+				currentUnreachable = false
+			}
+			continue
+		}
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "REACH ") || strings.HasPrefix(trimmed, "IPv4 ") || strings.HasPrefix(trimmed, "IPv6 ") {
+			flush()
+			continue
+		}
+		if current != "" && strings.HasPrefix(trimmed, "reach") && strings.Contains(trimmed, "Not Reachable") {
+			currentUnreachable = true
+		}
+	}
+	flush()
+
+	for _, device := range summary {
+		if seen[device] || (unreachable[device] && !reachable[device]) {
+			continue
+		}
+		seen[device] = true
+		active = append(active, device)
+	}
+	return active
 }
 
 func (n *NetworkSetup) readServers(ctx context.Context, service string) ([]string, error) {
