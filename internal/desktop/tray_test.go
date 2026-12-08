@@ -359,6 +359,18 @@ func TestAlphaModelTraySnapshotAndSwitchHostsProfile(t *testing.T) {
 	if model.AdBlock.State.Enabled {
 		t.Fatal("ToggleAdBlock(false) did not disable AdBlock")
 	}
+
+	// 验证从托盘发起 DNS 操作失败时自动切到 DNS 页并唤起主窗口。
+	runtime.startErr = errString("port 53 held")
+	windowShown = false
+	model.SelectedNav = navHosts
+	actions.StartDNS()
+	if !windowShown {
+		t.Fatal("failed tray DNS action must reveal the main window so user sees the error")
+	}
+	if model.SelectedNav != navDNS {
+		t.Fatalf("SelectedNav after failed tray DNS action = %d, want navDNS", model.SelectedNav)
+	}
 }
 
 var _ = adblock.ResponseZeroAddress

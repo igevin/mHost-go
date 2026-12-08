@@ -354,6 +354,9 @@ func (a *App) syncTray() {
 	if a.traySync == nil || a.Model == nil {
 		return
 	}
+	if revealer, ok := a.Model.(interface{ RevealIfTrayDNSActionFailed(func()) }); ok {
+		revealer.RevealIfTrayDNSActionFailed(a.showWindow)
+	}
 	provider, ok := a.Model.(TrayProvider)
 	if !ok {
 		return

@@ -342,12 +342,29 @@ func (m *AlphaModel) TraySnapshot() traySnapshot {
 		snap.DNSAction = primaryDNSAction(view.Actions)
 	}
 	if m.AdBlock != nil && m.AdBlock.Service != nil {
-		state := m.AdBlock.Service.State()
+		// 直接读模型里缓存的快照（启动时预热、变更后刷新），不在渲染路径上
+		// 持服务锁深拷贝，避免与后台写盘竞争阻塞 UI 线程。
 		snap.AdBlockAvailable = true
-		snap.AdBlockEnabled = state.Enabled
+		snap.AdBlockEnabled = m.AdBlock.State.Enabled
 		snap.AdBlockBusy = m.AdBlock.BusyLabel != ""
 	}
 	return snap
+}
+
+// RevealIfTrayDNSActionFailed 在托盘发起的 DNS 操作结束后检查结果（#176）：
+// 成功时静默完成；失败时唤起主窗口并切到 DNS 页，避免用户看到「点了没反应」。
+func (m *AlphaModel) RevealIfTrayDNSActionFailed(showWindow func()) {
+	if !m.trayDNSActionPending || m.DNS == nil || m.DNS.busy() {
+		return
+	}
+	m.trayDNSActionPending = false
+	if m.DNS.Problem == nil {
+		return
+	}
+	m.SelectedNav = navDNS
+	if showWindow != nil {
+		showWindow()
+	}
 }
 
 // TrayActions 返回托盘菜单绑定的安全动作集（#176）。
@@ -404,21 +421,27 @@ func (m *AlphaModel) TrayActions(showWindow func()) trayActions {
 		StartDNS: func() {
 			runOnUI(func() {
 				if m.DNS != nil && m.DNS.Runtime != nil {
+					m.trayDNSActionPending = true
 					m.DNS.StartDNSMode()
+					m.RevealIfTrayDNSActionFailed(showWindow)
 				}
 			})
 		},
 		StopDNS: func() {
 			runOnUI(func() {
 				if m.DNS != nil && m.DNS.Runtime != nil {
+					m.trayDNSActionPending = true
 					m.DNS.StopDNSMode()
+					m.RevealIfTrayDNSActionFailed(showWindow)
 				}
 			})
 		},
 		RestoreDNS: func() {
 			runOnUI(func() {
 				if m.DNS != nil && m.DNS.Runtime != nil {
+					m.trayDNSActionPending = true
 					m.DNS.RestoreSystemDNS()
+					m.RevealIfTrayDNSActionFailed(showWindow)
 				}
 			})
 		},
