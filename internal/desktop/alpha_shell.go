@@ -306,11 +306,26 @@ func (m *AlphaModel) topNav(c *ui.Context) {
 			}
 		}
 		ui.Spacer(c)
-		if m.Hosts.busy() {
+		if m.busy() {
 			ui.Text(c, "working…").FontSize(fontSecondary).TextColor(theme.TextMuted)
 		}
 		m.appMenuButton(c)
 	})
+}
+
+// busy 报告应用当前是否有任何后台操作正在进行（#172）：覆盖 Hosts、DNS、
+// AdBlock 与 History 恢复，避免只在 Hosts 忙时才在顶栏提示。
+func (m *AlphaModel) busy() bool {
+	if m.Hosts != nil && m.Hosts.busy() {
+		return true
+	}
+	if m.DNS != nil && m.DNS.busy() {
+		return true
+	}
+	if m.AdBlock != nil && m.AdBlock.BusyLabel != "" {
+		return true
+	}
+	return m.restoring
 }
 
 // crossModeOverlap 找出两种模式都管着的域名。
@@ -424,13 +439,16 @@ func (m *AlphaModel) dnsLight() lightState {
 }
 
 // selectedMode 返回当前所在的模式页（History、System Hosts 算 Hosts 的
-// 二级入口）。
+// 二级入口；Data 属于应用级页面，不归属任何模式，避免误高亮 Hosts 或显示
+// Hosts 的二级导航，#172）。
 func (m *AlphaModel) selectedMode() int {
 	switch m.SelectedNav {
 	case navDNS, navAdBlock:
 		return navDNS
 	case navHosts, navHistory, navSystemHosts:
 		return navHosts
+	case navData:
+		return navData
 	default:
 		return navHosts
 	}
@@ -724,6 +742,59 @@ func (m *AlphaModel) shellNotifications() []Notification {
 		if m.AdBlock != nil {
 			items = append(items, m.AdBlock.Notifications()...)
 		}
+	case navHistory:
+		items = append(items, m.historyNotifications()...)
+	}
+	return items
+}
+
+// historyNotifications 暴露 History 页的恢复结果与列表读取错误，走壳层统一
+// 通知槽（#172），与 Hosts / DNS / AdBlock 保持一致的严重度与交互。
+func (m *AlphaModel) historyNotifications() []Notification {
+	var items []Notification
+	if m.restoreProblem != nil {
+		detail := m.restoreProblem.Detail
+		const safetyNote = "The system hosts file was not changed unless stated above. A safety backup is created before every restore; press Refresh and try again."
+		if detail != "" {
+			detail += "\n" + safetyNote
+		} else {
+			detail = safetyNote
+		}
+		items = append(items, Notification{
+			ID:       "history.restore_problem",
+			Key:      problemKey(m.restoreProblem),
+			Scope:    "History",
+			Severity: severityForProblem(m.restoreProblem),
+			Message:  "Restore failed: " + m.restoreProblem.Message,
+			Detail:   detail,
+			Dismiss:  func() { m.restoreProblem = nil },
+		})
+	}
+	if m.historyErr != nil {
+		items = append(items, Notification{
+			ID:        "history.load_error",
+			Scope:     "History",
+			Severity:  SeverityError,
+			Message:   "Cannot list apply backups: " + m.historyErr.Error(),
+			Detail:    m.historyErr.Error(),
+			Retryable: true,
+			Retry: func() {
+				if m.historyLoading || m.restoring {
+					return
+				}
+				m.historyLoaded = false
+				m.LoadHistory(context.Background())
+			},
+		})
+	}
+	if m.restoreInfo != "" {
+		items = append(items, Notification{
+			ID:       "history.restore_info",
+			Scope:    "History",
+			Severity: SeverityNotice,
+			Message:  m.restoreInfo,
+			Dismiss:  func() { m.restoreInfo = "" },
+		})
 	}
 	return items
 }
@@ -996,21 +1067,10 @@ func (m *AlphaModel) historyView(c *ui.Context) {
 		if m.restoring {
 			ui.Text(c, "Restoring… administrator authorization may be required.").TextColor(theme.TextMuted)
 		}
-		if m.restoreProblem != nil {
-			ui.Text(c, "Restore failed: "+m.restoreProblem.Message).TextColor(theme.TextMuted)
-			ui.Text(c, "The system hosts was not changed unless stated above. A safety backup is created before every restore; press Refresh and try again.").
-				FontSize(fontCaption).TextColor(theme.TextMuted)
-		}
-		if m.restoreInfo != "" {
-			ui.Text(c, m.restoreInfo).Bold()
-		}
 
 		ui.Text(c, "Apply backups").FontSize(fontSection).Bold()
 		if m.historyLoading && !m.historyLoaded {
 			ui.Text(c, "Loading…").TextColor(theme.TextMuted)
-		}
-		if m.historyErr != nil {
-			ui.Text(c, "Cannot list apply backups: "+m.historyErr.Error()).TextColor(theme.TextMuted)
 		}
 		if m.historyLoaded && len(m.history) == 0 && m.historyErr == nil {
 			ui.Text(c, "No apply backups yet.").TextColor(theme.TextMuted)
@@ -1019,9 +1079,11 @@ func (m *AlphaModel) historyView(c *ui.Context) {
 		// 东西，跟 Apply 备份不是一回事，放在一起用户会以为能在这里
 		// 恢复它。
 		ui.Scroll(c).Fill().Children(func() {
-			for i := range m.history {
-				m.historyRow(c, &m.history[i])
-			}
+			ui.Column(c).FillWidth().Children(func() {
+				for i := range m.history {
+					m.historyRow(c, &m.history[i])
+				}
+			})
 		})
 	})
 	// 确认弹层挂在页面容器外面：不跟着列表滚。
@@ -1032,7 +1094,8 @@ func (m *AlphaModel) historyView(c *ui.Context) {
 // 安全备份（#35 review）带明确标记，避免与 Apply 备份的归属展示混淆。
 func (m *AlphaModel) historyRow(c *ui.Context, backup *app.ApplyBackupRef) {
 	theme := c.Theme()
-	ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).FillWidth().Gap(10).Padding(8, 4).AlignItems(ui.Center).
+		BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
 		ui.Text(c, backup.CreatedAt.Format("2006-01-02 15:04")).SingleLine()
 		ui.Text(c, historyProfileLabel(*backup)).SingleLine().Grow(1)
 		if backup.Kind == app.BackupKindSafety {

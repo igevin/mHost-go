@@ -265,7 +265,7 @@ func (m *DNSWorkbenchModel) dnsEmptyView(c *ui.Context) {
 func (m *DNSWorkbenchModel) profileSidebar(c *ui.Context) {
 	theme := c.Theme()
 	// 方向键只在侧栏有焦点时生效（OnShortcut 绑在焦点子树上）。
-	ui.Column(c).Width(230).FillHeight().Padding(10, 12).Gap(6).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).
+	ui.Column(c).Width(230).FillHeight().Padding(10, 12).Gap(6).
 		OnShortcut(ui.Modifiers(0), ui.KeyDown, func() {
 			m.selectProfileByOffset(1)
 		}).OnShortcut(ui.Modifiers(0), ui.KeyUp, func() {
@@ -280,10 +280,15 @@ func (m *DNSWorkbenchModel) profileSidebar(c *ui.Context) {
 		if m.Admin != nil && m.Picker != nil && ui.Button(c, "Import Folder…").Disabled(m.busy()).Clicked() {
 			m.ImportFromDirectory()
 		}
-		for _, profile := range m.Profiles {
-			m.profileListRow(c, profile)
-		}
-		ui.Spacer(c)
+		// 列表放进滚动容器（#172）：Profile 增多时不撑破侧栏，顶部操作与底部
+		// 说明留在滚动容器之外。
+		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
+			ui.Column(c).FillWidth().Gap(4).Children(func() {
+				for _, profile := range m.Profiles {
+					m.profileListRow(c, profile)
+				}
+			})
+		})
 		ui.Text(c, "Profiles are stored in the data directory; the DNS server reads them from there.").
 			FontSize(fontCaption).TextColor(theme.TextMuted).MinWidth(0)
 	})
@@ -375,11 +380,29 @@ func (m *DNSWorkbenchModel) profileActionsMenu(c *ui.Context, profile *app.DNSPr
 	}).Disabled(m.busy())
 }
 
+// dnsSaveTooltip 根据当前 Profile 是否参与应答，给出与实际行为一致的 Save 提示（#172）。
+func dnsSaveTooltip(enabled bool) string {
+	if enabled {
+		return "Save the rules and reload them into the local DNS server"
+	}
+	return "Save the rules to disk (this profile is not in use yet)"
+}
+
+// dnsUnsavedHint 说明 DNS 草稿保存后的生效预期（#172）。
+func dnsUnsavedHint(enabled bool) string {
+	if enabled {
+		return "Unsaved changes · save them to put them in effect"
+	}
+	return "Unsaved changes · save to keep your edits"
+}
+
 // toolbar 是 Profile 的操作区。
 func (m *DNSWorkbenchModel) toolbar(c *ui.Context) {
 	theme := c.Theme()
+	profile := m.selectedProfile()
+	enabled := profile != nil && profile.Enabled
 	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-		if ui.Button(c, "Save").Tooltip("Save the rules without changing what is running").Disabled(m.busy() || !m.Modified()).Clicked() {
+		if ui.Button(c, "Save").Tooltip(dnsSaveTooltip(enabled)).Disabled(m.busy() || !m.Modified()).Clicked() {
 			m.Save()
 		}
 		if m.busy() {
@@ -387,7 +410,7 @@ func (m *DNSWorkbenchModel) toolbar(c *ui.Context) {
 		} else if !m.Modified() {
 			ui.Text(c, "Everything is saved").FontSize(fontCaption).TextColor(theme.TextMuted)
 		} else {
-			ui.Text(c, "Unsaved changes · save them to put them in effect").FontSize(fontCaption).TextColor(theme.TextMuted)
+			ui.Text(c, dnsUnsavedHint(enabled)).FontSize(fontCaption).TextColor(theme.TextMuted)
 		}
 	})
 }
