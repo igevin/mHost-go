@@ -165,25 +165,17 @@ func (m *AdBlockModel) addSourceDialog(c *ui.Context) {
 			ui.Text(c, "Paste the address of a list of ad domains.").
 				FontSize(fontSecondary).TextColor(theme.TextMuted)
 			name := ui.TextInput(c, &m.NewName).AutoFocus().Placeholder("Name")
-			if name.Changed() {
-				m.addSourceNameTouched = true
-			}
 			nameSubmitted := name.Submitted()
-			if nameSubmitted {
+			if name.Changed() || nameSubmitted {
 				m.addSourceNameTouched = true
-				m.addSourceURLTouched = true
 			}
 			if m.addSourceNameTouched && strings.TrimSpace(m.NewName) == "" {
 				name.Error("Name is required")
 				ui.Text(c, "Name is required").FontSize(fontCaption).TextColor(theme.Danger)
 			}
 			url := ui.TextInput(c, &m.NewURL).Placeholder("https://…")
-			if url.Changed() {
-				m.addSourceURLTouched = true
-			}
 			urlSubmitted := url.Submitted()
-			if urlSubmitted {
-				m.addSourceNameTouched = true
+			if url.Changed() || urlSubmitted {
 				m.addSourceURLTouched = true
 			}
 			if m.addSourceURLTouched && strings.TrimSpace(m.NewURL) == "" {
@@ -263,7 +255,7 @@ func (m *AdBlockModel) removeSourceDialog(c *ui.Context) {
 	open := true
 	name := m.sourceName(m.PendingRemoveSource)
 	message := fmt.Sprintf("Remove %q? Its blocked domains will stop taking effect.", name)
-	switch ui.AlertDialog(c, &open, "Remove source", message, "Remove", "Cancel") {
+	switch ui.AlertDialog(c, &open, "Remove source", message, "Remove Source", "Cancel") {
 	case 0:
 		m.ConfirmRemoveSource()
 	case 1:

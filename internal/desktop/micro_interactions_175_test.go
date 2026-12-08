@@ -52,7 +52,10 @@ func TestDialogsDoNotShowValidationErrorBeforeTouched(t *testing.T) {
 		tester.Key(0, ui.KeyEnter)
 		tester.Frame()
 		if !tester.HasText("Name is required") {
-			t.Fatalf("Add Source dialog missing validation error after submit: %q", tester.Texts())
+			t.Fatalf("Add Source dialog missing Name validation error after submit: %q", tester.Texts())
+		}
+		if tester.HasText("Paste the address of the list") {
+			t.Fatalf("submitting Name field must not prematurely mark untouched URL field as error: %q", tester.Texts())
 		}
 	})
 
@@ -148,8 +151,8 @@ func TestAdBlockWhitelistEnterSubmitAndRemoveSourceConfirmation(t *testing.T) {
 	// 再次点 Remove 并确认删除。
 	model.RequestRemoveSource(source.ID)
 	tester.Frame()
-	if err := tester.Click("Remove"); err != nil {
-		t.Fatalf("confirm Remove: %v", err)
+	if err := tester.Click("Remove Source"); err != nil {
+		t.Fatalf("confirm Remove Source: %v", err)
 	}
 	tester.Frame()
 	if len(model.State.Sources) != 0 {
