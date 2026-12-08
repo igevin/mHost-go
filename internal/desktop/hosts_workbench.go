@@ -192,9 +192,30 @@ func (m *HostsWorkbenchModel) SelectProfile(profileID string) {
 	m.switchToProfile(profileID)
 }
 
+// SelectAndStartApply 切到目标 Profile 并在草稿就绪后发起安全 Apply 流程
+// （供托盘快捷切换使用，#176）。如果目标草稿尚未读盘，会在加载完成后自动
+// 续接 StartApply，仍然完整走风险分流、Diff 预览与用户确认。
+func (m *HostsWorkbenchModel) SelectAndStartApply(profileID string) {
+	if m.busy() || profileID == "" {
+		return
+	}
+	if profileID == m.SelectedID {
+		m.StartApply()
+		return
+	}
+	m.switchToProfileThen(profileID, m.StartApply)
+}
+
 func (m *HostsWorkbenchModel) switchToProfile(profileID string) {
+	m.switchToProfileThen(profileID, nil)
+}
+
+func (m *HostsWorkbenchModel) switchToProfileThen(profileID string, after func()) {
 	if draft, ok := m.drafts[profileID]; ok {
 		m.presentDraft(profileID, draft)
+		if after != nil {
+			after()
+		}
 		return
 	}
 	id, ctx := m.beginOperation()
@@ -216,6 +237,9 @@ func (m *HostsWorkbenchModel) switchToProfile(profileID string) {
 			m.presentDraft(profileID, draft)
 			m.Phase = HostsPhaseIdle
 			m.finishOperation()
+			if after != nil {
+				after()
+			}
 		})
 	})
 }

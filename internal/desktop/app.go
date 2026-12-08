@@ -62,9 +62,10 @@ func windowTitle(model AppModel) string {
 func trayOpenLabel() string { return "Open " + appname.Name }
 
 type App struct {
-	Model  AppModel
-	window *mygo.Window
-	tray   *mygo.Tray
+	Model    AppModel
+	window   *mygo.Window
+	tray     *mygo.Tray
+	traySync *trayController
 
 	quitting     bool
 	deferredQuit bool
@@ -150,6 +151,7 @@ func (a *App) Run() error {
 			_ = a.Cleanup()
 		}
 		if a.tray != nil {
+			a.traySync = nil
 			a.tray.Destroy()
 		}
 	})
@@ -275,6 +277,7 @@ func (a *App) ready() {
 		Content: ui.View(func(c *ui.Context) {
 			c.SetTheme(mhostTheme(c.Theme().Dark))
 			a.Model.View(c)
+			a.syncTray()
 		}),
 	})
 	a.window.OnClose(func(event *mygo.CloseEvent) {
@@ -283,8 +286,16 @@ func (a *App) ready() {
 			a.window.Hide()
 		}
 	})
-	a.Model.SetDispatch(a.window.Update)
-	a.dispatch = a.window.Update
+	// 后台结果回到界面线程后顺手同步托盘（#176）：即使主窗口隐藏在托盘中，
+	// DNS 状态轮询或启停完成后托盘菜单与 Tooltip 也能实时更新。
+	dispatch := func(fn func()) {
+		a.window.Update(func() {
+			fn()
+			a.syncTray()
+		})
+	}
+	a.Model.SetDispatch(dispatch)
+	a.dispatch = dispatch
 	// 启动恢复要放在 dispatch 就绪之后：恢复失败时要把问题报给界面，
 	// 而 a.dispatch 是界面线程的入口，不能在它还没写好时就被后台读到。
 	a.recoverLeftovers(context.Background())
@@ -331,6 +342,26 @@ func (a *App) ready() {
 		return
 	}
 	a.tray = tray
+	a.traySync = newTrayController(tray)
+	a.syncTray()
+}
+
+// syncTray 把当前模型状态差量同步到托盘菜单与 Tooltip（#176）。
+//
+// 托盘动作本身会经 Model 的 Dispatch（即 window.Update + a.syncTray）执行，
+// 因此无论窗口前台还是隐藏，状态变更后都会立即触发重绘与托盘同步。
+func (a *App) syncTray() {
+	if a.traySync == nil || a.Model == nil {
+		return
+	}
+	if revealer, ok := a.Model.(interface{ RevealIfTrayDNSActionFailed(func()) }); ok {
+		revealer.RevealIfTrayDNSActionFailed(a.showWindow)
+	}
+	provider, ok := a.Model.(TrayProvider)
+	if !ok {
+		return
+	}
+	a.traySync.Sync(provider.TraySnapshot(), provider.TrayActions(a.showWindow))
 }
 
 func (a *App) showWindow() {

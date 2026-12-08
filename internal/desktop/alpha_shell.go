@@ -109,6 +109,10 @@ type AlphaModel struct {
 	copySeq         uint64
 	copyTimer       *time.Timer
 	copyFeedbackTTL time.Duration
+
+	// 托盘发起的 DNS 操作待观察标记（#176）：后台操作失败时自动唤起主窗口
+	// 并切到 DNS 页，让用户看到错误与「仍然接管」等出路；成功时保持静默。
+	trayDNSActionPending bool
 }
 
 const defaultCopyFeedbackTTL = 1800 * time.Millisecond
@@ -207,6 +211,12 @@ func (m *AlphaModel) Start() {
 	m.started = true
 	m.Hosts.Load()
 	m.startDNS()
+	// 预热 AdBlock 快照（#176）：托盘快照直接读内存态 m.AdBlock.State，不在每帧
+	// 渲染路径里持服务锁做深拷贝。
+	if m.AdBlock != nil && !m.adBlockLoaded {
+		m.adBlockLoaded = true
+		m.AdBlock.Load()
+	}
 }
 
 // startDNS 启动 DNS 模式的后台部分：规则热加载、状态轮询与运行期
