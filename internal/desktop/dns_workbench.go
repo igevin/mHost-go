@@ -57,11 +57,13 @@ type DNSWorkbenchModel struct {
 	Info      string
 	BusyLabel string
 
-	PendingCreate bool
-	PendingRename string
-	PendingDelete string
-	createName    string
-	renameName    string
+	PendingCreate     bool
+	PendingRename     string
+	PendingDelete     string
+	createName        string
+	renameName        string
+	createNameTouched bool
+	renameNameTouched bool
 
 	problemDetailsOpen bool
 
@@ -491,6 +493,7 @@ func (m *DNSWorkbenchModel) RequestCreateProfile() {
 	}
 	m.PendingCreate = true
 	m.createName = ""
+	m.createNameTouched = false
 	m.Problem = nil
 }
 
@@ -498,6 +501,7 @@ func (m *DNSWorkbenchModel) RequestCreateProfile() {
 func (m *DNSWorkbenchModel) CancelCreateProfile() {
 	m.PendingCreate = false
 	m.createName = ""
+	m.createNameTouched = false
 }
 
 // ConfirmCreateProfile 按名称新建 Profile，内容用模板起步。
@@ -507,6 +511,7 @@ func (m *DNSWorkbenchModel) ConfirmCreateProfile() {
 	}
 	name := strings.TrimSpace(m.createName)
 	if name == "" {
+		m.createNameTouched = true
 		m.setError("create_profile", &app.UIError{Kind: app.ErrorValidation, Message: "Profile name is required"})
 		return
 	}
@@ -526,6 +531,7 @@ func (m *DNSWorkbenchModel) ConfirmCreateProfile() {
 			}
 			m.PendingCreate = false
 			m.createName = ""
+			m.createNameTouched = false
 			m.drafts[detail.ID] = &dnsDraft{content: detail.Content, savedContent: detail.Content, revision: detail.Revision}
 			m.replaceProfile(detail.DNSProfile)
 			m.presentDraft(detail.ID, m.drafts[detail.ID])
@@ -543,6 +549,7 @@ func (m *DNSWorkbenchModel) RequestRenameProfile() {
 	}
 	m.PendingRename = m.SelectedID
 	m.renameName = m.selectedProfileName()
+	m.renameNameTouched = false
 	m.Problem = nil
 }
 
@@ -550,6 +557,7 @@ func (m *DNSWorkbenchModel) RequestRenameProfile() {
 func (m *DNSWorkbenchModel) CancelRenameProfile() {
 	m.PendingRename = ""
 	m.renameName = ""
+	m.renameNameTouched = false
 }
 
 // ConfirmRenameProfile 提交重命名。
@@ -559,6 +567,7 @@ func (m *DNSWorkbenchModel) ConfirmRenameProfile() {
 	}
 	name := strings.TrimSpace(m.renameName)
 	if name == "" {
+		m.renameNameTouched = true
 		m.setError("rename_profile", &app.UIError{Kind: app.ErrorValidation, Message: "Profile name is required"})
 		return
 	}
@@ -579,6 +588,7 @@ func (m *DNSWorkbenchModel) ConfirmRenameProfile() {
 			}
 			m.PendingRename = ""
 			m.renameName = ""
+			m.renameNameTouched = false
 			// 重命名会更新 UpdatedAt，也就是修订号：草稿里的修订号不
 			// 同步的话，下一次 Save 的 baseRevision 校验必然失败，用户
 			// 只会看到“保存一直报 stale”。

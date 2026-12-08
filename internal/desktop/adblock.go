@@ -54,8 +54,13 @@ type AdBlockModel struct {
 	// AddSourceOpen 表示「添加来源」对话框开着（#147）：表单不再常驻
 	// 卡片里，默认收起。
 	AddSourceOpen bool
+	// PendingRemoveSource 非空时展示删除来源的二次确认对话框（#175）。
+	PendingRemoveSource string
 	// advancedOpen 是添加对话框里「高级选项」的折叠状态。
 	advancedOpen bool
+	// addSourceNameTouched / addSourceURLTouched 避免刚打开添加对话框就标红（#175）。
+	addSourceNameTouched bool
+	addSourceURLTouched  bool
 	// addSourceProblem 是添加对话框里的内联错误：全局通知位在弹层之外，
 	// 弹层里要自己把原因摆出来。
 	addSourceProblem string
@@ -224,11 +229,15 @@ func (m *AdBlockModel) autoRefreshOn() bool {
 func (m *AdBlockModel) OpenAddSource() {
 	m.AddSourceOpen = true
 	m.addSourceProblem = ""
+	m.addSourceNameTouched = false
+	m.addSourceURLTouched = false
 }
 
 // CancelAddSource 关掉对话框，表单内容留着（下次打开不用重填）。
 func (m *AdBlockModel) CancelAddSource() {
 	m.AddSourceOpen = false
+	m.addSourceNameTouched = false
+	m.addSourceURLTouched = false
 }
 
 // canAddSource 报告表单是否填齐了：缺名称或地址时「Add」不可点，点了也
@@ -257,9 +266,44 @@ func (m *AdBlockModel) AddSource() {
 		return
 	}
 	m.addSourceProblem = ""
+	m.addSourceNameTouched = false
+	m.addSourceURLTouched = false
 	m.NewName = ""
 	m.NewURL = ""
 	m.AddSourceOpen = false
+}
+
+// RequestRemoveSource 把指定来源置为待确认删除目标（#175）。
+func (m *AdBlockModel) RequestRemoveSource(sourceID string) {
+	if m.BusyLabel != "" || sourceID == "" {
+		return
+	}
+	m.PendingRemoveSource = sourceID
+}
+
+// CancelRemoveSource 取消删除来源。
+func (m *AdBlockModel) CancelRemoveSource() {
+	m.PendingRemoveSource = ""
+}
+
+// ConfirmRemoveSource 确认删除待删来源。
+func (m *AdBlockModel) ConfirmRemoveSource() {
+	if m.PendingRemoveSource == "" || m.BusyLabel != "" {
+		return
+	}
+	id := m.PendingRemoveSource
+	m.PendingRemoveSource = ""
+	m.RemoveSource(id)
+}
+
+// sourceName 返回来源 ID 对应的展示名称，找不到时退回 ID。
+func (m *AdBlockModel) sourceName(sourceID string) string {
+	for _, source := range m.State.Sources {
+		if source.ID == sourceID {
+			return source.Name
+		}
+	}
+	return sourceID
 }
 
 // SetSourceEnabled 启用或停用一个来源。

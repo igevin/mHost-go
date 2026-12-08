@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -42,6 +43,7 @@ func (m *AdBlockModel) View(c *ui.Context) {
 		})
 	})
 	m.addSourceDialog(c)
+	m.removeSourceDialog(c)
 }
 
 // statusCard 是状态卡：现在是什么状态、为什么，以及总开关。
@@ -139,7 +141,7 @@ func (m *AdBlockModel) sourcesCard(c *ui.Context) {
 					}
 					menu.Separator()
 					if menu.Item("Remove").Danger().Disabled(m.BusyLabel != "").Chosen() {
-						m.RemoveSource(source.ID)
+						m.RequestRemoveSource(source.ID)
 					}
 				}).Disabled(m.BusyLabel != "")
 			})
@@ -163,14 +165,24 @@ func (m *AdBlockModel) addSourceDialog(c *ui.Context) {
 			ui.Text(c, "Paste the address of a list of ad domains.").
 				FontSize(fontSecondary).TextColor(theme.TextMuted)
 			name := ui.TextInput(c, &m.NewName).AutoFocus().Placeholder("Name")
-			if strings.TrimSpace(m.NewName) == "" {
+			nameSubmitted := name.Submitted()
+			if name.Changed() || nameSubmitted {
+				m.addSourceNameTouched = true
+			}
+			if m.addSourceNameTouched && strings.TrimSpace(m.NewName) == "" {
 				name.Error("Name is required")
+				ui.Text(c, "Name is required").FontSize(fontCaption).TextColor(theme.Danger)
 			}
 			url := ui.TextInput(c, &m.NewURL).Placeholder("https://…")
-			if strings.TrimSpace(m.NewURL) == "" {
-				url.Error("Paste the address of the list")
+			urlSubmitted := url.Submitted()
+			if url.Changed() || urlSubmitted {
+				m.addSourceURLTouched = true
 			}
-			submitted := name.Submitted() || url.Submitted()
+			if m.addSourceURLTouched && strings.TrimSpace(m.NewURL) == "" {
+				url.Error("Paste the address of the list")
+				ui.Text(c, "Paste the address of the list").FontSize(fontCaption).TextColor(theme.Danger)
+			}
+			submitted := nameSubmitted || urlSubmitted
 			// 全局通知位在弹层之外：失败原因要在这个弹层里再说一遍。
 			if m.addSourceProblem != "" {
 				ui.Text(c, m.addSourceProblem).FontSize(fontSecondary).
@@ -226,12 +238,33 @@ func (m *AdBlockModel) whitelistCard(c *ui.Context) {
 			})
 		}
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.TextInput(c, &m.WhitelistInput).Placeholder("example.com").Grow(1)
-			if ui.Button(c, "Add").Disabled(m.BusyLabel != "").Clicked() {
+			input := ui.TextInput(c, &m.WhitelistInput).Placeholder("example.com").Grow(1)
+			canAdd := m.BusyLabel == "" && strings.TrimSpace(m.WhitelistInput) != ""
+			if ui.Button(c, "Add").Disabled(!canAdd).Clicked() || (input.Submitted() && canAdd) {
 				m.AddWhitelist()
 			}
 		})
 	})
+}
+
+// removeSourceDialog 是删除广告来源前的二次确认对话框（#175）。
+func (m *AdBlockModel) removeSourceDialog(c *ui.Context) {
+	if m.PendingRemoveSource == "" {
+		return
+	}
+	open := true
+	name := m.sourceName(m.PendingRemoveSource)
+	message := fmt.Sprintf("Remove %q? Its blocked domains will stop taking effect.", name)
+	switch ui.AlertDialog(c, &open, "Remove source", message, "Remove Source", "Cancel") {
+	case 0:
+		m.ConfirmRemoveSource()
+	case 1:
+		m.CancelRemoveSource()
+	default:
+		if !open {
+			m.CancelRemoveSource()
+		}
+	}
 }
 
 // statsCard 是拦截统计：主数字是「拦了多少次」，放行的数只做补充。
