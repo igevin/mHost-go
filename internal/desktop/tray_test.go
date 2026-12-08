@@ -326,13 +326,21 @@ func TestAlphaModelTraySnapshotAndSwitchHostsProfile(t *testing.T) {
 		t.Fatalf("HostsProfiles = %+v, want at least 2", snap.HostsProfiles)
 	}
 
-	// 从托盘切到尚未加载过草稿的 Staging：应切到 Hosts 页、选中 Staging、
-	// 进入安全 Apply 流程（预览或快速确认框），并唤起主窗口。
+	// 从托盘切到尚未加载过草稿的 Staging：应通过 Dispatch 在 UI 线程切到
+	// Hosts 页、选中 Staging、进入安全 Apply 流程并唤起主窗口。
+	dispatchCalls := 0
+	model.Dispatch = func(fn func()) {
+		dispatchCalls++
+		fn()
+	}
 	model.SelectedNav = navDNS
 	windowShown := false
 	actions := model.TrayActions(func() { windowShown = true })
 	actions.SwitchHostsProfile(second.ID)
 
+	if dispatchCalls == 0 {
+		t.Fatal("tray actions must run through model.Dispatch to trigger UI redraw")
+	}
 	if !windowShown {
 		t.Fatal("switching Hosts profile from tray must reveal the main window for confirmation")
 	}

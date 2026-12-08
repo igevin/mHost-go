@@ -347,6 +347,9 @@ func (a *App) ready() {
 }
 
 // syncTray 把当前模型状态差量同步到托盘菜单与 Tooltip（#176）。
+//
+// 托盘动作本身会经 Model 的 Dispatch（即 window.Update + a.syncTray）执行，
+// 因此无论窗口前台还是隐藏，状态变更后都会立即触发重绘与托盘同步。
 func (a *App) syncTray() {
 	if a.traySync == nil || a.Model == nil {
 		return
@@ -355,40 +358,7 @@ func (a *App) syncTray() {
 	if !ok {
 		return
 	}
-	actions := provider.TrayActions(a.showWindow)
-	// 托盘动作触发后立即同步一次托盘（忙碌禁用态、同步开关状态等），避免在
-	// 窗口隐藏时状态滞后或被连续重复点击。
-	if fn := actions.SwitchHostsProfile; fn != nil {
-		actions.SwitchHostsProfile = func(profileID string) {
-			fn(profileID)
-			a.syncTray()
-		}
-	}
-	if fn := actions.StartDNS; fn != nil {
-		actions.StartDNS = func() {
-			fn()
-			a.syncTray()
-		}
-	}
-	if fn := actions.StopDNS; fn != nil {
-		actions.StopDNS = func() {
-			fn()
-			a.syncTray()
-		}
-	}
-	if fn := actions.RestoreDNS; fn != nil {
-		actions.RestoreDNS = func() {
-			fn()
-			a.syncTray()
-		}
-	}
-	if fn := actions.ToggleAdBlock; fn != nil {
-		actions.ToggleAdBlock = func(enabled bool) {
-			fn(enabled)
-			a.syncTray()
-		}
-	}
-	a.traySync.Sync(provider.TraySnapshot(), actions)
+	a.traySync.Sync(provider.TraySnapshot(), provider.TrayActions(a.showWindow))
 }
 
 func (a *App) showWindow() {

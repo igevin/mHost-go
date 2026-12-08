@@ -351,58 +351,83 @@ func (m *AlphaModel) TraySnapshot() traySnapshot {
 }
 
 // TrayActions 返回托盘菜单绑定的安全动作集（#176）。
+//
+// 所有会改动模型状态的动作都经 m.Dispatch（即 window.Update）执行：既保证
+// 在 UI 主线程内修改状态，也在窗口已位于前台时立即触发界面重绘与托盘同步。
 func (m *AlphaModel) TrayActions(showWindow func()) trayActions {
 	reveal := func() {
 		if showWindow != nil {
 			showWindow()
 		}
 	}
+	runOnUI := func(fn func()) {
+		if m.Dispatch != nil {
+			m.Dispatch(fn)
+			return
+		}
+		fn()
+	}
 	return trayActions{
 		OpenWindow: reveal,
 		OpenDNS: func() {
-			m.SelectedNav = navDNS
-			reveal()
+			runOnUI(func() {
+				m.SelectedNav = navDNS
+				reveal()
+			})
 		},
 		SwitchHostsProfile: func(profileID string) {
-			if m.Hosts == nil || profileID == "" {
+			if profileID == "" {
 				return
 			}
-			// 切走之前先折回编辑器未同步的改动，避免丢失刚输入的字符。
-			m.Hosts.SyncFromEditor()
-			m.SelectedNav = navHosts
-			// 已经是当前生效且未漂移、未修改的 Profile：唤起窗口选中即可，
-			// 不无谓触发 Apply / 授权弹框。
-			if profileID == m.Hosts.Applied.ProfileID && !m.Hosts.Applied.Drifted {
-				draft := m.Hosts.drafts[profileID]
-				if draft == nil || draft.content == draft.savedContent {
-					m.Hosts.SelectProfile(profileID)
-					reveal()
+			runOnUI(func() {
+				if m.Hosts == nil {
 					return
 				}
-			}
-			// 始终沿用现有风险分流与预览/确认安全语义，唤起主窗口让用户确认。
-			m.Hosts.SelectAndStartApply(profileID)
-			reveal()
+				// 切走之前先折回编辑器未同步的改动，避免丢失刚输入的字符。
+				m.Hosts.SyncFromEditor()
+				m.SelectedNav = navHosts
+				// 已经是当前生效且未漂移、未修改的 Profile：唤起窗口选中即可，
+				// 不无谓触发 Apply / 授权弹框。
+				if profileID == m.Hosts.Applied.ProfileID && !m.Hosts.Applied.Drifted {
+					draft := m.Hosts.drafts[profileID]
+					if draft == nil || draft.content == draft.savedContent {
+						m.Hosts.SelectProfile(profileID)
+						reveal()
+						return
+					}
+				}
+				// 始终沿用现有风险分流与预览/确认安全语义，唤起主窗口让用户确认。
+				m.Hosts.SelectAndStartApply(profileID)
+				reveal()
+			})
 		},
 		StartDNS: func() {
-			if m.DNS != nil && m.DNS.Runtime != nil {
-				m.DNS.StartDNSMode()
-			}
+			runOnUI(func() {
+				if m.DNS != nil && m.DNS.Runtime != nil {
+					m.DNS.StartDNSMode()
+				}
+			})
 		},
 		StopDNS: func() {
-			if m.DNS != nil && m.DNS.Runtime != nil {
-				m.DNS.StopDNSMode()
-			}
+			runOnUI(func() {
+				if m.DNS != nil && m.DNS.Runtime != nil {
+					m.DNS.StopDNSMode()
+				}
+			})
 		},
 		RestoreDNS: func() {
-			if m.DNS != nil && m.DNS.Runtime != nil {
-				m.DNS.RestoreSystemDNS()
-			}
+			runOnUI(func() {
+				if m.DNS != nil && m.DNS.Runtime != nil {
+					m.DNS.RestoreSystemDNS()
+				}
+			})
 		},
 		ToggleAdBlock: func(enabled bool) {
-			if m.AdBlock != nil && m.AdBlock.Service != nil {
-				m.AdBlock.SetEnabled(enabled)
-			}
+			runOnUI(func() {
+				if m.AdBlock != nil && m.AdBlock.Service != nil {
+					m.AdBlock.SetEnabled(enabled)
+				}
+			})
 		},
 	}
 }
