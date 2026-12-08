@@ -114,6 +114,8 @@ type DNSWorkbenchModel struct {
 	//
 	// 默认关：公共 DNS 会绕过用户自己的 DNS 选择，必须由用户自己打开。
 	publicFallback bool
+	// upstreamOptionsOpen 是状态卡里「Upstream options」折叠区的开关（#174）。
+	upstreamOptionsOpen bool
 
 	drafts            map[string]*dnsDraft
 	operation         uint64
