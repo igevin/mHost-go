@@ -98,9 +98,6 @@ func (m *DNSWorkbenchModel) View(c *ui.Context) {
 				m.toolbar(c)
 				// 与 Hosts 工作台保持恒定树结构（#173）：诊断数在 0 与 N 间切换
 				// 时不改变编辑器父节点身份，避免打字时丢失键盘焦点。
-				if m.ProblemsSplit == 0 {
-					m.ProblemsSplit = 70
-				}
 				editorShare := &m.ProblemsSplit
 				if len(m.Editor.Diagnostics()) == 0 {
 					m.problemsCollapsedSplit = 100
@@ -143,13 +140,34 @@ func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
 		panel = panel.BorderColor(theme.Warning)
 	}
 	panel.Children(func() {
-		// Hero 行：状态灯 + 大字标题。用户打开 app 第一眼要回答的问题
-		// 只有一个 —— DNS 模式现在是什么状态。
+		// Hero 行：状态灯 + 大字标题 + 主操作按钮（#174）。用户打开页面第一眼
+		// 就能同时看清状态并直接开启/关闭/恢复，不再把主操作沉到卡片最底。
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 			statusDot(c, lightColor(dnsLightState(view), theme), iconLarge)
 			ui.Text(c, view.Title).FontSize(fontTitle).Bold().Grow(1).MinWidth(0)
 			if view.Progress != "" {
 				ui.Text(c, view.Progress).FontSize(fontSecondary).TextColor(theme.TextMuted)
+			}
+			for _, action := range view.Actions {
+				switch action {
+				case dnsstatus.ActionStart:
+					if ui.PrimaryButton(c, "Turn On").Disabled(m.busy()).Clicked() {
+						m.StartDNSMode()
+					}
+				case dnsstatus.ActionStop:
+					if ui.Button(c, "Turn Off").Disabled(m.busy()).Clicked() {
+						m.StopDNSMode()
+					}
+				case dnsstatus.ActionRestore:
+					if ui.Button(c, "Restore System DNS").Disabled(m.busy()).Clicked() {
+						m.RestoreSystemDNS()
+					}
+				}
+			}
+			// 状态正常时不摆“刷新”按钮：那是开发时的动作。采集失败时
+			// 才给一个重试入口。
+			if view.ShowRetry && ui.Button(c, "Try Again").Disabled(m.busy()).Clicked() {
+				m.RefreshStatus()
 			}
 		})
 		if view.Reason != "" {
@@ -173,65 +191,61 @@ func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
 			}
 			ui.Text(c, label).FontSize(fontSecondary).TextColor(theme.TextMuted)
 		}
-		// 公共兜底默认关着：公共 DNS 会绕过用户自己的 DNS 选择，要用
-		// 得用户自己勾。
-		fallback := m.publicFallback
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			if ui.Checkbox(c, &fallback, "Use public DNS when no other DNS server is found").Clicked() {
-				m.TogglePublicFallback(fallback)
-			}
-			ui.Text(c, "Public DNS is used only as a last resort.").FontSize(fontCaption).TextColor(theme.TextMuted)
-		})
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			for _, action := range view.Actions {
-				switch action {
-				case dnsstatus.ActionStart:
-					if ui.PrimaryButton(c, "Turn On").Disabled(m.busy()).Clicked() {
-						m.StartDNSMode()
-					}
-				case dnsstatus.ActionStop:
-					if ui.Button(c, "Turn Off").Disabled(m.busy()).Clicked() {
-						m.StopDNSMode()
-					}
-				case dnsstatus.ActionRestore:
-					if ui.Button(c, "Restore System DNS").Disabled(m.busy()).Clicked() {
-						m.RestoreSystemDNS()
-					}
-				}
-			}
-			// 状态正常时不摆“刷新”按钮：那是开发时的动作。采集失败时
-			// 才给一个重试入口。
-			if view.ShowRetry && ui.Button(c, "Try Again").Disabled(m.busy()).Clicked() {
-				m.RefreshStatus()
-			}
-		})
+		// 公共兜底是低频选项（#174）：正常态折叠收纳以节省纵向空间，
+		// 上游异常或不可达时自动浮出，方便用户立刻决定是否启用公共 DNS 兜底。
+		if m.upstreamNeedsAttention() {
+			m.publicFallbackRow(c)
+		} else {
+			ui.Collapsible(c, "Upstream options", &m.upstreamOptionsOpen, func() {
+				m.publicFallbackRow(c)
+			})
+		}
 	})
 }
 
-// adBlockCard 是 DNS 页上的广告屏蔽入口（#134）。
+// upstreamNeedsAttention 报告当前是否存在上游缺失/不可达问题：这时直接露出
+// 公共 DNS 兜底开关，用户不必再展开折叠区。
+func (m *DNSWorkbenchModel) upstreamNeedsAttention() bool {
+	return len(m.Status.UpstreamUnreachable) > 0 ||
+		m.Status.UpstreamError != "" ||
+		m.Status.UpstreamNote != "" ||
+		m.Verdict.State == dnsstatus.StateNoUpstream ||
+		m.Verdict.State == dnsstatus.StateUpstreamUnreachable
+}
+
+// publicFallbackRow 渲染「公共 DNS 兜底」复选框。
+func (m *DNSWorkbenchModel) publicFallbackRow(c *ui.Context) {
+	theme := c.Theme()
+	fallback := m.publicFallback
+	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+		if ui.Checkbox(c, &fallback, "Use public DNS when no other DNS server is found").Clicked() {
+			m.TogglePublicFallback(fallback)
+		}
+		ui.Text(c, "Public DNS is used only as a last resort.").FontSize(fontCaption).TextColor(theme.TextMuted)
+	})
+}
+
+// adBlockCard 是 DNS 页上的广告屏蔽入口（#134/#174）。
 //
-// 广告屏蔽依赖 DNS 模式，入口放在 DNS 页的状态卡下面：用户看 DNS 状态时
-// 一眼能看到广告屏蔽开着没有、有没有在拦，并能直接点进去。藏在二级导航的
-// 小字按钮里等于没有。
+// 广告屏蔽依赖 DNS 模式，入口放在 DNS 页的状态卡下面：保持单行紧凑状态条，
+// 既一眼看清状态并直达管理页，又把纵向空间留给下方的规则编辑器。
 func (m *DNSWorkbenchModel) adBlockCard(c *ui.Context) {
 	if m.AdBlock == nil {
 		return
 	}
 	theme := c.Theme()
 	m.AdBlock.Load()
-	card(c).Children(func() {
-		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			statusDot(c, lightColor(m.AdBlock.lightState(), theme), iconLarge)
-			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-				ui.Text(c, "Ad Blocking").FontSize(fontCardTitle).Bold()
-				ui.Text(c, m.AdBlock.StatusLine()).FontSize(fontSecondary).
-					TextColor(theme.TextMuted).Grow(1).MinWidth(0)
-			})
+	ui.Row(c).FillWidth().Gap(10).Padding(8, 12).AlignItems(ui.Center).
+		Radius(theme.Radius).Background(cardBackground(theme)).BorderWidth(1).BorderColor(theme.Border).
+		Children(func() {
+			statusDot(c, lightColor(m.AdBlock.lightState(), theme), iconStatus)
+			ui.Text(c, "Ad Blocking").FontSize(fontSection).Bold().SingleLine()
+			ui.Text(c, m.AdBlock.StatusLine()).FontSize(fontSecondary).
+				TextColor(theme.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 			if ui.Button(c, "Manage Ad Blocking").Clicked() && m.OnOpenAdBlocking != nil {
 				m.OnOpenAdBlocking()
 			}
 		})
-	})
 }
 
 // unavailableCard 是“此构建没有 DNS 模式”的状态卡。
@@ -377,6 +391,14 @@ func (m *DNSWorkbenchModel) profileHeader(c *ui.Context) {
 			ui.Text(c, dnsProfileSummary(!m.Modified(), profile.Enabled)).FontSize(fontSecondary).TextColor(theme.TextMuted)
 		})
 		if m.Admin != nil {
+			// DNS 模式支持多个 Profile 并行生效，启停是高频操作：直接外置在
+			// 标题行上（#174），措辞沿用用户语言「Use this profile」。
+			inUse := profile.Enabled
+			if ui.Checkbox(c, &inUse, "Use this profile").
+				Tooltip("Its rules are answered while DNS mode is on").
+				Disabled(m.busy()).Clicked() {
+				m.ToggleProfileEnabled()
+			}
 			m.profileActionsMenu(c, profile)
 		}
 	})
@@ -392,15 +414,6 @@ func (m *DNSWorkbenchModel) profileActionsMenu(c *ui.Context, profile *app.DNSPr
 		}
 		if menu.Item("Duplicate").Disabled(m.busy()).Chosen() {
 			m.DuplicateProfile()
-		}
-		// “用不用这个 Profile”对用户来说就是个开关，但它不是主流程：
-		// 摆在菜单里，标题行用一句话说清当前是不是在用。
-		useLabel := "Use this profile"
-		if profile.Enabled {
-			useLabel = "Stop using this profile"
-		}
-		if menu.Item(useLabel).Disabled(m.busy()).Subtitle("Its rules are answered while DNS mode is on").Chosen() {
-			m.ToggleProfileEnabled()
 		}
 		if m.Picker != nil {
 			if menu.Item("Export…").Disabled(m.busy()).Chosen() {

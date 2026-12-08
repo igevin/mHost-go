@@ -160,8 +160,8 @@ func TestDNSStatusCardOffersRetryWhenStale(t *testing.T) {
 	}
 }
 
-// TestDNSProfileActionsMenuUsesProfileLanguage DNS 的启用开关降级到
-// 菜单里，措辞用“用不用这个 Profile”。
+// TestDNSProfileActionsMenuUsesProfileLanguage DNS 的启停开关外置在标题栏，
+// 措辞用“用不用这个 Profile”，不使用存储层术语 Enable / Disable（#174）。
 func TestDNSProfileActionsMenuUsesProfileLanguage(t *testing.T) {
 	model := newTestDNSWorkbench(t)
 	model.RequestCreateProfile()
@@ -170,6 +170,12 @@ func TestDNSProfileActionsMenuUsesProfileLanguage(t *testing.T) {
 	model.Load()
 	tester := ui.NewTester(model.View, 1120, 760)
 	tester.Frame()
+	if !tester.HasText("Use this profile") {
+		t.Fatalf("the header does not offer the profile switch: %q", tester.Texts())
+	}
+	if tester.HasText("Enable") || tester.HasText("Disable") {
+		t.Fatalf("the page still uses the storage wording: %q", tester.Texts())
+	}
 	if err := tester.Click("Profile actions"); err != nil {
 		t.Fatal(err)
 	}
@@ -177,17 +183,10 @@ func TestDNSProfileActionsMenuUsesProfileLanguage(t *testing.T) {
 	if len(menu) == 0 {
 		t.Fatal("the profile actions menu did not open")
 	}
-	found := false
 	for _, item := range menu {
-		if item == "Use this profile" || item == "Stop using this profile" {
-			found = true
-		}
 		if item == "Enable" || item == "Disable" {
 			t.Fatalf("the menu still uses the storage wording: %q", menu)
 		}
-	}
-	if !found {
-		t.Fatalf("the menu does not offer the profile switch: %q", menu)
 	}
 }
 

@@ -384,6 +384,10 @@ func TestDNSWorkbenchOffersThePublicFallback(t *testing.T) {
 
 	tester := ui.NewTester(model.View, 1100, 700)
 	tester.Frame()
+	if err := tester.Click("Upstream options"); err != nil {
+		t.Fatalf("expand upstream options: %v (texts=%q)", err, tester.Texts())
+	}
+	tester.Frame()
 	if !tester.HasText("Use public DNS when no other DNS server is found") {
 		t.Fatalf("the public fallback switch is missing: %q", tester.Texts())
 	}
