@@ -72,6 +72,12 @@ type DNSWorkbenchModel struct {
 	HostedByShell bool
 	// SidebarWidth 是 Profile 列表的宽度（可拖动）。
 	SidebarWidth float32
+	// SearchQuery 是侧栏 Profile 搜索关键字（#173）。
+	SearchQuery string
+	// ProblemsSplit 是编辑器与 Problems 面板的纵向分割占比（百分比，#173）。
+	ProblemsSplit float32
+	// problemsCollapsedSplit 在没有诊断时把下格收到底，避免拖动覆盖用户设置。
+	problemsCollapsedSplit float32
 	// Runtime 是 DNS 模式的运行时（开启/停止/恢复系统 DNS）。为空时
 	// 界面只做 Profile 管理，状态卡显示“此构建没有 DNS 模式”与原因 ——
 	// 不能什么都不显示：用户会找不到开关，也不知道为什么。
@@ -113,17 +119,19 @@ type DNSWorkbenchModel struct {
 	operation         uint64
 	cancel            context.CancelFunc
 	closed            atomic.Bool
+	findBar           *editor.FindBar
 	diagnosticVersion uint64
 }
 
 // NewDNSWorkbenchModel 构造 DNS 工作台。
 func NewDNSWorkbenchModel(service app.DNSService) *DNSWorkbenchModel {
 	return &DNSWorkbenchModel{
-		Service:      service,
-		Async:        func(fn func()) { go fn() },
-		Dispatch:     func(fn func()) { fn() },
-		Phase:        DNSPhaseIdle,
-		SidebarWidth: defaultSidebarWidth,
+		Service:       service,
+		Async:         func(fn func()) { go fn() },
+		Dispatch:      func(fn func()) { fn() },
+		Phase:         DNSPhaseIdle,
+		SidebarWidth:  defaultSidebarWidth,
+		ProblemsSplit: 70,
 		Editor: &editor.State{
 			Buffer:         newDNSBuffer(""),
 			Label:          "DNS rules",
@@ -345,8 +353,7 @@ func (m *DNSWorkbenchModel) SaveAllAsync(onDone func(error)) {
 				// 原文写回草稿，基线立刻对不上 —— 界面显示“未保存”，退出
 				// 时还会反复弹同一个对话框。
 				if item.profileID == m.SelectedID {
-					m.Editor.Buffer.Reset(detail.Content)
-					m.diagnosticVersion = 0
+					m.resetEditorPreservingCursor(detail.Content)
 				}
 				m.replaceProfile(detail.DNSProfile)
 			})
@@ -415,8 +422,51 @@ func (m *DNSWorkbenchModel) applySavedDetail(detail app.DNSProfileDetail) {
 	draft.savedContent = detail.Content
 	draft.revision = detail.Revision
 	m.replaceProfile(detail.DNSProfile)
-	m.Editor.Buffer.Reset(detail.Content)
+	if m.SelectedID == detail.ID {
+		m.resetEditorPreservingCursor(detail.Content)
+	}
+}
+
+// resetEditorPreservingCursor 用新文本重置编辑器缓冲并尽可能保留原光标
+// 位置（#173），行数或行长缩小时安全钳位到有效边界。
+func (m *DNSWorkbenchModel) resetEditorPreservingCursor(content string) {
+	pos := m.Editor.CursorPos()
+	m.Editor.Buffer.Reset(content)
+	lineCount := m.Editor.Buffer.LineCount()
+	if lineCount <= 0 {
+		m.Editor.GoTo(editor.Pos{})
+		m.diagnosticVersion = 0
+		return
+	}
+	if pos.Line >= lineCount {
+		pos.Line = lineCount - 1
+	}
+	if pos.Line < 0 {
+		pos.Line = 0
+	}
+	if lineLen := len(m.Editor.Buffer.Line(pos.Line)); pos.Col > lineLen {
+		pos.Col = lineLen
+	}
+	if pos.Col < 0 {
+		pos.Col = 0
+	}
+	m.Editor.GoTo(pos)
 	m.diagnosticVersion = 0
+}
+
+// filteredProfiles 返回按 SearchQuery 过滤后的 DNS Profile 列表（#173）。
+func (m *DNSWorkbenchModel) filteredProfiles() []app.DNSProfile {
+	query := m.SearchQuery
+	if query == "" {
+		return m.Profiles
+	}
+	var out []app.DNSProfile
+	for _, profile := range m.Profiles {
+		if containsFold(profile.Name, query) {
+			out = append(out, profile)
+		}
+	}
+	return out
 }
 
 // replaceProfile 用新的元信息替换列表里的条目。

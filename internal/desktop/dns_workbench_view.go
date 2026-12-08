@@ -19,11 +19,17 @@ import (
 // 起会让用户以为同一条规则在两个地方都生效。
 func (m *DNSWorkbenchModel) View(c *ui.Context) {
 	theme := c.Theme()
+	m.Editor.RenderFindBar = func(c *ui.Context, bar ui.Element, find *editor.FindBar) {
+		m.findBar = find
+		editor.DefaultFindBar(c, bar, find)
+	}
 	m.SyncFromEditor()
 	m.updateDNSDiagnostics()
-	// Cmd+S 保存（#95）。DNS 页没有“应用”这一步：保存即生效（规则热
-	// 加载），所以这里不绑 Cmd+Return。
-	ui.Column(c).Fill().OnShortcut(ui.Cmd, ui.KeyS, func() {
+	// Cmd+N 新建、Cmd+S 保存（#95/#173）。DNS 页没有“应用”这一步：保存即
+	// 生效（规则热加载），所以这里不绑 Cmd+Return。
+	ui.Column(c).Fill().OnShortcut(ui.Cmd, ui.KeyN, func() {
+		m.RequestCreateProfile()
+	}).OnShortcut(ui.Cmd, ui.KeyS, func() {
 		m.Save()
 	}).Children(func() {
 		// 通知由壳层统一展示时，页面自己不再画横幅。
@@ -90,7 +96,23 @@ func (m *DNSWorkbenchModel) View(c *ui.Context) {
 				}
 				m.profileHeader(c)
 				m.toolbar(c)
-				editor.View(c, m.Editor).Grow(1).FillWidth()
+				// 与 Hosts 工作台保持恒定树结构（#173）：诊断数在 0 与 N 间切换
+				// 时不改变编辑器父节点身份，避免打字时丢失键盘焦点。
+				if m.ProblemsSplit == 0 {
+					m.ProblemsSplit = 70
+				}
+				editorShare := &m.ProblemsSplit
+				if len(m.Editor.Diagnostics()) == 0 {
+					m.problemsCollapsedSplit = 100
+					editorShare = &m.problemsCollapsedSplit
+				}
+				ui.SplitVerticalPercent(c, editorShare, func() {
+					m.editorSurface(c)
+				}, func() {
+					if len(m.Editor.Diagnostics()) > 0 {
+						m.problemsPanel(c)
+					}
+				}).Grow(1).FillWidth()
 			})
 		}).Grow(1).FillWidth()
 	})
@@ -255,15 +277,21 @@ func (m *DNSWorkbenchModel) dnsEmptyView(c *ui.Context) {
 			FontSize(fontSecondary).TextColor(theme.TextMuted)
 		ui.Text(c, "Example: 1.2.3.4 intranet.example.com   (.example.com matches subdomains, *.example.com matches subdomains only)").
 			FontSize(fontCaption).TextColor(theme.TextMuted)
-		if m.Admin != nil && ui.Button(c, "Create the first profile").Clicked() {
-			m.RequestCreateProfile()
-		}
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			if m.Admin != nil && ui.PrimaryButton(c, "Create the first profile").Disabled(m.busy()).Clicked() {
+				m.RequestCreateProfile()
+			}
+			if m.Admin != nil && m.Picker != nil && ui.Button(c, "Import Folder…").Disabled(m.busy()).Clicked() {
+				m.ImportFromDirectory()
+			}
+		})
 	})
 }
 
 // profileSidebar 是左侧的 Profile 列表。
 func (m *DNSWorkbenchModel) profileSidebar(c *ui.Context) {
 	theme := c.Theme()
+	profiles := m.filteredProfiles()
 	// 方向键只在侧栏有焦点时生效（OnShortcut 绑在焦点子树上）。
 	ui.Column(c).Width(230).FillHeight().Padding(10, 12).Gap(6).
 		OnShortcut(ui.Modifiers(0), ui.KeyDown, func() {
@@ -280,11 +308,17 @@ func (m *DNSWorkbenchModel) profileSidebar(c *ui.Context) {
 		if m.Admin != nil && m.Picker != nil && ui.Button(c, "Import Folder…").Disabled(m.busy()).Clicked() {
 			m.ImportFromDirectory()
 		}
+		if len(m.Profiles) > 0 {
+			ui.TextInput(c, &m.SearchQuery).Placeholder("Search profiles")
+		}
 		// 列表放进滚动容器（#172）：Profile 增多时不撑破侧栏，顶部操作与底部
 		// 说明留在滚动容器之外。
 		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
 			ui.Column(c).FillWidth().Gap(4).Children(func() {
-				for _, profile := range m.Profiles {
+				if len(profiles) == 0 && m.SearchQuery != "" {
+					ui.Text(c, "No profiles match").FontSize(fontSecondary).TextColor(theme.TextMuted)
+				}
+				for _, profile := range profiles {
 					m.profileListRow(c, profile)
 				}
 			})
@@ -535,15 +569,47 @@ func (m *DNSWorkbenchModel) deleteProfileDialog(c *ui.Context) {
 	}
 }
 
-// selectProfileByOffset 按偏移切换选中的 Profile（方向键导航，#95）。
+// editorSurface 渲染 DNS 规则编辑器与底部状态栏（#173）。
+func (m *DNSWorkbenchModel) editorSurface(c *ui.Context) {
+	theme := c.Theme()
+	editor.View(c, m.Editor).Grow(1).FillWidth()
+	position := m.Editor.CursorPos()
+	ui.Row(c).Gap(16).Padding(6, 0).BorderWidth(1, 0, 0, 0).BorderColor(theme.Border).Children(func() {
+		ui.Text(c, fmt.Sprintf("Ln %d, Col %d", position.Line+1, position.Col+1)).FontSize(fontSecondary).TextColor(theme.TextMuted)
+		ui.Text(c, fmt.Sprintf("%d lines", m.Editor.Buffer.LineCount())).FontSize(fontSecondary).TextColor(theme.TextMuted)
+		ui.Text(c, fmt.Sprintf("%d diagnostics", len(m.Editor.Diagnostics()))).FontSize(fontSecondary).TextColor(theme.TextMuted)
+		ui.Text(c, "Cmd-F find · Cmd-S save").FontSize(fontSecondary).TextColor(theme.TextMuted)
+	})
+}
+
+// problemsPanel 渲染 DNS 规则的行内诊断列表，点击可直接跳转到对应行（#173）。
+func (m *DNSWorkbenchModel) problemsPanel(c *ui.Context) {
+	diagnostics := m.Editor.Diagnostics()
+	ui.Column(c).Fill().Gap(4).Padding(8).BorderWidth(1, 0, 0, 0).BorderColor(c.Theme().Border).Children(func() {
+		ui.Text(c, fmt.Sprintf("Problems (%d)", len(diagnostics))).FontSize(fontSecondary).Bold()
+		ui.Scroll(c).Fill().Children(func() {
+			ui.Column(c).FillWidth().Gap(4).Children(func() {
+				for _, diagnostic := range diagnostics {
+					pos := m.Editor.Buffer.Pos(diagnostic.Start)
+					label := fmt.Sprintf("Line %d: %s", pos.Line+1, diagnostic.Message)
+					if ui.Button(c, label).Clicked() {
+						m.Editor.GoTo(editor.Pos{Line: pos.Line})
+					}
+				}
+			})
+		})
+	})
+}
+
+// selectProfileByOffset 按偏移切换选中的 Profile（方向键导航，#95/#173）。
 //
-// 只在当前列表里移动：到头就停住，不循环 —— 循环会让用户以为列表
+// 只在当前过滤后的列表里移动：到头就停住，不循环 —— 循环会让用户以为列表
 // 到底了。
 func (m *DNSWorkbenchModel) selectProfileByOffset(offset int) {
 	if m.busy() {
 		return
 	}
-	profiles := m.Profiles
+	profiles := m.filteredProfiles()
 	if len(profiles) == 0 {
 		return
 	}
