@@ -401,8 +401,8 @@ func (m *HostsWorkbenchModel) profileSidebar(c *ui.Context) {
 	theme := c.Theme()
 	profiles := m.filteredProfiles()
 	// 方向键只在侧栏有焦点时生效（OnShortcut 绑在焦点子树上）：编辑器
-	// 里的上下键还得用来移动光标。
-	ui.Column(c).Width(230).FillHeight().Padding(10, 12).Gap(6).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).
+	// 里的上下键还得用来移动光标。外层 ui.Split 已有分隔条，这里不再画底边。
+	ui.Column(c).Width(230).FillHeight().Padding(10, 12).Gap(6).
 		OnShortcut(ui.Modifiers(0), ui.KeyDown, func() {
 			m.selectProfileByOffset(1)
 		}).OnShortcut(ui.Modifiers(0), ui.KeyUp, func() {
@@ -422,13 +422,18 @@ func (m *HostsWorkbenchModel) profileSidebar(c *ui.Context) {
 		if len(m.Profiles) > 0 {
 			ui.TextInput(c, &m.SearchQuery).Placeholder("Search profiles")
 		}
-		if len(profiles) == 0 && m.SearchQuery != "" {
-			ui.Text(c, "No profiles match").FontSize(fontSecondary).TextColor(theme.TextMuted)
-		}
-		for _, profile := range profiles {
-			m.profileListRow(c, profile)
-		}
-		ui.Spacer(c)
+		// 列表放进滚动容器（#172）：Profile 数量增多时不撑破侧栏，顶部操作与
+		// 底部状态行留在滚动容器外面。
+		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
+			ui.Column(c).FillWidth().Gap(4).Children(func() {
+				if len(profiles) == 0 && m.SearchQuery != "" {
+					ui.Text(c, "No profiles match").FontSize(fontSecondary).TextColor(theme.TextMuted)
+				}
+				for _, profile := range profiles {
+					m.profileListRow(c, profile)
+				}
+			})
+		})
 		ui.Text(c, m.activeStatusText()).FontSize(fontCaption).TextColor(theme.TextMuted).MinWidth(0).SingleLine().Ellipsis("…")
 	})
 }
