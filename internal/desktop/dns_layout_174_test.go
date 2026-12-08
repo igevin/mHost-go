@@ -87,6 +87,26 @@ func TestDNSPublicFallbackIsCollapsedByDefaultAndReachable(t *testing.T) {
 		t.Fatalf("public fallback checkbox missing after expanding Upstream options: %q", tester.Texts())
 	}
 
+	// 仅 UpstreamNote（沿用旧上游提醒）不应把兜底强行展开。
+	model.upstreamOptionsOpen = false
+	model.Status = dnsruntime.Status{
+		Running:      true,
+		ProxyAlive:   true,
+		UpstreamNote: "Could not refresh the upstream DNS; keeping the previous one.",
+	}
+	tester.Frame()
+	if tester.HasText("Use public DNS when no other DNS server is found") {
+		t.Fatalf("UpstreamNote alone should not force-expand public fallback: %q", tester.Texts())
+	}
+
+	// 开启公共兜底后即使收起折叠区，标题也应回显状态。
+	model.publicFallback = true
+	tester.Frame()
+	if !tester.HasText("Upstream options · Public fallback on") {
+		t.Fatalf("collapsed header must reflect enabled public fallback: %q", tester.Texts())
+	}
+	model.publicFallback = false
+
 	// 上游不可达时，无需手动展开即可直接看到兜底选项。
 	model.upstreamOptionsOpen = false
 	model.Status = dnsruntime.Status{

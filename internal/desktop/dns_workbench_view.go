@@ -144,7 +144,7 @@ func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
 		// 就能同时看清状态并直接开启/关闭/恢复，不再把主操作沉到卡片最底。
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 			statusDot(c, lightColor(dnsLightState(view), theme), iconLarge)
-			ui.Text(c, view.Title).FontSize(fontTitle).Bold().Grow(1).MinWidth(0)
+			ui.Text(c, view.Title).FontSize(fontTitle).Bold().Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 			if view.Progress != "" {
 				ui.Text(c, view.Progress).FontSize(fontSecondary).TextColor(theme.TextMuted)
 			}
@@ -191,24 +191,33 @@ func (m *DNSWorkbenchModel) statusCard(c *ui.Context) {
 			}
 			ui.Text(c, label).FontSize(fontSecondary).TextColor(theme.TextMuted)
 		}
-		// 公共兜底是低频选项（#174）：正常态折叠收纳以节省纵向空间，
-		// 上游异常或不可达时自动浮出，方便用户立刻决定是否启用公共 DNS 兜底。
+		// 公共兜底是低频选项（#174）：正常态折叠收纳以节省纵向空间，开启时在
+		// 折叠标题里回显状态；上游真正缺失/不可达时自动浮出。
 		if m.upstreamNeedsAttention() {
 			m.publicFallbackRow(c)
 		} else {
-			ui.Collapsible(c, "Upstream options", &m.upstreamOptionsOpen, func() {
+			ui.Collapsible(c, upstreamOptionsLabel(m.publicFallback), &m.upstreamOptionsOpen, func() {
 				m.publicFallbackRow(c)
 			})
 		}
 	})
 }
 
+// upstreamOptionsLabel 返回折叠区标题：公共兜底已开启时在标题上回显状态，
+// 避免收起后用户以为设置丢了。
+func upstreamOptionsLabel(publicFallback bool) string {
+	if publicFallback {
+		return "Upstream options · Public fallback on"
+	}
+	return "Upstream options"
+}
+
 // upstreamNeedsAttention 报告当前是否存在上游缺失/不可达问题：这时直接露出
-// 公共 DNS 兜底开关，用户不必再展开折叠区。
+// 公共 DNS 兜底开关，用户不必再展开折叠区。UpstreamNote 只是「沿用旧上游」
+// 的提醒，不代表上游不可用，不触发自动展开。
 func (m *DNSWorkbenchModel) upstreamNeedsAttention() bool {
 	return len(m.Status.UpstreamUnreachable) > 0 ||
 		m.Status.UpstreamError != "" ||
-		m.Status.UpstreamNote != "" ||
 		m.Verdict.State == dnsstatus.StateNoUpstream ||
 		m.Verdict.State == dnsstatus.StateUpstreamUnreachable
 }
