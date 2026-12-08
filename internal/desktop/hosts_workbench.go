@@ -113,6 +113,8 @@ type HostsWorkbenchModel struct {
 	quitAfterSaveAll  bool
 	createName        string
 	renameName        string
+	createNameTouched bool
+	renameNameTouched bool
 }
 
 func NewHostsWorkbenchModel(service app.HostsService) *HostsWorkbenchModel {
@@ -896,6 +898,12 @@ func (m *HostsWorkbenchModel) retryAction() func() {
 func (m *HostsWorkbenchModel) DismissProblem() {
 	m.Problem = nil
 	m.ProblemDetailsOpen = false
+}
+
+// DismissReceipt 收起最近一次 Apply 的回执卡片（#175）；不影响 History 记录。
+func (m *HostsWorkbenchModel) DismissReceipt() {
+	m.Receipt = nil
+	m.ReceiptDetailsOpen = false
 }
 
 // GoToFirstProblem 从预览阻断区跳到第一条 Error 级诊断；只有 warning

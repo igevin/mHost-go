@@ -520,17 +520,22 @@ func (m *DNSWorkbenchModel) createProfileDialog(c *ui.Context) {
 			ui.Text(c, "New DNS Profile").FontSize(fontTitle).Bold()
 			ui.Text(c, "The profile starts from a template; edit the rules on the right.").FontSize(fontSecondary).TextColor(theme.TextMuted)
 			name := ui.TextInput(c, &m.createName).AutoFocus().Placeholder("Profile name")
-			if strings.TrimSpace(m.createName) == "" {
-				name.Error("Name is required")
+			if name.Changed() || name.Submitted() {
+				m.createNameTouched = true
 			}
-			if name.Submitted() {
+			empty := strings.TrimSpace(m.createName) == ""
+			if m.createNameTouched && empty {
+				name.Error("Name is required")
+				ui.Text(c, "Name is required").FontSize(fontCaption).TextColor(theme.Danger)
+			}
+			if name.Submitted() && !empty {
 				m.ConfirmCreateProfile()
 			}
 			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 				if ui.Button(c, "Cancel").Clicked() {
 					m.CancelCreateProfile()
 				}
-				if ui.PrimaryButton(c, "Create").Disabled(strings.TrimSpace(m.createName) == "").Clicked() {
+				if ui.PrimaryButton(c, "Create").Disabled(empty).Clicked() {
 					m.ConfirmCreateProfile()
 				}
 			})
@@ -551,17 +556,22 @@ func (m *DNSWorkbenchModel) renameProfileDialog(c *ui.Context) {
 		ui.Column(c).Width(360).Gap(12).Padding(16).Children(func() {
 			ui.Text(c, "Rename Profile").FontSize(fontTitle).Bold()
 			name := ui.TextInput(c, &m.renameName).AutoFocus()
-			if strings.TrimSpace(m.renameName) == "" {
-				name.Error("Name is required")
+			if name.Changed() || name.Submitted() {
+				m.renameNameTouched = true
 			}
-			if name.Submitted() {
+			empty := strings.TrimSpace(m.renameName) == ""
+			if m.renameNameTouched && empty {
+				name.Error("Name is required")
+				ui.Text(c, "Name is required").FontSize(fontCaption).TextColor(c.Theme().Danger)
+			}
+			if name.Submitted() && !empty {
 				m.ConfirmRenameProfile()
 			}
 			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 				if ui.Button(c, "Cancel").Clicked() {
 					m.CancelRenameProfile()
 				}
-				if ui.PrimaryButton(c, "Rename").Disabled(strings.TrimSpace(m.renameName) == "").Clicked() {
+				if ui.PrimaryButton(c, "Rename").Disabled(empty).Clicked() {
 					m.ConfirmRenameProfile()
 				}
 			})

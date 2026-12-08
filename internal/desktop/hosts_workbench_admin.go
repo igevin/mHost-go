@@ -75,6 +75,7 @@ func (m *HostsWorkbenchModel) RequestCreateProfile() {
 	}
 	m.Problem = nil
 	m.createName = uniqueProfileName("New Profile", m.profileNames())
+	m.createNameTouched = false
 	m.PendingCreate = true
 }
 
@@ -84,15 +85,18 @@ func (m *HostsWorkbenchModel) ConfirmCreateProfile() {
 	}
 	name := strings.TrimSpace(m.createName)
 	if name == "" {
+		m.createNameTouched = true
 		m.Problem = &app.UIError{Kind: app.ErrorValidation, Message: "Profile name is required"}
 		return
 	}
 	m.PendingCreate = false
+	m.createNameTouched = false
 	m.CreateNewProfileWithName(name)
 }
 
 func (m *HostsWorkbenchModel) CancelCreateProfile() {
 	m.PendingCreate = false
+	m.createNameTouched = false
 }
 
 // CreateNewProfile 新建 profile 并选中。名称为 "New Profile" 系列去重。
@@ -160,6 +164,7 @@ func (m *HostsWorkbenchModel) RequestRenameProfile() {
 	m.Problem = nil
 	m.PendingRename = profile.ID
 	m.renameName = profile.Name
+	m.renameNameTouched = false
 }
 
 func (m *HostsWorkbenchModel) ConfirmRenameProfile() {
@@ -169,10 +174,12 @@ func (m *HostsWorkbenchModel) ConfirmRenameProfile() {
 	}
 	name := strings.TrimSpace(m.renameName)
 	if name == "" {
+		m.renameNameTouched = true
 		m.Problem = &app.UIError{Kind: app.ErrorValidation, Message: "Profile name is required"}
 		return
 	}
 	m.PendingRename = ""
+	m.renameNameTouched = false
 	id, ctx := m.beginOperation()
 	m.Phase = HostsPhaseApplying
 	m.Problem = nil
@@ -201,6 +208,7 @@ func (m *HostsWorkbenchModel) ConfirmRenameProfile() {
 
 func (m *HostsWorkbenchModel) CancelRenameProfile() {
 	m.PendingRename = ""
+	m.renameNameTouched = false
 }
 
 // ToggleSelectedEnabled 切换当前 profile 的启用标记（存储态）。

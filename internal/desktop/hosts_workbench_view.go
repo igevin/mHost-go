@@ -247,17 +247,22 @@ func (m *HostsWorkbenchModel) createProfileDialog(c *ui.Context) {
 			ui.Text(c, "New Profile").FontSize(fontTitle).Bold()
 			ui.Text(c, "Choose a name for this hosts profile.").FontSize(fontSecondary).TextColor(c.Theme().TextMuted)
 			name := ui.TextInput(c, &m.createName).AutoFocus().Placeholder("Profile name")
-			if strings.TrimSpace(m.createName) == "" {
-				name.Error("Name is required")
+			if name.Changed() || name.Submitted() {
+				m.createNameTouched = true
 			}
-			if name.Submitted() {
+			empty := strings.TrimSpace(m.createName) == ""
+			if m.createNameTouched && empty {
+				name.Error("Name is required")
+				ui.Text(c, "Name is required").FontSize(fontCaption).TextColor(c.Theme().Danger)
+			}
+			if name.Submitted() && !empty {
 				m.ConfirmCreateProfile()
 			}
 			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 				if ui.Button(c, "Cancel").Clicked() {
 					m.CancelCreateProfile()
 				}
-				if ui.PrimaryButton(c, "Create").Disabled(strings.TrimSpace(m.createName) == "").Clicked() {
+				if ui.PrimaryButton(c, "Create").Disabled(empty).Clicked() {
 					m.ConfirmCreateProfile()
 				}
 			})
@@ -278,17 +283,22 @@ func (m *HostsWorkbenchModel) renameProfileDialog(c *ui.Context) {
 			ui.Text(c, "Rename Profile").FontSize(fontTitle).Bold()
 			ui.Text(c, "Rules and system hosts content stay unchanged.").FontSize(fontSecondary).TextColor(c.Theme().TextMuted)
 			name := ui.TextInput(c, &m.renameName).AutoFocus().Placeholder("Profile name")
-			if strings.TrimSpace(m.renameName) == "" {
-				name.Error("Name is required")
+			if name.Changed() || name.Submitted() {
+				m.renameNameTouched = true
 			}
-			if name.Submitted() {
+			empty := strings.TrimSpace(m.renameName) == ""
+			if m.renameNameTouched && empty {
+				name.Error("Name is required")
+				ui.Text(c, "Name is required").FontSize(fontCaption).TextColor(c.Theme().Danger)
+			}
+			if name.Submitted() && !empty {
 				m.ConfirmRenameProfile()
 			}
 			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 				if ui.Button(c, "Cancel").Clicked() {
 					m.CancelRenameProfile()
 				}
-				if ui.PrimaryButton(c, "Rename").Disabled(strings.TrimSpace(m.renameName) == "").Clicked() {
+				if ui.PrimaryButton(c, "Rename").Disabled(empty).Clicked() {
 					m.ConfirmRenameProfile()
 				}
 			})
@@ -762,6 +772,9 @@ func (m *HostsWorkbenchModel) receiptArea(c *ui.Context) {
 			ui.Text(c, applyReceiptSummary(*receipt)).Bold().Grow(1)
 			if receipt.RollbackRef != nil && ui.Button(c, "Undo This Apply").Disabled(m.busy()).Clicked() {
 				m.Rollback(receipt.RollbackRef.ID)
+			}
+			if ui.Button(c, "Dismiss").Clicked() {
+				m.DismissReceipt()
 			}
 		})
 		ui.Collapsible(c, "Details", &m.ReceiptDetailsOpen, func() {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -101,7 +102,16 @@ type AlphaModel struct {
 
 	// 主页面回执监听（#37：Apply/Rollback/Undo 后辅助页缓存失效）
 	lastReceiptOp string
+
+	// 复制按钮的短暂回执状态（#175）：点击后短暂显示 "Copied"，定时恢复。
+	copyMu          sync.Mutex
+	copiedKey       string
+	copySeq         uint64
+	copyTimer       *time.Timer
+	copyFeedbackTTL time.Duration
 }
+
+const defaultCopyFeedbackTTL = 1800 * time.Millisecond
 
 // NewAlphaModel 构造 Alpha 壳。picker 为目录选择器（导入导出用）；
 // 生产传 &NativeDirectoryPicker{}，nil 时导入导出入口禁用。
@@ -571,35 +581,53 @@ func (m *AlphaModel) View(c *ui.Context) {
 	theme := c.Theme()
 	// #37：主页面 Apply/Rollback/Undo 完成后，辅助页缓存同步失效。
 	m.invalidateOnNewReceipt()
-	ui.Column(c).Fill().Children(func() {
-		ui.Row(c).Gap(12).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
-			m.topNav(c)
+	// 全局导航快捷键（#175）：Cmd+1 Hosts / Cmd+2 DNS / Cmd+, Data。
+	// 有弹层打开时不切走底层页面，避免打断当前确认流。
+	ui.Column(c).Fill().
+		OnShortcut(ui.Cmd, ui.Key1, func() {
+			if !m.hasModalOpen() {
+				m.SelectedNav = navHosts
+			}
+		}).
+		OnShortcut(ui.Cmd, ui.Key2, func() {
+			if !m.hasModalOpen() {
+				m.SelectedNav = navDNS
+			}
+		}).
+		OnShortcut(ui.Cmd, ui.KeyComma, func() {
+			if !m.hasModalOpen() {
+				m.SelectedNav = navData
+			}
+		}).
+		Children(func() {
+			ui.Row(c).Gap(12).BorderWidth(0, 0, 1, 0).BorderColor(theme.Border).Children(func() {
+				m.topNav(c)
+			})
+			m.notificationSlot(c)
+			m.secondaryNav(c)
+			switch m.SelectedNav {
+			case navDNS:
+				m.dnsView(c)
+			case navAdBlock:
+				m.adBlockView(c)
+			case navHistory:
+				m.historyView(c)
+			case navSystemHosts:
+				m.systemHostsView(c)
+			case navData:
+				m.dataView(c)
+			default:
+				m.Hosts.View(c)
+			}
+			// #37 review：退出选择框挂在 workbench 的 View 里，非 Hosts 页
+			// 按 Cmd-Q 被拦截时由壳层补渲染，避免"无反应、无提示"。
+			if m.SelectedNav != navHosts {
+				m.Hosts.pendingQuitDialog(c)
+			}
+			// 退出门禁的选择框由壳层渲染：任何页面按 Cmd-Q 都要能看到它，
+			// 提示只写在某一页的横幅里等于没有提示。
+			m.quitDialog(c)
 		})
-		m.notificationSlot(c)
-		m.secondaryNav(c)
-		switch m.SelectedNav {
-		case navDNS:
-			m.dnsView(c)
-		case navAdBlock:
-			m.adBlockView(c)
-		case navHistory:
-			m.historyView(c)
-		case navSystemHosts:
-			m.systemHostsView(c)
-		case navData:
-			m.dataView(c)
-		default:
-			m.Hosts.View(c)
-		}
-		// #37 review：退出选择框挂在 workbench 的 View 里，非 Hosts 页
-		// 按 Cmd-Q 被拦截时由壳层补渲染，避免"无反应、无提示"。
-		if m.SelectedNav != navHosts {
-			m.Hosts.pendingQuitDialog(c)
-		}
-		// 退出门禁的选择框由壳层渲染：任何页面按 Cmd-Q 都要能看到它，
-		// 提示只写在某一页的横幅里等于没有提示。
-		m.quitDialog(c)
-	})
 	m.aboutDialog(c)
 	m.overlapDialog(c)
 }
@@ -836,8 +864,9 @@ func (m *AlphaModel) notificationSlot(c *ui.Context) {
 				if top.ActionLabel != "" && top.Action != nil && ui.Button(c, top.ActionLabel).Clicked() {
 					top.Action()
 				}
-				if top.Detail != "" && ui.Button(c, "Copy Details").Clicked() {
+				if top.Detail != "" && ui.Button(c, m.copyButtonLabel("notice.details", "Copy Details")).Clicked() {
 					mygo.Clipboard.WriteText(top.Detail)
+					m.markCopied("notice.details")
 				}
 				if top.Dismiss != nil && ui.Button(c, "Dismiss").Clicked() {
 					top.Dismiss()
@@ -1228,8 +1257,9 @@ func (m *AlphaModel) systemHostsView(c *ui.Context) {
 				m.RefreshSystemHosts()
 			}
 			if m.systemHostsLoaded && m.systemHostsErr == nil && m.systemHosts != "" {
-				if ui.Button(c, "Copy All").Clicked() {
+				if ui.Button(c, m.copyButtonLabel("system_hosts.all", "Copy All")).Clicked() {
 					c.WriteClipboard(m.systemHosts)
+					m.markCopied("system_hosts.all")
 				}
 			}
 		})
@@ -1341,8 +1371,10 @@ func (m *AlphaModel) dataPathRow(c *ui.Context, label, path string, revealable b
 	ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, label+":").SingleLine()
 		ui.Text(c, path).SingleLine().Grow(1)
-		if path != "" && ui.Button(c, "Copy").Clicked() {
+		copyKey := "data." + label
+		if path != "" && ui.Button(c, m.copyButtonLabel(copyKey, "Copy")).Clicked() {
 			c.WriteClipboard(path)
+			m.markCopied(copyKey)
 		}
 		if revealable && path != "" && ui.Button(c, "Show in Finder").Clicked() {
 			if err := revealInFinder(path); err != nil {
@@ -1389,8 +1421,82 @@ func (m *AlphaModel) CancelQuit() {
 	m.Hosts.CancelQuit()
 	m.quitPrompt = false
 }
+
+// markCopied 记录最近一次复制操作并定时恢复按钮文案（#175）。
+func (m *AlphaModel) markCopied(key string) {
+	m.copyMu.Lock()
+	m.copiedKey = key
+	m.copySeq++
+	seq := m.copySeq
+	if m.copyTimer != nil {
+		m.copyTimer.Stop()
+	}
+	ttl := m.copyFeedbackTTL
+	if ttl <= 0 {
+		ttl = defaultCopyFeedbackTTL
+	}
+	dispatch := m.Dispatch
+	m.copyTimer = time.AfterFunc(ttl, func() {
+		if m.closed.Load() {
+			return
+		}
+		clear := func() {
+			if m.closed.Load() {
+				return
+			}
+			m.copyMu.Lock()
+			if m.copySeq == seq {
+				m.copiedKey = ""
+			}
+			m.copyMu.Unlock()
+		}
+		if dispatch != nil {
+			dispatch(clear)
+		} else {
+			clear()
+		}
+	})
+	m.copyMu.Unlock()
+}
+
+// copyButtonLabel 返回复制按钮文案：刚刚复制过的按钮短暂显示 "Copied"。
+func (m *AlphaModel) copyButtonLabel(key, fallback string) string {
+	m.copyMu.Lock()
+	copied := m.copiedKey == key
+	m.copyMu.Unlock()
+	if copied {
+		return "Copied"
+	}
+	return fallback
+}
+
+// hasModalOpen 报告当前是否有任何对话框打开，用于阻止全局导航快捷键误切页（#175）。
+func (m *AlphaModel) hasModalOpen() bool {
+	if m.quitPrompt || m.aboutOpen || m.overlapOpen || m.pendingRestore != nil {
+		return true
+	}
+	if m.Hosts != nil && (m.Hosts.PendingCreate || m.Hosts.PendingRename != "" ||
+		m.Hosts.PendingDelete != "" || m.Hosts.PendingQuit ||
+		m.Hosts.pendingQuickApply != nil || len(m.Hosts.PendingImportFiles) > 0) {
+		return true
+	}
+	if m.DNS != nil && (m.DNS.PendingCreate || m.DNS.PendingRename != "" || m.DNS.PendingDelete != "") {
+		return true
+	}
+	if m.AdBlock != nil && (m.AdBlock.AddSourceOpen || m.AdBlock.PendingRemoveSource != "") {
+		return true
+	}
+	return false
+}
+
 func (m *AlphaModel) Close() error {
 	m.closed.Store(true)
+	m.copyMu.Lock()
+	if m.copyTimer != nil {
+		m.copyTimer.Stop()
+		m.copyTimer = nil
+	}
+	m.copyMu.Unlock()
 	if m.dnsCancel != nil {
 		m.dnsCancel()
 	}
