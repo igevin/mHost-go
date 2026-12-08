@@ -2,7 +2,7 @@
   "name": "mHost-go",
   "slug": "mhost-go",
   "identifier": "com.github.igevin.mhost",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "main": "./cmd/mhost",
   "out": "build",
   "resourcesExclude": [
