@@ -63,6 +63,9 @@ const (
 type Resolver struct {
 	// Nameservers 是这个解析器用的 DNS 服务器。
 	Nameservers []string
+	// SearchDomains 是这个解析器声明的搜索后缀（`search domain[i]`），
+	// 不是限定域；仅用于帮助用户识别抢先的解析器来源。
+	SearchDomains []string
 	// Order 是优先级：数字小的先被问。
 	Order int
 	// HasOrder 表示这一项真的报了 order；没报就不能参与优先级比较。
@@ -257,10 +260,36 @@ func evaluateResolvers(snapshot Snapshot) (Verdict, bool) {
 	return Verdict{
 		State:   StatePreempted,
 		Title:   "Another DNS resolver is asked before this app",
-		Detail:  fmt.Sprintf("The system asks %s before this app, so the domains in your DNS profiles are not answered locally. Turn off that resolver's DNS (a VPN or TUN mode often registers one) or make this app the first resolver.", DescribeServers(preempting.Nameservers)),
+		Detail:  fmt.Sprintf("The system asks %s before this app, so the domains in your DNS profiles are not answered locally. Turn off that resolver's DNS (a VPN or TUN mode often registers one) or make this app the first resolver.", describePreemptingResolver(*preempting)),
 		Actions: []Action{ActionStop},
 		Warning: true,
 	}, true
+}
+
+// describePreemptingResolver 把抢先解析器渲染成可读对象：带 search domain 时
+// 一并标出（如 "1.0.0.1 (stash)"），方便用户看出是哪个软件留下的 resolver。
+func describePreemptingResolver(resolver Resolver) string {
+	servers := DescribeServers(resolver.Nameservers)
+	domains := cleanSearchDomains(resolver.SearchDomains)
+	if len(domains) == 0 {
+		return servers
+	}
+	return fmt.Sprintf("%s (%s)", servers, strings.Join(domains, ", "))
+}
+
+// cleanSearchDomains 去除空白和重复的 search domain，保持原顺序。
+func cleanSearchDomains(raw []string) []string {
+	cleaned := make([]string, 0, len(raw))
+	seen := map[string]bool{}
+	for _, item := range raw {
+		domain := strings.TrimSpace(item)
+		if domain == "" || seen[domain] {
+			continue
+		}
+		seen[domain] = true
+		cleaned = append(cleaned, domain)
+	}
+	return cleaned
 }
 
 // findLocalResolver 找出指向本应用地址的那个解析器。
