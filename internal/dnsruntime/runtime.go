@@ -839,10 +839,11 @@ func (r *Runtime) captureUpstreamFallback(ctx context.Context, force bool) error
 	if err != nil {
 		return err
 	}
-	dhcp := original.Kind == dnslifecycle.KindDHCPEmpty
+	dhcp := original.Kind == dnslifecycle.KindDHCPEmpty || dnslifecycle.SystemDNSIsOnlyTUNFakeIP(original)
 	setter.SetFallback(original.Servers, dhcp)
-	// 接管前是 DHCP：上游要跟着当前网络走（切 Wi-Fi、DHCP 续租都会换
-	// 上游），所以要开监视器。手动 DNS 则不跟。
+	// 接管前是 DHCP，或全是 TUN fake-ip（例如 Stash 残留的 198.18.0.2）：
+	// 上游要跟着当前网络走（切 Wi-Fi、DHCP 续租、TUN 开关切换都会换上游），
+	// 所以要开监视器。用户的真实手动 DNS 则不跟（#168）。
 	r.upstreamFollowsNetwork.Store(dhcp)
 	return nil
 }

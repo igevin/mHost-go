@@ -41,18 +41,79 @@ type upstreamCandidate struct {
 	servers []string
 }
 
-// selectUpstream 按候选顺序挑出要用的上游。
+// tunFakeIPPrefix 是 RFC 2544 基准测试保留网段（198.18.0.0/15）。
 //
-// 纯函数：好测。规则是「第一层里有能用的地址就用它，全是本机地址就往
-// 下一层走」。本机地址（loopback / unspecified）不能当上游 —— 接管之后
-// 系统 DNS 指向我们自己，把它当上游就是自己问自己。
-func selectUpstream(candidates []upstreamCandidate) ([]string, UpstreamTier) {
-	for _, candidate := range candidates {
-		usable := usableServers(candidate.servers)
-		if len(usable) == 0 {
+// Clash / Stash / Surge 等 macOS TUN 代理普遍用这个网段分配 fake-ip 和虚拟
+// DNS（典型如 198.18.0.2）。它不是 loopback，但在 TUN 关闭后即不可达，不能
+// 压过物理网卡的真实 DNS 上游（#168）。
+var tunFakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
+
+// IsTUNFakeIP 判断地址是否落在 TUN 代理常用的 RFC 2544 fake-ip 网段内。
+func IsTUNFakeIP(address netip.Addr) bool {
+	if !address.IsValid() {
+		return false
+	}
+	return tunFakeIPPrefix.Contains(address.Unmap())
+}
+
+// SystemDNSIsOnlyTUNFakeIP 判断系统手动 DNS 是否只包含 TUN 虚拟地址
+// （可选混有本机地址，且至少有一个 TUN fake-ip）。
+func SystemDNSIsOnlyTUNFakeIP(state DNSState) bool {
+	if state.Kind != KindManual || len(state.Servers) == 0 {
+		return false
+	}
+	hasTUN := false
+	for _, server := range state.Servers {
+		address, err := netip.ParseAddr(server)
+		if err != nil {
+			return false
+		}
+		if address.IsLoopback() || address.IsUnspecified() {
 			continue
 		}
-		return usable, candidate.tier
+		if IsTUNFakeIP(address) {
+			hasTUN = true
+			continue
+		}
+		return false
+	}
+	return hasTUN
+}
+
+// selectUpstream 按候选顺序挑出要用的上游。
+//
+// 纯函数：好测。规则是「第一层里有真实可用地址就用它，全是本机地址或 TUN
+// fake-ip 时先往下一层找真实地址；所有层都没有真实地址时，再降级取 TUN
+// fake-ip」。
+func selectUpstream(candidates []upstreamCandidate) ([]string, UpstreamTier) {
+	if servers, tier := selectRealUpstream(candidates); len(servers) > 0 {
+		return servers, tier
+	}
+	return selectVirtualUpstream(candidates)
+}
+
+// selectRealUpstream 按候选顺序挑出第一层包含真实上游（非本机、非 TUN fake-ip）
+// 的地址。
+func selectRealUpstream(candidates []upstreamCandidate) ([]string, UpstreamTier) {
+	for _, candidate := range candidates {
+		real, _ := splitUsableServers(candidate.servers)
+		if len(real) == 0 {
+			continue
+		}
+		return real, candidate.tier
+	}
+	return nil, ""
+}
+
+// selectVirtualUpstream 按候选顺序挑出第一层包含 TUN fake-ip 的地址，仅作
+// 没有任何真实上游时的降级候选。
+func selectVirtualUpstream(candidates []upstreamCandidate) ([]string, UpstreamTier) {
+	for _, candidate := range candidates {
+		_, virtual := splitUsableServers(candidate.servers)
+		if len(virtual) == 0 {
+			continue
+		}
+		return virtual, candidate.tier
 	}
 	return nil, ""
 }
@@ -228,33 +289,32 @@ func (s *UpstreamSource) Servers(ctx context.Context) ([]string, error) {
 	if snapshot, err := s.probeSCUtil(ctx); err == nil {
 		candidates = append(candidates, upstreamCandidate{tier: UpstreamTierSystem, servers: snapshot.Nameservers()})
 	}
-	if dhcp {
-		// 接管前是 DHCP：上游跟着当前网络走，切 Wi-Fi、DHCP 续租都能
-		// 拿到新的地址。
-		if servers, err := s.probeTier(ctx, s.setup.DHCPServers); err == nil {
-			candidates = append(candidates, upstreamCandidate{tier: UpstreamTierDHCP, servers: servers})
+	// 接管之后系统 DNS 指向 127.0.0.1，第 1 层读到的是自己，会被剔掉。
+	//
+	// 当 live / manual / system 中没有真实上游，且接管前是 DHCP 或候选里出现
+	// 了 TUN fake-ip（198.18.0.0/15）时，跳过虚拟地址继续探 DHCP 拿物理网卡的
+	// 真实上游；仅在既没有真实上游、也没有可达的 lastGood 时，才对 TUN fake-ip
+	// 探活后降级使用（#168）。
+	servers, tier := selectRealUpstream(candidates)
+	_, virtualFound := selectVirtualUpstream(candidates)
+	if len(servers) == 0 && (dhcp || virtualFound != "") {
+		if dhcpServers, err := s.probeTier(ctx, s.setup.DHCPServers); err == nil {
+			candidates = append(candidates, upstreamCandidate{tier: UpstreamTierDHCP, servers: dhcpServers})
+			servers, tier = selectRealUpstream(candidates)
 		}
 	}
-	if public {
-		candidates = append(candidates, upstreamCandidate{tier: UpstreamTierPublic, servers: publicUpstreamFallback()})
-	}
 
-	servers, tier := selectUpstream(candidates)
-
-	// 先在锁外把「能不能沿用 lastGood」定下来：沿用之前要发探测包，不能
-	// 拿着锁等网络。
+	// 先在锁外把「能不能沿用 lastGood / 降级虚拟上游」定下来：探活要发网络包，
+	// 不能拿着锁等网络。
 	s.mu.Lock()
 	lastGood := append([]string(nil), s.lastGood...)
 	lastGoodService := s.lastGoodService
 	s.mu.Unlock()
 
-	// 各层都读不到、而且还是同一张网：才考虑沿用上一次读到的上游。
+	// 各层都读不到真实上游、而且还是同一张网：优先尝试沿用上一次读到的真实
+	// 上游，避免被临时出现的 TUN fake-ip 拐走。
 	//
-	// 沿用之前必须先探一次：地址「还在」不等于「还通」。VPN / TUN 上下线
-	// 之后，上一次读到的上游（典型是 clash 的 fake-ip DNS）会变成不可达的
-	// 死地址，而它在配置里仍然是一份完全合法的上游（#158）。死上游不能
-	// 充数：探不通就如实报「没有上游」，下一轮刷新会重新走一遍分层探测
-	// （VPN 关掉之后真正的 DNS 会重新出现）。
+	// 沿用之前必须先探一次：地址「还在」不等于「还通」（#158）。
 	//
 	// 刻意**不**用解析器列表判断「环境变了」：接管之前 scutil 里是真实
 	// resolver，接管之后只剩我们自己 —— 拿它当对照，接管这个动作本身就
@@ -269,16 +329,39 @@ func (s *UpstreamSource) Servers(ctx context.Context) ([]string, error) {
 		cancel()
 	}
 
+	// 既没有真实上游、也没有可沿用的真实 lastGood：再检查 TUN fake-ip 候选。
+	// 装了探测器时必须先探活：TUN 关闭后残留的 198.18.0.2 已经不可达，不能
+	// 把死地址选成上游（#168）。
+	usedVirtual := false
+	if len(servers) == 0 && len(reused) == 0 {
+		if virtualServers, virtualTier := selectVirtualUpstream(candidates); len(virtualServers) > 0 {
+			probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), upstreamReuseProbeTimeout)
+			liveVirtual := s.reachable(probeCtx, virtualServers)
+			cancel()
+			if len(liveVirtual) > 0 {
+				servers = liveVirtual
+				tier = virtualTier
+				usedVirtual = true
+			}
+		}
+	}
+
+	if len(servers) == 0 && len(reused) == 0 && public {
+		servers = publicUpstreamFallback()
+		tier = UpstreamTierPublic
+	}
+
 	s.mu.Lock()
 	switch {
-	case len(servers) > 0 && tier != UpstreamTierPublic:
+	case len(servers) > 0 && tier != UpstreamTierPublic && !usedVirtual:
 		s.lastGood = append([]string(nil), servers...)
 		s.lastGoodTier = tier
 		s.lastGoodService = service
 		s.tier = tier
 	case len(servers) > 0:
-		// 公共兜底：只在用户此刻同意时用，绝不记住 —— 关掉开关之后不能
-		// 还把查询送到公共 DNS。
+		// 公共兜底与临时降级的 TUN fake-ip 都不写入 lastGood：
+		// - 公共兜底关掉开关后不能继续绕过用户 DNS；
+		// - TUN fake-ip 不能覆盖之前记住的真实路由器 DNS。
 		s.tier = tier
 	case len(reused) > 0:
 		// 层级报 last_known —— 界面要说的是「这是之前读到的」，不是某一层。
@@ -362,9 +445,13 @@ func tierContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, upstreamTierTimeout)
 }
 
-// usableServers 剔掉不能当上游的地址：loopback 与 unspecified。
-func usableServers(servers []string) []string {
-	usable := make([]string, 0, len(servers))
+// splitUsableServers 剔掉不能当上游的地址（loopback / unspecified），并将
+// 剩余合法地址拆为「真实上游」与「TUN fake-ip 虚拟地址」两组。
+func splitUsableServers(servers []string) ([]string, []string) {
+	real := make([]string, 0, len(servers))
+	virtual := make([]string, 0, len(servers))
+	seenReal := map[string]bool{}
+	seenVirtual := map[string]bool{}
 	for _, server := range servers {
 		address, parseErr := netip.ParseAddr(server)
 		if parseErr != nil {
@@ -373,9 +460,20 @@ func usableServers(servers []string) []string {
 		if address.IsLoopback() || address.IsUnspecified() {
 			continue
 		}
-		usable = append(usable, address.String())
+		text := address.Unmap().String()
+		if IsTUNFakeIP(address) {
+			if !seenVirtual[text] {
+				seenVirtual[text] = true
+				virtual = append(virtual, text)
+			}
+			continue
+		}
+		if !seenReal[text] {
+			seenReal[text] = true
+			real = append(real, text)
+		}
 	}
-	return usable
+	return real, virtual
 }
 
 // DHCPServers 读取 DHCP 下发的 DNS 服务器。
