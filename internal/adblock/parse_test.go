@@ -456,11 +456,13 @@ func TestParseAdblockDNSSyntax(t *testing.T) {
 ||ads.example.com^
 ||TRACKER.Example.com^$important
 ||drop-me.example.com^
+||sub.drop-me.example.com^
+||notdrop-me.example.com^
 @@||drop-me.example.com^
 bare.example.com # inline comment
 `
 	result := ParseDomainsBlocklist(content)
-	want := []string{"ads.example.com", "tracker.example.com", "bare.example.com"}
+	want := []string{"ads.example.com", "tracker.example.com", "notdrop-me.example.com", "bare.example.com"}
 	if result.ErrorCount != 0 {
 		t.Fatalf("error count = %d, want 0 (domains = %v)", result.ErrorCount, result.Domains)
 	}

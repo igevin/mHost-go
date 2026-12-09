@@ -207,7 +207,9 @@ func ParseHostsBlocklist(content string) ParseResult {
 //   - 注释行：`#`、`!` 开头与 `[Adblock ...]` 元数据头忽略不计错；
 //   - 纯域名 Adblock 规则：`||domain^`（及无范围收窄的 `||domain^$important`）
 //     语义上与本引擎的标签边界后缀匹配完全一致；
-//   - 本源例外规则：`@@||domain^` 从本列表解析出的结果中精确剔除对应域名；
+//   - 本源例外规则：`@@||domain^` 按标签边界后缀剔除本列表内该域名及其所有
+//     子域（因为缓存格式与原版 mHost 互通，仅存屏蔽域名列表，故若同列表存在
+//     其父域屏蔽规则，子域放行需通过用户白名单配置）；
 //   - 浏览器级规则：元素隐藏（`##` / `#@#` / `#?#` / `#$#` / `#%#`）、路径规则
 //     （`||example.com/ad.js`）、条件修饰符（`$third-party` / `$domain=...` 等）、
 //     正则与通配符一律不截断吸收，计入 ErrorCount 以便超阈值时告警。
@@ -268,13 +270,31 @@ func ParseDomainsBlocklist(content string) ParseResult {
 	if len(exceptions) > 0 && len(domains) > 0 {
 		filtered := domains[:0]
 		for _, domain := range domains {
-			if _, excluded := exceptions[domain]; !excluded {
-				filtered = append(filtered, domain)
+			if matchesDomainSuffixSet(domain, exceptions) {
+				continue
 			}
+			filtered = append(filtered, domain)
 		}
 		domains = filtered
 	}
 	return ParseResult{Domains: domains, ErrorCount: errorCount}
+}
+
+// matchesDomainSuffixSet 判断 domain 自身或其任意父域（按标签边界）是否在集合中。
+func matchesDomainSuffixSet(domain string, set map[string]struct{}) bool {
+	for {
+		if _, ok := set[domain]; ok {
+			return true
+		}
+		dot := strings.IndexByte(domain, '.')
+		if dot < 0 {
+			return false
+		}
+		domain = domain[dot+1:]
+		if domain == "" {
+			return false
+		}
+	}
 }
 
 // isAdblockHeaderLine 判断是否为 `[Adblock Plus 2.0]` 这类列表头部声明。
