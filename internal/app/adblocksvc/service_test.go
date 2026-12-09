@@ -1750,3 +1750,231 @@ func TestOnEffectiveChangeCallback(t *testing.T) {
 		t.Fatalf("replaced callback calls = %d, want 1", got)
 	}
 }
+
+// —— 基于 LastFetchedAt 的到期调度、失败退避与并发 RefreshAll（#184）——
+
+func TestAutoRefreshChecksLastFetchedAtOnStartupAndAfterClockJump(t *testing.T) {
+	var hitsStale, hitsFresh atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/stale":
+			hitsStale.Add(1)
+		case "/fresh":
+			hitsFresh.Add(1)
+		}
+		_, _ = w.Write([]byte("0.0.0.0 ads.example.com\n"))
+	}))
+	defer server.Close()
+
+	base := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	currentTime := base
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return currentTime
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		currentTime = currentTime.Add(d)
+		clockMu.Unlock()
+	}
+
+	dir := t.TempDir()
+	store := adblock.NewStore(dir)
+	staleTime := base.Add(-25 * time.Hour)
+	freshTime := base.Add(-1 * time.Hour)
+	seed := adblock.Default()
+	seed.AutoRefreshEnabled = true
+	seed.RefreshIntervalHours = 24
+	seed.Sources = []adblock.Source{
+		{
+			ID:            "11111111-1111-4111-8111-111111111111",
+			Name:          "stale",
+			URL:           server.URL + "/stale",
+			Enabled:       true,
+			Response:      adblock.ResponseZeroAddress,
+			Format:        adblock.FormatHosts,
+			LastFetchedAt: &staleTime,
+			RuleCount:     1,
+		},
+		{
+			ID:            "22222222-2222-4222-8222-222222222222",
+			Name:          "fresh",
+			URL:           server.URL + "/fresh",
+			Enabled:       true,
+			Response:      adblock.ResponseZeroAddress,
+			Format:        adblock.FormatHosts,
+			LastFetchedAt: &freshTime,
+			RuleCount:     1,
+		},
+	}
+	if err := store.Save(seed); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+	if err := store.WriteCache("22222222-2222-4222-8222-222222222222", []byte("0.0.0.0 ads.example.com")); err != nil {
+		t.Fatalf("seed fresh cache: %v", err)
+	}
+
+	service, err := New(dir,
+		WithClock(nowFn),
+		WithAutoRefreshStartupDelay(20*time.Millisecond),
+		WithAutoRefreshCheckInterval(25*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	t.Cleanup(func() { service.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	service.StartAutoRefresh(ctx)
+
+	// 启动延迟后应自动补刷已过期的 stale，但不刷仍新鲜且有缓存的 fresh。
+	waitFor(t, func() bool { return hitsStale.Load() >= 1 }, "stale source was not refreshed after startup delay")
+	time.Sleep(80 * time.Millisecond)
+	if got := hitsFresh.Load(); got != 0 {
+		t.Fatalf("fresh source hits = %d, want 0 while within interval and cached", got)
+	}
+
+	// 即使 fresh 的 LastFetchedAt 仍新鲜，若缓存文件丢失也应视为到期自动补刷。
+	if err := store.DeleteCache("22222222-2222-4222-8222-222222222222"); err != nil {
+		t.Fatalf("delete fresh cache: %v", err)
+	}
+	waitFor(t, func() bool { return hitsFresh.Load() >= 1 }, "fresh source with missing cache was not refetched")
+
+	// 模拟休眠/跨天：墙钟推进 25 小时，两个来源都到期，下一次巡检应全部刷新。
+	advanceClock(25 * time.Hour)
+	waitFor(t, func() bool { return hitsFresh.Load() >= 2 && hitsStale.Load() >= 2 }, "sources were not refreshed after wall-clock jump")
+}
+
+func TestAutoRefreshBacksOffFailedSources(t *testing.T) {
+	var hits atomic.Int32
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		if shouldFail.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte("0.0.0.0 ads.example.com\n"))
+	}))
+	defer server.Close()
+
+	base := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	currentTime := base
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return currentTime
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		currentTime = currentTime.Add(d)
+		clockMu.Unlock()
+	}
+
+	service := newService(t,
+		WithClock(nowFn),
+		WithAutoRefreshStartupDelay(15*time.Millisecond),
+		WithAutoRefreshCheckInterval(20*time.Millisecond),
+		WithAutoRefreshFailureBackoff(time.Hour),
+	)
+	source := addSourceFor(t, service, server.URL+"/hosts")
+	if err := service.SetAutoRefresh(true, 24); err != nil {
+		t.Fatalf("set auto refresh: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	service.StartAutoRefresh(ctx)
+
+	// 首次自动刷新失败后，在 1 小时退避期内不应被反复重试。
+	waitFor(t, func() bool { return hits.Load() == 1 && service.State().Sources[0].LastRefreshFailedAt != nil }, "initial auto refresh did not fail as expected")
+	time.Sleep(100 * time.Millisecond)
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("hits during failure backoff = %d, want 1", got)
+	}
+
+	// 手动刷新不受自动刷新退避限制。
+	if err := service.Refresh(context.Background(), source.ID); err == nil {
+		t.Fatal("manual refresh should still attempt and observe HTTP 500")
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("hits after manual refresh = %d, want 2", got)
+	}
+
+	// 恢复服务器并推进时钟超过退避期，自动刷新应再次尝试并成功。
+	shouldFail.Store(false)
+	advanceClock(61 * time.Minute)
+	waitFor(t, func() bool { return service.State().Sources[0].RuleCount == 1 }, "source did not recover after backoff elapsed")
+}
+
+func TestRefreshAllRunsConcurrentlyAndCompilesOnce(t *testing.T) {
+	const count = 3
+	arrived := make(chan struct{}, count)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		<-release
+		_, _ = fmt.Fprintf(w, "0.0.0.0 %s.example.com\n", strings.TrimPrefix(r.URL.Path, "/"))
+	}))
+	defer server.Close()
+
+	var compiles atomic.Int32
+	var trackCompiles atomic.Bool
+	service := newService(t, withCompiler(func(store *adblock.Store, state adblock.State) (adblock.Rules, []adblock.Issue) {
+		if trackCompiles.Load() {
+			compiles.Add(1)
+		}
+		return adblock.CompileRules(store, state)
+	}))
+	for i := 0; i < count; i++ {
+		addSourceFor(t, service, fmt.Sprintf("%s/s%d", server.URL, i))
+	}
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	trackCompiles.Store(true)
+
+	done := make(chan []adblock.RefreshResult, 1)
+	go func() {
+		done <- service.RefreshAll(context.Background())
+	}()
+
+	// 3 个请求必须能同时到达服务器（若串行则只会到 1 个并超时）。
+	for i := 0; i < count; i++ {
+		select {
+		case <-arrived:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("only %d/%d refresh requests ran concurrently", i, count)
+		}
+	}
+	releaseOnce.Do(func() { close(release) })
+
+	var results []adblock.RefreshResult
+	select {
+	case results = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("RefreshAll did not finish")
+	}
+	if len(results) != count {
+		t.Fatalf("results = %d, want %d", len(results), count)
+	}
+	for _, res := range results {
+		if res.Err != nil {
+			t.Fatalf("source %s failed: %v", res.SourceID, res.Err)
+		}
+	}
+	if got := compiles.Load(); got != 1 {
+		t.Fatalf("compiles during RefreshAll = %d, want 1 merged compile", got)
+	}
+	if got := service.View().ZeroAddress; got != count {
+		t.Fatalf("engine rules = %d, want %d", got, count)
+	}
+}

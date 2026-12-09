@@ -764,3 +764,60 @@ func TestRefreshMarksWarningsAsNotes(t *testing.T) {
 		t.Fatal("a real failure must not be reported as a note")
 	}
 }
+
+// TestRefreshUsesLastModifiedWhenNoETag 上游不提供 ETag 仅提供 Last-Modified
+// 时，后续刷新使用 If-Modified-Since，304 保留缓存与规则数（#184）。
+func TestRefreshUsesLastModifiedWhenNoETag(t *testing.T) {
+	const lastMod = "Wed, 21 Oct 2026 07:28:00 GMT"
+	var conditional atomic.Int64
+	var bodies atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-Modified-Since") == lastMod {
+			conditional.Add(1)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		bodies.Add(1)
+		w.Header().Set("Last-Modified", lastMod)
+		_, _ = w.Write([]byte("0.0.0.0 ads.example.com\n"))
+	}))
+	defer server.Close()
+
+	store, state := newRefreshFixture(t, FormatHosts)
+	state.Sources[0].URL = server.URL
+	refresher := NewRefresher(store, NewFetcher())
+
+	first, err := refresher.RefreshWithOutcome(context.Background(), state, testSourceID)
+	if err != nil {
+		t.Fatalf("first refresh: %v", err)
+	}
+	if first.NotModified {
+		t.Fatal("first refresh must not be NotModified")
+	}
+
+	second, err := refresher.RefreshWithOutcome(context.Background(), state, testSourceID)
+	if err != nil {
+		t.Fatalf("second refresh: %v", err)
+	}
+	if !second.NotModified {
+		t.Fatal("second refresh must hit 304 via If-Modified-Since")
+	}
+	if conditional.Load() != 1 || bodies.Load() != 1 {
+		t.Fatalf("conditional = %d, bodies = %d, want 1 each", conditional.Load(), bodies.Load())
+	}
+
+	// 缓存被删时不能发 If-Modified-Since，必须完整重新抓取。
+	if err := store.DeleteCache(testSourceID); err != nil {
+		t.Fatalf("delete cache: %v", err)
+	}
+	third, err := refresher.RefreshWithOutcome(context.Background(), state, testSourceID)
+	if err != nil {
+		t.Fatalf("third refresh: %v", err)
+	}
+	if third.NotModified {
+		t.Fatal("refresh without cache must fetch full body")
+	}
+	if bodies.Load() != 2 {
+		t.Fatalf("bodies = %d, want 2", bodies.Load())
+	}
+}

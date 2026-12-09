@@ -172,3 +172,107 @@ func TestFetchCapturesTheETag(t *testing.T) {
 		t.Fatalf("body = %q", result.Body)
 	}
 }
+
+// TestFetchRedirectValidation 重定向必须逐跳校验 URL 合法性并限制跳数（#184）。
+func TestFetchRedirectValidation(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("0.0.0.0 redirected.example.com\n"))
+	}))
+	defer target.Close()
+
+	tests := []struct {
+		name      string
+		location  func(serverURL string, hop int) string
+		wantError bool
+	}{
+		{
+			name:     "valid http redirect",
+			location: func(_ string, _ int) string { return target.URL },
+		},
+		{
+			name:      "redirect to file scheme rejected",
+			location:  func(_ string, _ int) string { return "file:///etc/passwd" },
+			wantError: true,
+		},
+		{
+			name:      "redirect to ftp scheme rejected",
+			location:  func(_ string, _ int) string { return "ftp://example.com/list.txt" },
+			wantError: true,
+		},
+		{
+			name:      "redirect to oversized URL rejected",
+			location:  func(_ string, _ int) string { return "https://example.com/" + strings.Repeat("a", MaxURLLength) },
+			wantError: true,
+		},
+		{
+			name:      "redirect loop rejected",
+			location:  func(serverURL string, hop int) string { return fmt.Sprintf("%s/hop/%d", serverURL, hop+1) },
+			wantError: true,
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			var server *httptest.Server
+			hops := 0
+			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hops++
+				w.Header().Set("Location", testCase.location(server.URL, hops))
+				w.WriteHeader(http.StatusFound)
+			}))
+			defer server.Close()
+
+			body, err := NewFetcher().Fetch(context.Background(), server.URL)
+			if testCase.wantError {
+				if err == nil {
+					t.Fatalf("Fetch() succeeded with %q, want redirect error", body)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Fetch() unexpected error: %v", err)
+			}
+			if string(body) != "0.0.0.0 redirected.example.com\n" {
+				t.Fatalf("body = %q", body)
+			}
+		})
+	}
+}
+
+// TestFetchConditionalLastModified 兼容只发 Last-Modified 的静态托管源（#184）。
+func TestFetchConditionalLastModified(t *testing.T) {
+	const lastMod = "Wed, 21 Oct 2026 07:28:00 GMT"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-Modified-Since") == lastMod {
+			w.Header().Set("Last-Modified", lastMod)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Last-Modified", lastMod)
+		_, _ = w.Write([]byte("0.0.0.0 ads.example.com\n"))
+	}))
+	defer server.Close()
+
+	fetcher := NewFetcher()
+	first, err := fetcher.FetchWithConditions(context.Background(), server.URL, "", "")
+	if err != nil {
+		t.Fatalf("first fetch: %v", err)
+	}
+	if first.LastModified != lastMod {
+		t.Fatalf("LastModified = %q, want %q", first.LastModified, lastMod)
+	}
+	if first.NotModified {
+		t.Fatal("first fetch must not be NotModified")
+	}
+
+	second, err := fetcher.FetchWithConditions(context.Background(), server.URL, "", first.LastModified)
+	if err != nil {
+		t.Fatalf("second fetch: %v", err)
+	}
+	if !second.NotModified {
+		t.Fatal("second fetch with matching If-Modified-Since must be NotModified")
+	}
+	if len(second.Body) != 0 {
+		t.Fatalf("body on 304 = %q, want empty", second.Body)
+	}
+}
