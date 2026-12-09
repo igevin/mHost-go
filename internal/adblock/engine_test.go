@@ -1,6 +1,8 @@
 package adblock
 
 import (
+	"math/rand"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -238,7 +240,7 @@ func TestApplyDropsInvalidRules(t *testing.T) {
 func TestDuplicateRulesCollapse(t *testing.T) {
 	engine := newEnabledEngine(rulesOf(
 		[]string{"ad.example.com", "ad.example.com", "AD.example.com."},
-		[]string{"ad.example.com"},
+		[]string{"tracker.example.com", "TRACKER.example.com"},
 		[]string{"good.example.com", "good.example.com"},
 	))
 	view := engine.View()
@@ -918,5 +920,136 @@ func TestEngineCheckCNAMEChainSemanticsAndToggle(t *testing.T) {
 	dec, target = engine.CheckCNAMEChain([]string{"tracker.adtech.net"})
 	if dec.Action != ActionNone || target != "" {
 		t.Fatalf("disabled CNAME cloaking = (%+v, %q), want ActionNone", dec, target)
+	}
+}
+
+// —— 冗余子域剪枝与紧凑内存（#189）——
+
+func TestEnginePrunesRedundantSubdomainsAndShadowedZeroAddress(t *testing.T) {
+	engine := newEnabledEngine(Rules{
+		NXDomain: []string{
+			"tracker.net",
+			"a.tracker.net",
+			"b.a.tracker.net",
+			"nottracker.net", // 标签边界不同：不能被 tracker.net 剪掉
+		},
+		ZeroAddress: []string{
+			"ads.com",
+			"pixel.ads.com",
+			"deep.pixel.ads.com",
+			"tracker.net",     // 被同域 NXDOMAIN 覆盖
+			"sub.tracker.net", // 被父域 NXDOMAIN 覆盖
+			"notads.com",      // 标签边界不同：不能被 ads.com 剪掉
+		},
+		Whitelist: []string{
+			"safe.com",
+			"sub.safe.com",
+		},
+	})
+
+	view := engine.View()
+	if view.NXDomain != 2 {
+		t.Fatalf("view.NXDomain = %d, want 2 (tracker.net, nottracker.net)", view.NXDomain)
+	}
+	if view.ZeroAddress != 2 {
+		t.Fatalf("view.ZeroAddress = %d, want 2 (ads.com, notads.com)", view.ZeroAddress)
+	}
+	if view.Whitelist != 1 {
+		t.Fatalf("view.Whitelist = %d, want 1 (safe.com)", view.Whitelist)
+	}
+	if view.Pruned != 7 {
+		t.Fatalf("view.Pruned = %d, want 7 redundant entries pruned", view.Pruned)
+	}
+
+	// 验证标签边界与裁决完全准确。
+	cases := []struct {
+		query string
+		want  Action
+	}{
+		{"b.a.tracker.net", ActionNXDomain},
+		{"nottracker.net", ActionNXDomain},
+		{"sub.tracker.net", ActionNXDomain},
+		{"deep.pixel.ads.com", ActionZeroAddress},
+		{"notads.com", ActionZeroAddress},
+		{"sub.safe.com", ActionNone},
+		{"other.org", ActionNone},
+	}
+	for _, tc := range cases {
+		if got := engine.Check(tc.query); got != tc.want {
+			t.Fatalf("Check(%q) = %v, want %v", tc.query, got, tc.want)
+		}
+	}
+}
+
+// TestEnginePruningDifferentialMatchesReferenceOracle 差分测试：在随机生成的
+// 重叠父子域名集合上，验证剪枝+紧凑 Arena 引擎与未剪枝朴素参考实现在所有查询上
+// 裁决 100% 一致（#189）。
+func TestEnginePruningDifferentialMatchesReferenceOracle(t *testing.T) {
+	rng := rand.New(rand.NewSource(189))
+	bases := []string{"example.com", "notexample.com", "tracker.net", "ads.io", "cdn.org"}
+	prefixes := []string{"", "a.", "b.", "x.a.", "y.b.", "sub.x.a.", "deep.sub.x.a."}
+
+	allCandidates := make([]string, 0, len(bases)*len(prefixes))
+	for _, b := range bases {
+		for _, p := range prefixes {
+			allCandidates = append(allCandidates, p+b)
+		}
+	}
+
+	naiveMatches := func(list []string, query string) bool {
+		q := canonicalQueryName(query)
+		for _, raw := range list {
+			rule, ok := canonicalRuleDomain(raw)
+			if !ok {
+				continue
+			}
+			if q == rule || strings.HasSuffix(q, "."+rule) {
+				return true
+			}
+		}
+		return false
+	}
+
+	naiveEval := func(rules Rules, query string) (Action, Reason) {
+		if naiveMatches(rules.Whitelist, query) {
+			return ActionNone, ReasonWhitelist
+		}
+		if len(rules.NXDomain) == 0 && len(rules.ZeroAddress) == 0 && len(rules.CustomBlocks) == 0 {
+			return ActionNone, ReasonNoMatch
+		}
+		if naiveMatches(rules.NXDomain, query) {
+			return ActionNXDomain, ReasonNXDomain
+		}
+		if naiveMatches(rules.ZeroAddress, query) || naiveMatches(rules.CustomBlocks, query) {
+			return ActionZeroAddress, ReasonZeroAddress
+		}
+		return ActionNone, ReasonNoMatch
+	}
+
+	pickSubset := func(maxN int) []string {
+		n := rng.Intn(maxN + 1)
+		out := make([]string, 0, n)
+		for i := 0; i < n; i++ {
+			out = append(out, allCandidates[rng.Intn(len(allCandidates))])
+		}
+		return out
+	}
+
+	for round := 0; round < 60; round++ {
+		rules := Rules{
+			ZeroAddress:  pickSubset(18),
+			NXDomain:     pickSubset(12),
+			CustomBlocks: pickSubset(6),
+			Whitelist:    pickSubset(6),
+		}
+		engine := newEnabledEngine(rules)
+		for _, query := range allCandidates {
+			wantAction, wantReason := naiveEval(rules, query)
+			got := engine.Explain(query)
+			if got.Action != wantAction || got.Reason != wantReason {
+				t.Fatalf("round %d query %q: engine=(%v, %v, rule=%q) != naive=(%v, %v); rules=%+v",
+					round, query, got.Action, got.Reason, got.MatchedRule, wantAction, wantReason, rules)
+			}
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package alphaboot
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/netip"
@@ -27,7 +28,7 @@ const helperExecutableName = "mhost-dns-proxy"
 //
 // 组装失败不算致命：DNS 模式是可选功能，起不来时应用照常可用，只是
 // DNS 页没有状态与开关。错误作为 issue 返回给界面。
-func dnsRuntime(dataDir string, adBlockEngine *adblock.Engine) (*dnsruntime.Runtime, *dnsreload.Controller, []app.StorageIssue, error) {
+func dnsRuntime(dataDir string, adBlockEngine *adblock.Engine, waitAdBlockReady func(context.Context) error) (*dnsruntime.Runtime, *dnsreload.Controller, []app.StorageIssue, error) {
 	proxyPath, err := helperExecutablePath()
 	if err != nil {
 		return nil, nil, nil, err
@@ -84,8 +85,9 @@ func dnsRuntime(dataDir string, adBlockEngine *adblock.Engine) (*dnsruntime.Runt
 		SettingsPath: dnsruntime.SettingsPath(runtimeDir),
 		// 广告屏蔽的引擎由 adblocksvc 长期持有：规则与开关变化在引擎内部
 		// 原子换入，运行中的本地 DNS server 立刻生效。
-		AdBlock:        adBlockEngine,
-		UpstreamProber: prober,
+		AdBlock:          adBlockEngine,
+		WaitAdBlockReady: waitAdBlockReady,
+		UpstreamProber:   prober,
 	})
 	if err != nil {
 		return nil, nil, nil, err

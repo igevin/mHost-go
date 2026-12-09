@@ -1,6 +1,7 @@
 package adblock
 
 import (
+	"bytes"
 	"net/netip"
 	"strings"
 )
@@ -36,8 +37,162 @@ import (
 //     判为解析错误 —— 手工改过的缓存会被报出来，而不是被悄悄接受；
 //   - 域名按 RFC 1123 校验长度（标签 ≤ 63、整体 ≤ 253），hosts 解析器不管
 //     长度。超长的域名在 DNS 协议里不可能出现。
+//
+// parseCanonicalCacheBytes 直接从原始缓存字节中解析并把纯域名紧密写入紧凑字符串
+// arena，彻底避免 string(data) 整文件拷贝与 "0.0.0.0 " 前缀内存钉留（#189）。
+func parseCanonicalCacheBytes(data []byte) ParseResult {
+	if len(data) == 0 {
+		return ParseResult{}
+	}
+	lineCount := bytes.Count(data, []byte{'\n'}) + 1
+	// 估算纯域名总字节数：每行减去 "0.0.0.0 "（8 字节）与换行（1 字节）。
+	estBytes := len(data) - lineCount*9
+	if estBytes < 64 {
+		estBytes = len(data)
+	}
+	var arena strings.Builder
+	arena.Grow(estBytes)
+	offsets := make([]int, 0, lineCount+1)
+	offsets = append(offsets, 0)
+
+	errorCount := 0
+	for len(data) > 0 {
+		line := data
+		if idx := bytes.IndexByte(data, '\n'); idx >= 0 {
+			line, data = data[:idx], data[idx+1:]
+		} else {
+			data = nil
+		}
+		// 快速路径：RenderCache 写出的绝大多数行都是标准 "0.0.0.0 <lowercase-domain>"。
+		// checkDomainBytes 本身只接受 [a-z0-9-.]，自动拒绝大写、空白与注释符 '#'。
+		if len(line) > 8 &&
+			line[0] == '0' && line[1] == '.' && line[2] == '0' && line[3] == '.' &&
+			line[4] == '0' && line[5] == '.' && line[6] == '0' && line[7] == ' ' {
+			rest := line[8:]
+			if checkDomainBytes(rest) {
+				arena.Write(rest)
+				offsets = append(offsets, arena.Len())
+				continue
+			}
+		}
+
+		// 慢路径：处理含注释、额外空白、大写、非 0.0.0.0 IP 或多域名的手工修改缓存。
+		sline := trimASCIISpace(string(line))
+		if sline == "" || sline[0] == '#' {
+			continue
+		}
+		if sharp := strings.IndexByte(sline, '#'); sharp >= 0 {
+			sline = trimASCIISpace(sline[:sharp])
+			if sline == "" {
+				continue
+			}
+		}
+		address, position, ok := nextField(sline, 0)
+		if !ok {
+			continue
+		}
+		if address != "0.0.0.0" {
+			if _, err := netip.ParseAddr(address); err != nil {
+				errorCount++
+				continue
+			}
+		}
+		domainStart := position
+		firstField, afterFirst, ok := nextField(sline, domainStart)
+		if !ok {
+			errorCount++
+			continue
+		}
+		if _, _, hasMore := nextField(sline, afterFirst); !hasMore {
+			lower := strings.ToLower(firstField)
+			if checkDomain(lower) != nil {
+				errorCount++
+				continue
+			}
+			arena.WriteString(lower)
+			offsets = append(offsets, arena.Len())
+			continue
+		}
+		valid := true
+		for cursor := domainStart; ; {
+			field, next, ok := nextField(sline, cursor)
+			if !ok {
+				break
+			}
+			cursor = next
+			if checkDomain(strings.ToLower(field)) != nil {
+				valid = false
+				break
+			}
+		}
+		if !valid {
+			errorCount++
+			continue
+		}
+		for cursor := domainStart; ; {
+			field, next, ok := nextField(sline, cursor)
+			if !ok {
+				break
+			}
+			cursor = next
+			arena.WriteString(strings.ToLower(field))
+			offsets = append(offsets, arena.Len())
+		}
+	}
+
+	count := len(offsets) - 1
+	if count == 0 {
+		return ParseResult{ErrorCount: errorCount}
+	}
+	packed := arena.String()
+	domains := make([]string, count)
+	for i := 0; i < count; i++ {
+		domains[i] = packed[offsets[i]:offsets[i+1]]
+	}
+	return ParseResult{Domains: domains, ErrorCount: errorCount}
+}
+
+// checkDomainBytes 在零拷贝 []byte 上按与 checkDomain 完全一致的 RFC 1123 口径校验纯小写域名。
+func checkDomainBytes(domain []byte) bool {
+	if len(domain) == 0 || len(domain) > MaxDomainLength {
+		return false
+	}
+	labelLen := 0
+	hasNonNumeric := false
+	var lastByte byte
+	for i := 0; i < len(domain); i++ {
+		c := domain[i]
+		if c == '.' {
+			if labelLen == 0 || labelLen > maxLabelLength || lastByte == '-' {
+				return false
+			}
+			labelLen = 0
+			lastByte = 0
+			continue
+		}
+		if labelLen == 0 && c == '-' {
+			return false
+		}
+		switch {
+		case c >= 'a' && c <= 'z':
+			hasNonNumeric = true
+		case c == '-':
+			hasNonNumeric = true
+		case c >= '0' && c <= '9':
+		default:
+			return false
+		}
+		labelLen++
+		lastByte = c
+	}
+	return hasNonNumeric && labelLen > 0 && labelLen <= maxLabelLength && lastByte != '-'
+}
+
 func parseCanonicalCache(content string) ParseResult {
 	var domains []string
+	if len(content) > 0 {
+		domains = make([]string, 0, strings.Count(content, "\n")+1)
+	}
 	errorCount := 0
 	for len(content) > 0 {
 		line := content
@@ -46,6 +201,18 @@ func parseCanonicalCache(content string) ParseResult {
 		} else {
 			content = ""
 		}
+		// 快速路径：RenderCache 写出的绝大多数行都是标准 "0.0.0.0 <lowercase-domain>"，
+		// 无注释、无额外空白、单域名；跳过 netip.ParseAddr 与双趟扫描（#189）。
+		if strings.HasPrefix(line, "0.0.0.0 ") {
+			rest := line[len("0.0.0.0 "):]
+			if len(rest) > 0 && isSimpleCanonicalToken(rest) {
+				if checkDomain(rest) == nil {
+					domains = append(domains, rest)
+					continue
+				}
+			}
+		}
+
 		line = trimASCIISpace(line)
 		if line == "" || line[0] == '#' {
 			continue
@@ -63,18 +230,30 @@ func parseCanonicalCache(content string) ParseResult {
 			// line 非空时取不到字段是不可能的；真发生了就当空行处理。
 			continue
 		}
-		if _, err := netip.ParseAddr(address); err != nil {
-			errorCount++
-			continue
+		if address != "0.0.0.0" {
+			if _, err := netip.ParseAddr(address); err != nil {
+				errorCount++
+				continue
+			}
 		}
 		// 后面至少要有一个域名。
 		domainStart := position
-		if _, _, ok := nextField(line, domainStart); !ok {
+		firstField, afterFirst, ok := nextField(line, domainStart)
+		if !ok {
 			errorCount++
 			continue
 		}
-		// 先整行校验：任何一个域名非法，整行算一个错误、不产出域名
-		// （与 hosts 解析器一致）。
+		// 单域名行快速通道：不需要扫两遍字段。
+		if _, _, hasMore := nextField(line, afterFirst); !hasMore {
+			lower := strings.ToLower(firstField)
+			if checkDomain(lower) != nil {
+				errorCount++
+				continue
+			}
+			domains = append(domains, lower)
+			continue
+		}
+		// 多域名行：先整行校验，任何一个域名非法则整行算一个错误、不产出域名。
 		valid := true
 		for cursor := domainStart; ; {
 			field, next, ok := nextField(line, cursor)
@@ -102,6 +281,17 @@ func parseCanonicalCache(content string) ParseResult {
 		}
 	}
 	return ParseResult{Domains: domains, ErrorCount: errorCount}
+}
+
+// isSimpleCanonicalToken 判断 token 是否不含空白、注释符与大写字母，适合单趟快路径。
+func isSimpleCanonicalToken(token string) bool {
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if c <= ' ' || c == '#' || (c >= 'A' && c <= 'Z') {
+			return false
+		}
+	}
+	return true
 }
 
 // nextField 从 position 开始取下一个以 ASCII 空白分隔的字段，返回字段与

@@ -111,6 +111,9 @@ type AdBlockModel struct {
 	CustomBlocks        []string
 	CNAMECloaking       bool
 	PausedUntil         time.Time
+	lastService         *adblocksvc.Service
+	stateLoaded         bool
+	lastStateVersion    uint64
 	activityLoaded      bool
 	lastActivityVersion uint64
 }
@@ -143,6 +146,10 @@ func (m *AdBlockModel) Close() {
 }
 
 // Load 从服务读回快照。
+//
+// 稳态渲染帧（StateVersion 与 ActivityVersion 均未变化）只做无锁原子读
+// （View/Stats/CNAMECloaking/PausedUntil），跳过加锁深拷贝 State/Issues/
+// CustomBlocks/Activity（#189）。
 func (m *AdBlockModel) Load() {
 	if m.Service == nil {
 		m.State = adblock.State{}
@@ -153,26 +160,35 @@ func (m *AdBlockModel) Load() {
 		m.CustomBlocks = nil
 		m.CNAMECloaking = false
 		m.PausedUntil = time.Time{}
+		m.lastService = nil
+		m.stateLoaded = false
+		m.lastStateVersion = 0
 		m.activityLoaded = false
 		m.lastActivityVersion = 0
 		return
 	}
-	m.State = m.Service.State()
+	serviceChanged := m.lastService != m.Service
+	if stateVersion := m.Service.StateVersion(); !m.stateLoaded || serviceChanged || stateVersion != m.lastStateVersion {
+		m.State = m.Service.State()
+		m.Issues = m.Service.Issues()
+		m.CustomBlocks = m.Service.CustomBlocks()
+		m.lastStateVersion = stateVersion
+		m.stateLoaded = true
+	}
 	m.Rules = m.Service.View()
 	m.Stats = m.Service.Stats()
-	m.Issues = m.Service.Issues()
-	m.CustomBlocks = m.Service.CustomBlocks()
 	m.CNAMECloaking = m.Service.CNAMECloaking()
 	if until, paused := m.Service.PausedUntil(); paused {
 		m.PausedUntil = until
 	} else {
 		m.PausedUntil = time.Time{}
 	}
-	if version := m.Service.ActivityVersion(); !m.activityLoaded || version != m.lastActivityVersion {
+	if activityVersion := m.Service.ActivityVersion(); !m.activityLoaded || serviceChanged || activityVersion != m.lastActivityVersion {
 		m.Activity = m.Service.RecentActivity()
-		m.lastActivityVersion = version
+		m.lastActivityVersion = activityVersion
 		m.activityLoaded = true
 	}
+	m.lastService = m.Service
 	if !m.intervalInitialized {
 		m.IntervalInput = fmt.Sprintf("%d", m.State.RefreshIntervalHours)
 		m.intervalInitialized = true

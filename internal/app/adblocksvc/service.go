@@ -140,6 +140,12 @@ func WithOnEffectiveChange(fn func()) Option {
 	return func(s *Service) { s.onEffectiveChange = fn }
 }
 
+// WithAsyncStartup 让服务在广告屏蔽已开启的冷启动场景下，于后台异步编译缓存规则，
+// 不阻塞应用主窗口启动；调用方可在 DNS 服务启动前调用 WaitReady 确保无漏拦空窗（#189）。
+func WithAsyncStartup() Option {
+	return func(s *Service) { s.asyncStartup = true }
+}
+
 // Service 是广告屏蔽的服务。
 type Service struct {
 	store          *adblock.Store
@@ -153,6 +159,16 @@ type Service struct {
 	startupDelay   time.Duration
 	checkInterval  time.Duration
 	failureBackoff time.Duration
+	asyncStartup   bool
+
+	// stateVersion 在状态、问题列表、自定义屏蔽或 CNAME 开关变化时单调递增，
+	// 供 UI 跳过无变化时的每帧加锁深拷贝（#189）。
+	stateVersion atomic.Uint64
+	// rulesCompiled 标记来源缓存规则是否已经至少编译过一次（关闭态冷启动延后编译，#189）。
+	rulesCompiled atomic.Bool
+	// readyCh 在启用态异步冷启动编译完成后关闭；同步启动或关闭态启动时为 nil。
+	readyCh   chan struct{}
+	startupWg sync.WaitGroup
 
 	// mu 保护 state、customBlocks、cnameCloaking、三份 issues 与临时暂停状态。
 	mu              sync.Mutex
@@ -286,7 +302,39 @@ func New(dataDir string, options ...Option) (*Service, error) {
 	service.cnameCloaking = customCfg.CNAMECloaking
 	service.engine.SetCNAMECloaking(customCfg.CNAMECloaking)
 	service.loadIssues = append(loadIssues, issues...)
-	service.syncEngine()
+
+	// 仅加载轻量白名单与自定义屏蔽；是否读取大缓存取决于总开关与启动模式（#189）：
+	//  - 关闭态：跳过重读几十万条来源缓存，延迟到首次 SetEnabled(true) 时按需编译；
+	//  - 开启态 + asyncStartup：后台异步编译，不阻塞主窗口，DNS 启动前通过 WaitReady 同步；
+	//  - 开启态 + 同步模式（单测默认）：同步完成编译。
+	whitelist, whitelistIssues := adblock.CompileWhitelist(state)
+	service.whitelistIssues = whitelistIssues
+	service.engine.Apply(adblock.Rules{
+		CustomBlocks: customCfg.Domains,
+		Whitelist:    whitelist,
+	}, false)
+	service.stateVersion.Store(1)
+
+	if state.Enabled {
+		if service.asyncStartup {
+			ready := make(chan struct{})
+			service.readyCh = ready
+			service.startupWg.Add(1)
+			go func() {
+				defer service.startupWg.Done()
+				defer close(ready)
+				if service.closed.Load() {
+					return
+				}
+				service.syncEngine()
+			}()
+		} else {
+			service.syncEngine()
+		}
+	} else if len(state.Sources) == 0 {
+		// 没有任何远程来源时无需延迟编译。
+		service.rulesCompiled.Store(true)
+	}
 	return service, nil
 }
 
@@ -328,6 +376,30 @@ func (s *Service) syncEngine() {
 	rules.Whitelist = whitelist
 	s.runBeforeEngineApply()
 	s.engine.Apply(rules, enabled)
+	s.rulesCompiled.Store(true)
+	s.stateVersion.Add(1)
+}
+
+// WaitReady 等待启用态异步冷启动的首次规则编译完成（#189）。
+// 关闭态启动或同步启动时立即返回 nil；若 ctx 取消或超时则返回 ctx.Err()。
+func (s *Service) WaitReady(ctx context.Context) error {
+	if s == nil || s.readyCh == nil {
+		return nil
+	}
+	select {
+	case <-s.readyCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// StateVersion 无锁返回状态/问题列表的单调递增版本号，供 UI 按需同步快照（#189）。
+func (s *Service) StateVersion() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.stateVersion.Load()
 }
 
 // runBeforeEngineApply 跑测试钩子（生产里什么都不做）。
@@ -564,7 +636,12 @@ func (s *Service) SetEnabled(enabled bool) error {
 	}
 	s.mu.Unlock()
 
-	s.applyEnabled()
+	if enabled && !s.rulesCompiled.Load() {
+		// 关闭态冷启动跳过了来源缓存读取：首次开启时按需全量编译一次（#189）。
+		s.syncEngine()
+	} else {
+		s.applyEnabled()
+	}
 	wasEffective := wasEnabled && !wasPaused
 	if wasEffective != enabled {
 		s.notifyEffectiveChange()
@@ -802,6 +879,7 @@ func (s *Service) applyWhitelist() {
 	s.mu.Lock()
 	s.whitelistIssues = issues
 	s.mu.Unlock()
+	s.stateVersion.Add(1)
 }
 
 // AddWhitelistBatch 解析多行/逗号/空白分隔的域名并批量加入白名单（#187）。
@@ -878,6 +956,7 @@ func (s *Service) SetCNAMECloaking(enabled bool) error {
 	s.mu.Unlock()
 
 	s.engine.SetCNAMECloaking(enabled)
+	s.stateVersion.Add(1)
 	if effective {
 		s.notifyEffectiveChange()
 	}
@@ -941,6 +1020,7 @@ func (s *Service) AddCustomBlockBatch(raw string) (DomainBatchResult, error) {
 	s.mu.Unlock()
 
 	s.applyCustomBlocks()
+	s.stateVersion.Add(1)
 	if effectiveChanged {
 		s.notifyEffectiveChange()
 	}
@@ -993,6 +1073,7 @@ func (s *Service) RemoveCustomBlock(raw string) error {
 	s.mu.Unlock()
 
 	s.applyCustomBlocks()
+	s.stateVersion.Add(1)
 	if effectiveChanged {
 		s.notifyEffectiveChange()
 	}
@@ -1123,6 +1204,7 @@ func (s *Service) applyRefreshResultWithChange(sourceID string, startedWith adbl
 		next.Sources[index].LastFetchedAt = nil
 		if err := s.store.Save(next); err == nil {
 			s.state = next
+			s.stateVersion.Add(1)
 		}
 		return errors.New(message), nil, s.state.Enabled && current.Enabled
 	}
@@ -1150,6 +1232,7 @@ func (s *Service) applyRefreshResultWithChange(sourceID string, startedWith adbl
 		return nil, err, cacheUpdated && activeTarget
 	}
 	s.state = next
+	s.stateVersion.Add(1)
 	return nil, nil, cacheUpdated && activeTarget
 }
 
@@ -1393,6 +1476,7 @@ func (s *Service) Close() {
 		cancel()
 	}
 	s.autoWg.Wait()
+	s.startupWg.Wait()
 }
 
 func (s *Service) autoRefreshLoop(ctx context.Context) {
@@ -1459,6 +1543,7 @@ func (s *Service) commitState(mutate func(*adblock.State) error) error {
 		return fmt.Errorf("save the ad block state: %w", err)
 	}
 	s.state = next
+	s.stateVersion.Add(1)
 	return nil
 }
 

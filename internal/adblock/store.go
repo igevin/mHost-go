@@ -2,9 +2,11 @@ package adblock
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -439,18 +441,27 @@ func (s *Store) HasCache(sourceID string) bool {
 
 // ReadCache 读一个来源的缓存内容。从没抓过（文件不存在）时 ok 为 false。
 func (s *Store) ReadCache(sourceID string) (string, bool, error) {
+	data, ok, err := s.readCacheBytes(sourceID)
+	if err != nil || !ok {
+		return "", ok, err
+	}
+	return string(data), true, nil
+}
+
+// readCacheBytes 以原始字节读出来源缓存，避免无谓的 string(data) 整文件拷贝（#189）。
+func (s *Store) readCacheBytes(sourceID string) ([]byte, bool, error) {
 	path, err := s.CachePath(sourceID)
 	if err != nil {
-		return "", false, err
+		return nil, false, err
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return "", false, nil
+			return nil, false, nil
 		}
-		return "", false, fmt.Errorf("read cache %s: %w", filepath.Base(path), err)
+		return nil, false, fmt.Errorf("read cache %s: %w", filepath.Base(path), err)
 	}
-	return string(data), true, nil
+	return data, true, nil
 }
 
 // WriteCache 原子地写一个来源的缓存内容，并读回验证。
@@ -496,6 +507,7 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	// 扫描会把它当成来源的缓存。
 	cleanup := func() { _ = os.Remove(temporaryPath) }
 
+	expectedSum := sha256.Sum256(data)
 	if _, err := temporary.Write(data); err != nil {
 		_ = temporary.Close()
 		cleanup()
@@ -520,11 +532,20 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return fmt.Errorf("replace %s: %w", filepath.Base(path), err)
 	}
 
-	written, err := os.ReadFile(path)
+	// 流式 SHA-256 读回验证（32KB 缓冲）：保留写后校验安全不变量，同时消除
+	// 大缓存写盘时 os.ReadFile 带来的双倍堆内存峰值（#189）。
+	file, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("read %s back: %w", filepath.Base(path), err)
 	}
-	if !bytes.Equal(written, data) {
+	defer func() { _ = file.Close() }()
+	hasher := sha256.New()
+	buffer := make([]byte, 32*1024)
+	writtenBytes, err := io.CopyBuffer(hasher, file, buffer)
+	if err != nil {
+		return fmt.Errorf("read %s back: %w", filepath.Base(path), err)
+	}
+	if writtenBytes != int64(len(data)) || !bytes.Equal(hasher.Sum(nil), expectedSum[:]) {
 		return fmt.Errorf("read %s back: content differs from what was written", filepath.Base(path))
 	}
 	return nil
