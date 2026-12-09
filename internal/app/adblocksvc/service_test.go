@@ -1286,11 +1286,11 @@ func blockingCompiler(blockOnCall int) (compile func(*adblock.Store, adblock.Sta
 // 必须还是开的。旧实现会把编译开始时那份旧快照（关）换进去，磁盘显示已
 // 开启、引擎却是关的。
 func TestTogglingSurvivesACompileInFlight(t *testing.T) {
-	compile, compiling, release := blockingCompiler(4)
+	compile, compiling, release := blockingCompiler(3)
 	t.Cleanup(release)
 	service, sourceID := newServiceWithRules(t, 2, withCompiler(compile))
 
-	// 第 4 次编译 = 这次全量同步（构造 1 次 + 加来源 1 次 + 刷新 1 次）。
+	// 第 3 次编译 = 这次全量同步（加来源 1 次 + 刷新 1 次；关闭态空构造不再多余编译，#189）。
 	// 用「来源保持启用」触发全量同步：规则不会因此消失。
 	full := make(chan error, 1)
 	go func() { full <- service.SetSourceEnabled(sourceID, true) }()
@@ -1325,7 +1325,7 @@ func TestTogglingSurvivesACompileInFlight(t *testing.T) {
 // TestWhitelistChangeSurvivesACompileInFlight 编译期间加的白名单同样不能被
 // 编译结束时的旧白名单盖掉。
 func TestWhitelistChangeSurvivesACompileInFlight(t *testing.T) {
-	compile, compiling, release := blockingCompiler(4)
+	compile, compiling, release := blockingCompiler(3)
 	t.Cleanup(release)
 	service, sourceID := newServiceWithRules(t, 2, withCompiler(compile))
 	if err := service.SetEnabled(true); err != nil {
@@ -2309,5 +2309,167 @@ func TestServiceCNAMECloakingTogglePersistsAndNotifiesOnEffectiveChange(t *testi
 	defer restarted.Close()
 	if restarted.CNAMECloaking() || restarted.Engine().CNAMECloaking() {
 		t.Fatal("restarted service must preserve CNAMECloaking=false")
+	}
+}
+
+// —— 懒加载、异步冷启动与状态版本号（#189）——
+
+func TestDisabledStartupSkipsCacheCompileUntilFirstEnable(t *testing.T) {
+	dir := t.TempDir()
+	store := adblock.NewStore(dir)
+	sourceID := "11111111-1111-4111-8111-111111111111"
+	if err := store.WriteCache(sourceID, []byte("0.0.0.0 ads.example.com")); err != nil {
+		t.Fatalf("seed cache: %v", err)
+	}
+	seed := adblock.Default()
+	seed.Enabled = false
+	seed.Sources = []adblock.Source{{
+		ID:       sourceID,
+		Name:     "big",
+		URL:      "https://example.com/hosts",
+		Enabled:  true,
+		Response: adblock.ResponseZeroAddress,
+		Format:   adblock.FormatHosts,
+	}}
+	if err := store.Save(seed); err != nil {
+		t.Fatalf("save seed: %v", err)
+	}
+
+	var compiles atomic.Int32
+	service, err := New(dir, withCompiler(func(st *adblock.Store, state adblock.State) (adblock.Rules, []adblock.Issue) {
+		compiles.Add(1)
+		return adblock.CompileRules(st, state)
+	}))
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	defer service.Close()
+
+	// 关闭态冷启动不应读取缓存或编译规则。
+	if got := compiles.Load(); got != 0 {
+		t.Fatalf("compiles on disabled startup = %d, want 0", got)
+	}
+	if err := service.WaitReady(context.Background()); err != nil {
+		t.Fatalf("WaitReady on disabled startup: %v", err)
+	}
+
+	// 首次开启时按需编译一次并立即生效。
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	if got := compiles.Load(); got != 1 {
+		t.Fatalf("compiles after first enable = %d, want 1", got)
+	}
+	if got := service.Engine().Check("ads.example.com"); got != adblock.ActionZeroAddress {
+		t.Fatalf("Check after first enable = %v, want zero_address", got)
+	}
+
+	// 后续开关切换走增量路径，不再重读缓存。
+	if err := service.SetEnabled(false); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("re-enable: %v", err)
+	}
+	if got := compiles.Load(); got != 1 {
+		t.Fatalf("compiles after subsequent toggles = %d, want 1", got)
+	}
+}
+
+func TestEnabledAsyncStartupDoesNotBlockNewAndWaitReadySynchronizes(t *testing.T) {
+	dir := t.TempDir()
+	store := adblock.NewStore(dir)
+	sourceID := "22222222-2222-4222-8222-222222222222"
+	if err := store.WriteCache(sourceID, []byte("0.0.0.0 tracker.example.com")); err != nil {
+		t.Fatalf("seed cache: %v", err)
+	}
+	seed := adblock.Default()
+	seed.Enabled = true
+	seed.Sources = []adblock.Source{{
+		ID:       sourceID,
+		Name:     "big",
+		URL:      "https://example.com/hosts",
+		Enabled:  true,
+		Response: adblock.ResponseZeroAddress,
+		Format:   adblock.FormatHosts,
+	}}
+	if err := store.Save(seed); err != nil {
+		t.Fatalf("save seed: %v", err)
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	service, err := New(dir, WithAsyncStartup(), withCompiler(func(st *adblock.Store, state adblock.State) (adblock.Rules, []adblock.Issue) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-release
+		return adblock.CompileRules(st, state)
+	}))
+	if err != nil {
+		t.Fatalf("new async: %v", err)
+	}
+	defer service.Close()
+
+	// New 必须在后台编译完成之前立刻返回（不阻塞主窗口启动）。
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("async startup compile did not start")
+	}
+
+	// 未完成前 WaitReady 带超时的 ctx 应返回 DeadlineExceeded。
+	shortCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := service.WaitReady(shortCtx); err == nil {
+		t.Fatal("WaitReady returned nil before async compile finished")
+	}
+
+	// 放行后 WaitReady 立即返回且引擎已就绪（无 DNS 漏拦空窗）。
+	releaseOnce.Do(func() { close(release) })
+	if err := service.WaitReady(context.Background()); err != nil {
+		t.Fatalf("WaitReady after release: %v", err)
+	}
+	if got := service.Engine().Check("tracker.example.com"); got != adblock.ActionZeroAddress {
+		t.Fatalf("Check after WaitReady = %v, want zero_address", got)
+	}
+}
+
+func TestServiceStateVersionAdvancesOnlyOnMutations(t *testing.T) {
+	service := newService(t)
+	v0 := service.StateVersion()
+	_ = service.State()
+	_ = service.Issues()
+	_ = service.View()
+	_ = service.Stats()
+	if service.StateVersion() != v0 {
+		t.Fatalf("read operations must not advance StateVersion: %d -> %d", v0, service.StateVersion())
+	}
+
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	v1 := service.StateVersion()
+	if v1 <= v0 {
+		t.Fatalf("SetEnabled did not advance StateVersion: %d -> %d", v0, v1)
+	}
+	if err := service.AddWhitelist("safe.example.com"); err != nil {
+		t.Fatalf("add whitelist: %v", err)
+	}
+	v2 := service.StateVersion()
+	if v2 <= v1 {
+		t.Fatalf("AddWhitelist did not advance StateVersion: %d -> %d", v1, v2)
+	}
+	if _, err := service.AddCustomBlockBatch("bad.example.com"); err != nil {
+		t.Fatalf("add custom block: %v", err)
+	}
+	v3 := service.StateVersion()
+	if v3 <= v2 {
+		t.Fatalf("AddCustomBlockBatch did not advance StateVersion: %d -> %d", v2, v3)
 	}
 }

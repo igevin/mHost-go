@@ -79,7 +79,7 @@ func CompileBlockRules(store *Store, state State) (Rules, []Issue) {
 			// 同一个来源显示两条一样的警告。
 			continue
 		}
-		cache, ok, err := store.ReadCache(source.ID)
+		cacheBytes, ok, err := store.readCacheBytes(source.ID)
 		if err != nil {
 			issues = append(issues, Issue{
 				Code:     "cache_unreadable",
@@ -98,10 +98,9 @@ func CompileBlockRules(store *Store, state State) (Rules, []Issue) {
 			})
 			continue
 		}
-		// 缓存永远是规范化的 hosts 文本，与来源声明的格式无关；用专用的
-		// 读取器（语义与 hosts 解析器一致，但不为每行建 Rule 结构 —— 见
-		// cache_reader.go 的实测数据）。
-		parsed := parseCanonicalCache(cache)
+		// 缓存永远是规范化的 hosts 文本，与来源声明的格式无关；直接从原始字节
+		// 紧凑拷贝纯域名进 arena，彻底释放 "0.0.0.0 " 前缀与换行符内存（#189）。
+		parsed := parseCanonicalCacheBytes(cacheBytes)
 		if parsed.ErrorCount > 0 {
 			issues = append(issues, Issue{
 				Code:     "cache_parse_errors",

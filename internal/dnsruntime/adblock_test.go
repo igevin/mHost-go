@@ -514,3 +514,41 @@ func TestRuntimeStopCancelsPendingSystemCacheFlush(t *testing.T) {
 		t.Fatalf("flushes after Stop = %d, want 0", got)
 	}
 }
+
+func TestRuntimeStartWaitsForAdBlockReadyBeforeServing(t *testing.T) {
+	engine := adblock.NewEngine()
+	waitCalled := make(chan struct{}, 1)
+
+	runtime, err := New(Options{
+		Store:          dnslifecycle.NewFileStore(t.TempDir()),
+		SystemDNS:      &stubSystemDNS{},
+		Launcher:       &stubLauncher{},
+		UpstreamSource: &stubUpstreamSource{servers: []string{"1.1.1.1"}},
+		LocalAddresses: func() ([]netip.Addr, error) { return nil, nil },
+		Rules:          dnsrule.NewRuleSet("v1", nil),
+		ServerListen:   "127.0.0.1:0",
+		AdBlock:        engine,
+		WaitAdBlockReady: func(ctx context.Context) error {
+			// 模拟异步冷启动编译在 DNS 启动前落地规则。
+			engine.Apply(adblock.Rules{ZeroAddress: []string{"ads.example.com"}}, true)
+			waitCalled <- struct{}{}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Stop(context.Background()) })
+
+	select {
+	case <-waitCalled:
+	default:
+		t.Fatal("WaitAdBlockReady was not invoked before starting DNS server")
+	}
+	if got := queryA(t, runtime.ServerAddr(), "ads.example.com"); len(got) != 1 || got[0] != netip.MustParseAddr("0.0.0.0") {
+		t.Fatalf("addresses = %v, want 0.0.0.0 immediately after Start (no leak window)", got)
+	}
+}

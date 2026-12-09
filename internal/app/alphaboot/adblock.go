@@ -15,7 +15,7 @@ import (
 // 应用照常启动，界面上说明「广告屏蔽不可用」以及原因。绝不拿默认状态去
 // 覆盖用户的配置。
 func adBlock(dataDir string) (*adblocksvc.Service, []app.StorageIssue) {
-	service, err := adblocksvc.New(dataDir)
+	service, err := adblocksvc.New(dataDir, adblocksvc.WithAsyncStartup())
 	if err != nil {
 		return nil, []app.StorageIssue{{
 			Code: "adblock_unavailable", Severity: app.SeverityWarning,

@@ -185,13 +185,15 @@ func Prepare(ctx context.Context, opts Options) (*Result, error) {
 	issues = append(issues, adBlockIssues...)
 
 	var adBlockEngine *adblock.Engine
+	var waitAdBlockReady func(context.Context) error
 	if adBlockService != nil {
 		adBlockEngine = adBlockService.Engine()
+		waitAdBlockReady = adBlockService.WaitReady
 		// 后台自动刷新跟着应用的生命周期走；Close 由界面在退出时调。
 		adBlockService.StartAutoRefresh(ctx)
 	}
 
-	runtime, rules, ruleIssues, runtimeErr := dnsRuntime(dataDir, adBlockEngine)
+	runtime, rules, ruleIssues, runtimeErr := dnsRuntime(dataDir, adBlockEngine, waitAdBlockReady)
 	issues = append(issues, ruleIssues...)
 	if runtimeErr != nil {
 		// DNS 模式起不来不该挡住应用启动：记一条 issue，DNS 页只保留

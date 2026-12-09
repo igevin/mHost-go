@@ -2,6 +2,7 @@ package adblock
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -47,10 +48,54 @@ func benchSync(b *testing.B, n int) {
 	for index := 0; index < b.N; index++ {
 		engine.Sync(store, state)
 	}
+	b.StopTimer()
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	runtime.KeepAlive(engine)
+	b.ReportMetric(float64(ms.HeapAlloc)/(1024*1024), "heap-alloc-MB")
 }
 
 func BenchmarkSync100k(b *testing.B) { benchSync(b, 100_000) }
 func BenchmarkSync500k(b *testing.B) { benchSync(b, 500_000) }
+
+// BenchmarkSync500kWithRedundantSubdomains 模拟真实 hosts 列表中同时包含父域与
+// 大量穷举子域的场景，度量冗余子域剪枝与紧凑 arena 的耗时与常驻堆内存（#189）。
+func BenchmarkSync500kWithRedundantSubdomains(b *testing.B) {
+	var builder strings.Builder
+	// 500 个父域 + 每个父域下 1000 个冗余子域 = 500,500 行原始缓存。
+	for parent := 0; parent < 500; parent++ {
+		fmt.Fprintf(&builder, "0.0.0.0 tracker%d.example.com\n", parent)
+		for sub := 0; sub < 1000; sub++ {
+			fmt.Fprintf(&builder, "0.0.0.0 ad%d.tracker%d.example.com\n", sub, parent)
+		}
+	}
+	store := NewStore(b.TempDir())
+	id := "11111111-1111-4111-8111-111111111111"
+	if err := store.WriteCache(id, []byte(builder.String())); err != nil {
+		b.Fatalf("write cache: %v", err)
+	}
+	state := Default()
+	state.Enabled = true
+	state.Sources = append(state.Sources, Source{
+		ID:       id,
+		Name:     "redundant",
+		Enabled:  true,
+		Response: ResponseZeroAddress,
+	})
+	engine := NewEngine()
+	b.ResetTimer()
+	for index := 0; index < b.N; index++ {
+		engine.Sync(store, state)
+	}
+	b.StopTimer()
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	runtime.KeepAlive(engine)
+	b.ReportMetric(float64(ms.HeapAlloc)/(1024*1024), "heap-alloc-MB")
+	b.ReportMetric(float64(engine.View().ZeroAddress), "live-rules")
+}
 
 // benchRuleDomains 造 n 条规则域名。
 func benchRuleDomains(n int) []string {

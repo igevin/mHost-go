@@ -981,3 +981,22 @@ func TestStoreCustomConfigPersistsCNAMECloakingWithoutTouchingAdBlockJSON(t *tes
 		t.Fatalf("loaded = %+v, want CNAMECloaking=false and [ads.example.com]", loaded)
 	}
 }
+
+func TestWriteFileAtomicLargePayloadStreamingReadback(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+
+	// 构造超过 128KB 的缓存内容，跨越多个 32KB 流式校验块。
+	var b strings.Builder
+	for i := 0; i < 6000; i++ {
+		b.WriteString("0.0.0.0 ad-entry.subdomain.example.com\n")
+	}
+	payload := []byte(b.String())
+	if err := store.WriteCache(testSourceID, payload); err != nil {
+		t.Fatalf("WriteCache large payload: %v", err)
+	}
+	got, ok, err := store.ReadCache(testSourceID)
+	if err != nil || !ok || got != b.String() {
+		t.Fatalf("ReadCache mismatch: ok=%v err=%v len=%d want=%d", ok, err, len(got), len(payload))
+	}
+}

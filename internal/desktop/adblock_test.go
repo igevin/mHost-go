@@ -1753,3 +1753,39 @@ func TestAdBlockModelCNAMECloakingToggleAndActivitySummary(t *testing.T) {
 		t.Fatalf("View missing Block CNAME cloaking toggle: %q", tester.Texts())
 	}
 }
+
+// —— 稳态渲染帧零深拷贝（#189）——
+
+func TestAdBlockModelLoadSkipsRedundantStateCopies(t *testing.T) {
+	model, service := newAdBlockModel(t, true)
+	if _, err := service.AddSource(adblocksvc.SourceInput{
+		Name:     "EasyList",
+		URL:      "https://example.com/list.txt",
+		Response: adblock.ResponseZeroAddress,
+		Format:   adblock.FormatHosts,
+	}); err != nil {
+		t.Fatalf("add source: %v", err)
+	}
+	if err := service.AddWhitelist("safe.example.com"); err != nil {
+		t.Fatalf("add whitelist: %v", err)
+	}
+	// 首次加载预热快照与版本号。
+	model.Load()
+
+	// 稳态重复调用 Load() 不应再触发 State()/Issues()/CustomBlocks() 拷贝（0 次堆分配）。
+	allocs := testing.AllocsPerRun(50, func() {
+		model.Load()
+	})
+	if allocs != 0 {
+		t.Fatalf("steady-state Load() allocs/run = %.1f, want 0 (must skip redundant State/Issues deep copies)", allocs)
+	}
+
+	// 状态变化后版本号递增，下一次 Load() 必须立即同步新状态。
+	if err := service.AddWhitelist("second.example.com"); err != nil {
+		t.Fatalf("add second whitelist: %v", err)
+	}
+	model.Load()
+	if len(model.State.Whitelist) != 2 {
+		t.Fatalf("whitelist after state change = %v, want 2 entries synced", model.State.Whitelist)
+	}
+}

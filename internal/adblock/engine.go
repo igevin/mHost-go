@@ -85,6 +85,8 @@ type View struct {
 	ZeroAddress int
 	NXDomain    int
 	Whitelist   int
+	// Pruned 是构建当前快照时被剪枝掉的冗余子域及被 NXDOMAIN 覆盖的条数（#189）。
+	Pruned int
 }
 
 // Stats 是四个计数器（与源项目一致）：每次裁决只推进其中一个。
@@ -101,21 +103,137 @@ type Stats struct {
 	Misses uint64
 }
 
-// ruleSet 是一个规范化、去重后的域名集合。
+// ruleSet 是一个规范化、去重、剪枝并紧凑存储的域名集合（#189）。
 type ruleSet struct {
 	domains map[string]struct{}
+	pruned  int
 }
 
 func newRuleSet(domains []string) *ruleSet {
-	set := &ruleSet{domains: make(map[string]struct{}, len(domains))}
+	return newPrunedRuleSet(domains, nil)
+}
+
+// newPrunedRuleSet 构建规则集：
+//  1. 规范化并去重；
+//  2. 若指定 shadowedBy（如 nxdomain 覆盖 zeroAddr），先剪掉被其精确或父域覆盖的条目；
+//  3. 按标签边界剪掉集合内部已被父域覆盖的冗余子域；
+//  4. 将最终存活的纯域名紧密写入单块连续字符串 arena，彻底释放原始缓存的大字符串底层内存（#189）。
+func newPrunedRuleSet(domains []string, shadowedBy *ruleSet) *ruleSet {
+	if len(domains) == 0 {
+		return &ruleSet{domains: make(map[string]struct{})}
+	}
+	return compactAndPrune(domains, shadowedBy)
+}
+
+func compactAndPrune(domains []string, shadowedBy *ruleSet) *ruleSet {
+	raw := make(map[string]struct{}, len(domains))
+	// dotMask 的第 k 位表示集合中存在含 k 个 '.' 的域名（k >= 63 归入 63），
+	// 剪枝阶段可 O(1) 跳过不可能存在更短父域的条目（#189）。
+	var dotMask uint64
 	for _, domain := range domains {
-		canonical, ok := canonicalRuleDomain(domain)
+		canonical, dots, ok := canonicalRuleDomainWithDots(domain)
 		if !ok {
 			continue
 		}
-		set.domains[canonical] = struct{}{}
+		raw[canonical] = struct{}{}
+		if dots > 63 {
+			dots = 63
+		}
+		dotMask |= uint64(1) << dots
 	}
-	return set
+	if len(raw) == 0 {
+		return &ruleSet{domains: raw}
+	}
+
+	pruned := 0
+	hasShadow := shadowedBy != nil && shadowedBy.len() > 0
+	// 若集合里只有一种点号深度（例如全都是 3 个点）且无 shadowedBy，不可能存在父子覆盖。
+	canHaveInternalParent := dotMask&(dotMask-1) != 0 || dotMask&(uint64(1)<<63) != 0
+	if hasShadow || canHaveInternalParent {
+		for domain := range raw {
+			if hasShadow && shadowedBy.matches(domain) {
+				delete(raw, domain)
+				pruned++
+				continue
+			}
+			if canHaveInternalParent && hasStrictAncestorMasked(raw, domain, dotMask) {
+				delete(raw, domain)
+				pruned++
+			}
+		}
+	}
+	if len(raw) == 0 {
+		return &ruleSet{domains: raw, pruned: pruned}
+	}
+
+	// 若有条目被剪枝，或输入存在显著重复（如去重掉 >10%），将存活域名重新紧密写入
+	// 连续 arena 并重建紧凑 map，释放被剪掉/去重掉的字符串与多余哈希桶；
+	// 否则直接复用 raw（parseCanonicalCacheBytes 已将其紧密写入纯域名 arena）。
+	dropped := len(domains) - len(raw)
+	if pruned == 0 && dropped*10 < len(domains) {
+		return &ruleSet{domains: raw, pruned: 0}
+	}
+
+	totalBytes := 0
+	for domain := range raw {
+		totalBytes += len(domain)
+	}
+	var arena strings.Builder
+	arena.Grow(totalBytes)
+	offsets := make([]int, 0, len(raw)+1)
+	offsets = append(offsets, 0)
+	for domain := range raw {
+		arena.WriteString(domain)
+		offsets = append(offsets, arena.Len())
+	}
+	packed := arena.String()
+	compact := make(map[string]struct{}, len(raw))
+	for i := 0; i < len(offsets)-1; i++ {
+		compact[packed[offsets[i]:offsets[i+1]]] = struct{}{}
+	}
+	return &ruleSet{domains: compact, pruned: pruned}
+}
+
+func countDots(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '.' {
+			n++
+		}
+	}
+	return n
+}
+
+// hasStrictAncestorMasked 判断 domain 的任意严格父域是否在集合中；利用 dotMask 跳过
+// 集合中根本不存在的层级，避免无谓哈希查找。
+func hasStrictAncestorMasked(set map[string]struct{}, domain string, dotMask uint64) bool {
+	if len(set) == 0 {
+		return false
+	}
+	dots := countDots(domain)
+	if dots == 0 {
+		return false
+	}
+	if dots <= 63 && dotMask&((uint64(1)<<dots)-1) == 0 {
+		return false
+	}
+	for {
+		dot := strings.IndexByte(domain, '.')
+		if dot < 0 {
+			return false
+		}
+		domain = domain[dot+1:]
+		dots--
+		if domain == "" {
+			return false
+		}
+		if dots < 63 && dotMask&(uint64(1)<<dots) == 0 {
+			continue
+		}
+		if _, ok := set[domain]; ok {
+			return true
+		}
+	}
 }
 
 func (s *ruleSet) len() int {
@@ -219,15 +337,16 @@ func (e *Engine) CNAMECloaking() bool {
 // 这是唯一的发布点：规则与开关在同一次指针交换里生效。调用方不需要、也不
 // 应该分两步换（先换规则再换开关会留下一个「开着但规则是旧的」窗口）。
 func (e *Engine) Apply(rules Rules, enabled bool) {
-	zeroAddr := newRuleSet(rules.ZeroAddress)
-	nxdomain := newRuleSet(rules.NXDomain)
-	customBlock := newRuleSet(rules.CustomBlocks)
+	nxdomain := newPrunedRuleSet(rules.NXDomain, nil)
+	zeroAddr := newPrunedRuleSet(rules.ZeroAddress, nxdomain)
+	customBlock := newPrunedRuleSet(rules.CustomBlocks, nil)
+	whitelist := newPrunedRuleSet(rules.Whitelist, nil)
 	next := &snapshot{
 		enabled:     enabled,
 		zeroAddr:    zeroAddr,
 		nxdomain:    nxdomain,
 		customBlock: customBlock,
-		whitelist:   newRuleSet(rules.Whitelist),
+		whitelist:   whitelist,
 		blockRules:  zeroAddr.len() + nxdomain.len() + customBlock.len(),
 	}
 	e.current.Store(next)
@@ -563,6 +682,7 @@ func (e *Engine) View() View {
 		ZeroAddress: snap.zeroAddr.len() + snap.customBlock.len(),
 		NXDomain:    snap.nxdomain.len(),
 		Whitelist:   snap.whitelist.len(),
+		Pruned:      snap.zeroAddr.pruned + snap.nxdomain.pruned + snap.customBlock.pruned + snap.whitelist.pruned,
 	}
 }
 
@@ -594,6 +714,60 @@ func (e *Engine) Stats() Stats {
 // （状态文件可以被手工改，缓存文件也可以被手工改）。
 //
 // 全程不分配内存（输入已经规范时），所以几十万条规则重建也很快。
+// canonicalRuleDomainWithDots 单趟校验已经规范化的小写域名并同时统计 '.' 数量；
+// 若存在空白、大写或尾点则回退到 canonicalRuleDomain 完整规范化路径（#189）。
+func canonicalRuleDomainWithDots(domain string) (string, int, bool) {
+	if len(domain) == 0 || len(domain) > MaxDomainLength || domain[len(domain)-1] == '.' {
+		canonical, ok := canonicalRuleDomain(domain)
+		if !ok {
+			return "", 0, false
+		}
+		return canonical, countDots(canonical), true
+	}
+	labelLen := 0
+	dots := 0
+	hasNonNumeric := false
+	var lastByte byte
+	for i := 0; i < len(domain); i++ {
+		c := domain[i]
+		if c == '.' {
+			if labelLen == 0 || labelLen > maxLabelLength || lastByte == '-' {
+				canonical, ok := canonicalRuleDomain(domain)
+				if !ok {
+					return "", 0, false
+				}
+				return canonical, countDots(canonical), true
+			}
+			dots++
+			labelLen = 0
+			lastByte = 0
+			continue
+		}
+		if labelLen == 0 && c == '-' {
+			return "", 0, false
+		}
+		switch {
+		case c >= 'a' && c <= 'z':
+			hasNonNumeric = true
+		case c == '-':
+			hasNonNumeric = true
+		case c >= '0' && c <= '9':
+		default:
+			canonical, ok := canonicalRuleDomain(domain)
+			if !ok {
+				return "", 0, false
+			}
+			return canonical, countDots(canonical), true
+		}
+		labelLen++
+		lastByte = c
+	}
+	if !hasNonNumeric || labelLen == 0 || labelLen > maxLabelLength || lastByte == '-' {
+		return "", 0, false
+	}
+	return domain, dots, true
+}
+
 func canonicalRuleDomain(domain string) (string, bool) {
 	name := strings.ToLower(strings.TrimSpace(domain))
 	name = strings.TrimSuffix(name, ".")

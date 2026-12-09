@@ -83,6 +83,9 @@ type Options struct {
 	// 是原子快照，所以这一层只需要把同一个实例交给本地 DNS server，运行
 	// 中不需要再通知它。
 	AdBlock *adblock.Engine
+	// WaitAdBlockReady 在本地 DNS server 启动前等待广告屏蔽异步冷启动编译完成，
+	// 避免刚接管系统 DNS 时出现广告规则尚未就绪的漏拦空窗（#189）。可为空。
+	WaitAdBlockReady func(ctx context.Context) error
 	// UpstreamProber 探测上游是否还可达，可为空（不做可达性判断）。
 	//
 	// 上游地址「还在」不等于「还通」：VPN / TUN 上下线之后，上一次读到的
@@ -246,6 +249,11 @@ func (r *Runtime) StartForce(ctx context.Context) error {
 }
 
 func (r *Runtime) start(ctx context.Context, force bool) error {
+	if r.options.WaitAdBlockReady != nil {
+		if err := r.options.WaitAdBlockReady(ctx); err != nil {
+			return fmt.Errorf("wait for ad block rules: %w", err)
+		}
+	}
 	// 用最新的规则集启动：DNS 模式没开的时候用户也可能改过 Profile，
 	// 那次重载不能被丢掉。
 	r.mu.Lock()
