@@ -799,3 +799,66 @@ func TestEngineActivityRingConcurrentAccess(t *testing.T) {
 		t.Fatalf("len(RecentActivity) = %d, exceeds capacity 32", got)
 	}
 }
+
+func TestEngineWhitelistFloodDoesNotEvictBlockedActivity(t *testing.T) {
+	engine := NewEngineWithActivityCapacity(10)
+	v0 := engine.ActivityVersion()
+
+	// 先记录 4 条拦截事件。
+	for i := 0; i < 4; i++ {
+		engine.RecordActivity(ActivityEvent{
+			Domain:      "ad" + string(rune('1'+i)) + ".example.com",
+			QueryType:   "A",
+			Action:      ActionZeroAddress,
+			Reason:      ReasonZeroAddress,
+			MatchedRule: "example.com",
+		})
+	}
+	vAfterBlocks := engine.ActivityVersion()
+	if vAfterBlocks <= v0 {
+		t.Fatalf("ActivityVersion did not advance: %d -> %d", v0, vAfterBlocks)
+	}
+
+	// 再灌入 50 条白名单放行事件：白名单最多占 capacity/5 (=2) 槽位，
+	// 4 条拦截记录必须全部保留，且总条数不超过容量 10。
+	for i := 0; i < 50; i++ {
+		engine.RecordActivity(ActivityEvent{
+			Domain:      "safe.example.org",
+			QueryType:   "A",
+			Action:      ActionNone,
+			Reason:      ReasonWhitelist,
+			MatchedRule: "example.org",
+		})
+	}
+
+	events := engine.RecentActivity()
+	if len(events) > 10 {
+		t.Fatalf("len(events) = %d, exceeds capacity 10", len(events))
+	}
+	blockedCount := 0
+	allowedCount := 0
+	for _, ev := range events {
+		if ev.Reason == ReasonWhitelist {
+			allowedCount++
+		} else {
+			blockedCount++
+		}
+	}
+	if blockedCount != 4 {
+		t.Fatalf("blockedCount = %d, want all 4 blocked events preserved (events=%+v)", blockedCount, events)
+	}
+	if allowedCount != 2 {
+		t.Fatalf("allowedCount = %d, want capped at 2 (10/5)", allowedCount)
+	}
+
+	// 读快照不改变版本号；Clear 会推进版本号。
+	vBeforeRead := engine.ActivityVersion()
+	_ = engine.RecentActivity()
+	if engine.ActivityVersion() != vBeforeRead {
+		t.Fatal("RecentActivity must not change ActivityVersion")
+	}
+	engine.ClearActivity()
+	if engine.ActivityVersion() <= vBeforeRead {
+		t.Fatal("ClearActivity must advance ActivityVersion")
+	}
+}

@@ -93,11 +93,13 @@ type AdBlockModel struct {
 	refreshCancel context.CancelFunc
 
 	// State / Rules / Stats / Issues / Activity 是最近一次从服务读回来的快照。
-	State    adblock.State
-	Rules    adblock.View
-	Stats    adblock.Stats
-	Issues   []adblock.Issue
-	Activity []adblock.ActivityEvent
+	State               adblock.State
+	Rules               adblock.View
+	Stats               adblock.Stats
+	Issues              []adblock.Issue
+	Activity            []adblock.ActivityEvent
+	activityLoaded      bool
+	lastActivityVersion uint64
 }
 
 // NewAdBlockModel 构造页面。
@@ -135,13 +137,19 @@ func (m *AdBlockModel) Load() {
 		m.Stats = adblock.Stats{}
 		m.Issues = nil
 		m.Activity = nil
+		m.activityLoaded = false
+		m.lastActivityVersion = 0
 		return
 	}
 	m.State = m.Service.State()
 	m.Rules = m.Service.View()
 	m.Stats = m.Service.Stats()
 	m.Issues = m.Service.Issues()
-	m.Activity = m.Service.RecentActivity()
+	if version := m.Service.ActivityVersion(); !m.activityLoaded || version != m.lastActivityVersion {
+		m.Activity = m.Service.RecentActivity()
+		m.lastActivityVersion = version
+		m.activityLoaded = true
+	}
 	if !m.intervalInitialized {
 		m.IntervalInput = fmt.Sprintf("%d", m.State.RefreshIntervalHours)
 		m.intervalInitialized = true
@@ -441,6 +449,8 @@ func (m *AdBlockModel) ClearActivity() {
 	}
 	m.Service.ClearActivity()
 	m.Activity = nil
+	m.lastActivityVersion = m.Service.ActivityVersion()
+	m.activityLoaded = true
 }
 
 // FilteredActivity 返回按关键词过滤后的近期活动（匹配查询域名或命中规则域名）。
@@ -849,12 +859,15 @@ func adBlockDecisionLine(decision adblock.Decision, localAddr string, hasLocalRu
 	}
 }
 
-// adBlockActivityHeader 生成近期活动折叠标题。
-func adBlockActivityHeader(total int) string {
-	if total <= 0 {
+// adBlockActivityHeader 生成近期活动折叠标题；启用过滤时同步展示匹配条数。
+func adBlockActivityHeader(filteredCount, totalCount int, hasFilter bool) string {
+	if totalCount <= 0 {
 		return "Recent activity"
 	}
-	return fmt.Sprintf("Recent activity (%s)", formatCount(total))
+	if hasFilter {
+		return fmt.Sprintf("Recent activity (%s of %s)", formatCount(filteredCount), formatCount(totalCount))
+	}
+	return fmt.Sprintf("Recent activity (%s)", formatCount(totalCount))
 }
 
 // adBlockActivitySummary 生成一条活动记录的次要说明行（时间、记录类型与命中规则）。

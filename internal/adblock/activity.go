@@ -2,6 +2,7 @@ package adblock
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -68,54 +69,142 @@ type ActivityEvent struct {
 	MatchedRule string
 }
 
+type sequencedEvent struct {
+	seq   uint64
+	event ActivityEvent
+}
+
+type eventSlotRing struct {
+	entries []sequencedEvent
+	head    int
+	count   int
+}
+
+func newEventSlotRing(capacity int) eventSlotRing {
+	return eventSlotRing{
+		entries: make([]sequencedEvent, capacity),
+	}
+}
+
+func (r *eventSlotRing) push(item sequencedEvent) {
+	if len(r.entries) == 0 {
+		return
+	}
+	r.entries[r.head] = item
+	r.head = (r.head + 1) % len(r.entries)
+	if r.count < len(r.entries) {
+		r.count++
+	}
+}
+
+// atNewest 返回倒数第 offset 条（offset=0 为最新）。
+func (r *eventSlotRing) atNewest(offset int) sequencedEvent {
+	capacity := len(r.entries)
+	idx := (r.head - 1 - offset + capacity) % capacity
+	return r.entries[idx]
+}
+
+func (r *eventSlotRing) reset() {
+	clear(r.entries)
+	r.head = 0
+	r.count = 0
+}
+
 // activityRing 是固定容量的并发安全内存环形缓冲区。
+//
+// 拦截记录与白名单放行记录分桶存储：白名单后缀（如 example.com）可能高频
+// 命中，分桶后白名单最多占总容量的 1/5（默认 60/300），不会把真正的拦截
+// 记录挤出缓冲区（PR #193 review）。
 type activityRing struct {
+	capacity int
+	version  atomic.Uint64
+
 	mu      sync.Mutex
-	entries []ActivityEvent
-	head    int // 下一个写入位置
-	count   int // 当前有效条数（不超过 len(entries)）
+	seq     uint64
+	blocks  eventSlotRing
+	allowed eventSlotRing
 }
 
 func newActivityRing(capacity int) *activityRing {
 	if capacity <= 0 {
 		capacity = DefaultActivityCapacity
 	}
+	allowedCap := capacity / 5
+	if allowedCap < 1 {
+		allowedCap = 1
+	}
 	return &activityRing{
-		entries: make([]ActivityEvent, capacity),
+		capacity: capacity,
+		blocks:   newEventSlotRing(capacity),
+		allowed:  newEventSlotRing(allowedCap),
 	}
 }
 
 func (r *activityRing) record(event ActivityEvent) {
-	if r == nil || len(r.entries) == 0 {
+	if r == nil || r.capacity <= 0 {
 		return
 	}
 	if event.Time.IsZero() {
 		event.Time = time.Now().UTC()
 	}
 	r.mu.Lock()
-	r.entries[r.head] = event
-	r.head = (r.head + 1) % len(r.entries)
-	if r.count < len(r.entries) {
-		r.count++
+	r.seq++
+	item := sequencedEvent{seq: r.seq, event: event}
+	if event.Reason == ReasonWhitelist {
+		r.allowed.push(item)
+	} else {
+		r.blocks.push(item)
 	}
 	r.mu.Unlock()
+	r.version.Add(1)
 }
 
-// snapshot 返回按时间倒序（最新在前）拷贝出的活动记录切片。
+func (r *activityRing) currentVersion() uint64 {
+	if r == nil {
+		return 0
+	}
+	return r.version.Load()
+}
+
+// snapshot 返回按写入倒序（最新在前）合并拷贝出的活动记录切片，长度不超过 capacity。
 func (r *activityRing) snapshot() []ActivityEvent {
 	if r == nil {
 		return nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.count == 0 {
+	total := r.blocks.count + r.allowed.count
+	if total == 0 {
 		return nil
 	}
-	out := make([]ActivityEvent, r.count)
-	capacity := len(r.entries)
-	for i := 0; i < r.count; i++ {
-		idx := (r.head - 1 - i + capacity) % capacity
-		out[i] = r.entries[idx]
+	if total > r.capacity {
+		total = r.capacity
+	}
+	out := make([]ActivityEvent, 0, total)
+	bi, ai := 0, 0
+	for len(out) < total {
+		hasBlock := bi < r.blocks.count
+		hasAllowed := ai < r.allowed.count
+		switch {
+		case hasBlock && hasAllowed:
+			b := r.blocks.atNewest(bi)
+			a := r.allowed.atNewest(ai)
+			if b.seq >= a.seq {
+				out = append(out, b.event)
+				bi++
+			} else {
+				out = append(out, a.event)
+				ai++
+			}
+		case hasBlock:
+			out = append(out, r.blocks.atNewest(bi).event)
+			bi++
+		case hasAllowed:
+			out = append(out, r.allowed.atNewest(ai).event)
+			ai++
+		default:
+			return out
+		}
 	}
 	return out
 }
@@ -125,8 +214,8 @@ func (r *activityRing) clear() {
 		return
 	}
 	r.mu.Lock()
-	clear(r.entries)
-	r.head = 0
-	r.count = 0
+	r.blocks.reset()
+	r.allowed.reset()
 	r.mu.Unlock()
+	r.version.Add(1)
 }

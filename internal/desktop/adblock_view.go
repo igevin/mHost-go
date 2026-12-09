@@ -316,15 +316,16 @@ const maxVisibleActivityRows = 50
 // activityCard 是可折叠的近期拦截与放行记录面板，支持过滤、清空与一键加白（#186）。
 func (m *AdBlockModel) activityCard(c *ui.Context) {
 	theme := c.Theme()
+	filtered := m.FilteredActivity()
+	hasFilter := strings.TrimSpace(m.ActivityFilter) != ""
 	card(c).Children(func() {
-		ui.Collapsible(c, adBlockActivityHeader(len(m.Activity)), &m.ActivityOpen, func() {
+		ui.Collapsible(c, adBlockActivityHeader(len(filtered), len(m.Activity), hasFilter), &m.ActivityOpen, func() {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.TextInput(c, &m.ActivityFilter).Placeholder("Filter domains…").Grow(1)
 				if ui.Button(c, "Clear").Disabled(len(m.Activity) == 0).Clicked() {
 					m.ClearActivity()
 				}
 			})
-			filtered := m.FilteredActivity()
 			if len(m.Activity) == 0 {
 				ui.Text(c, "No recent blocks or whitelist matches yet.").
 					FontSize(fontSecondary).TextColor(theme.TextMuted)

@@ -1505,4 +1505,19 @@ func TestAdBlockViewRendersDomainTesterAndCollapsibleActivity(t *testing.T) {
 	if !tester.HasText("Allowed") {
 		t.Fatalf("Expanded activity panel missing Allowed state after whitelisting: %q", tester.Texts())
 	}
+
+	// 启用过滤时标题同步展示匹配条数与总数（PR #193 review）。
+	service.Engine().RecordActivity(adblock.ActivityEvent{
+		Time:        time.Date(2026, 12, 9, 15, 1, 0, 0, time.UTC),
+		Domain:      "metrics.tracker.net",
+		QueryType:   "A",
+		Action:      adblock.ActionNXDomain,
+		Reason:      adblock.ReasonNXDomain,
+		MatchedRule: "tracker.net",
+	})
+	model.ActivityFilter = "tracker"
+	tester.Frame()
+	if !tester.HasText("Recent activity (1 of 2)") {
+		t.Fatalf("Filtered activity header mismatch: %q", tester.Texts())
+	}
 }

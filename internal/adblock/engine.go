@@ -395,6 +395,14 @@ func (e *Engine) ClearActivity() {
 	e.activity.clear()
 }
 
+// ActivityVersion 返回活动日志的单调递增版本号，用于 UI 避免每帧重复拷贝切片。
+func (e *Engine) ActivityVersion() uint64 {
+	if e == nil || e.activity == nil {
+		return 0
+	}
+	return e.activity.currentVersion()
+}
+
 // View 返回当前发布的规则条数与开关状态（一次原子读）。
 func (e *Engine) View() View {
 	snap := e.current.Load()

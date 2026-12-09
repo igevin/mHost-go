@@ -354,6 +354,11 @@ func (s *Service) ClearActivity() {
 	s.engine.ClearActivity()
 }
 
+// ActivityVersion 返回近期活动日志的版本号，供 UI 按需刷新快照。
+func (s *Service) ActivityVersion() uint64 {
+	return s.engine.ActivityVersion()
+}
+
 // State 返回状态的一份拷贝。调用方改了它不会影响服务。
 func (s *Service) State() adblock.State {
 	s.mu.Lock()
