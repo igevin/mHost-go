@@ -70,23 +70,32 @@ func (rs *RuleSet) Len() int {
 //
 // 单趟扫完所有规则，不排序、不分配：每个 DNS 查询都要走这里。
 func (rs *RuleSet) Lookup(name string, family Family) (Rule, bool) {
+	best, matchedFamily, _ := rs.LookupWithAny(name, family)
+	return best, matchedFamily
+}
+
+// LookupWithAny 单趟扫描找出与查询名匹配的最佳目标地址族规则，同时报告
+// 是否存在任意地址族的匹配规则（matchedAny）。
+//
+// 用于 DNS 查询热路径：A/AAAA 查询在检查本地规则时顺带得知该域名是否受
+// 本地规则保护，避免后续广告屏蔽阶段再遍历一遍规则集（#183）。
+func (rs *RuleSet) LookupWithAny(name string, family Family) (best Rule, matchedFamily bool, matchedAny bool) {
 	if rs == nil {
-		return Rule{}, false
+		return Rule{}, false, false
 	}
-	var best Rule
-	found := false
 	for _, rule := range rs.rules {
 		if !rule.Pattern.Matches(name) {
 			continue
 		}
+		matchedAny = true
 		if !familyMatches(rule.IP, family) {
 			continue
 		}
-		if !found || moreSpecific(rule, best) {
-			best, found = rule, true
+		if !matchedFamily || moreSpecific(rule, best) {
+			best, matchedFamily = rule, true
 		}
 	}
-	return best, found
+	return best, matchedFamily, matchedAny
 }
 
 // moreSpecific 判断 left 是否比 right 更具体（left 更该赢）。

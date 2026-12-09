@@ -158,7 +158,8 @@ func (e *Engine) Resolve(ctx context.Context, query []byte) ([]byte, error) {
 	// 「带地址的白名单」，广告屏蔽对这个域名不再生效。
 	//
 	// 规则也优先于缓存：规则随时可能被改，缓存里的旧应答不能压在规则上面。
-	if answer, ok, err := e.answerFromRules(parsed); ok {
+	answer, answered, localRuleChecked, hasLocalRule, err := e.answerFromRules(parsed)
+	if answered {
 		if err != nil {
 			return nil, err
 		}
@@ -166,7 +167,7 @@ func (e *Engine) Resolve(ctx context.Context, query []byte) ([]byte, error) {
 	}
 
 	// 广告屏蔽排在缓存之前：开了就立刻生效（见 adblock.go）。
-	if answer, ok, err := e.answerFromAdBlock(parsed); ok {
+	if answer, ok, err := e.answerFromAdBlock(parsed, localRuleChecked, hasLocalRule); ok {
 		if err != nil {
 			return nil, err
 		}
@@ -225,25 +226,27 @@ func validateUpstreamResponse(query []byte, response []byte) error {
 	return nil
 }
 
-// answerFromRules 按规则作答。没命中规则时返回 ok=false，交给上游。
-func (e *Engine) answerFromRules(parsed parsedQuery) ([]byte, bool, error) {
+// answerFromRules 按规则作答。没命中目标地址族规则时 answered=false；
+// 同时单趟返回是否已检查本地规则及该域名是否命中任意地址族本地规则，
+// 供广告屏蔽阶段复用，避免 A/AAAA 热路径重复扫描规则集。
+func (e *Engine) answerFromRules(parsed parsedQuery) (answer []byte, answered bool, checked bool, hasAny bool, err error) {
 	family, supported := familyForType(parsed.Question.Type)
 	if !supported {
-		return nil, false, nil
+		return nil, false, false, false, nil
 	}
 	rules := e.Rules()
 	if rules == nil {
-		return nil, false, nil
+		return nil, false, true, false, nil
 	}
-	rule, ok := rules.Lookup(parsed.Question.Name.String(), family)
+	rule, ok, matchedAny := rules.LookupWithAny(parsed.Question.Name.String(), family)
 	if !ok {
-		return nil, false, nil
+		return nil, false, true, matchedAny, nil
 	}
-	answer, err := synthesizeRuleAnswer(parsed, rule, e.ruleTTL)
+	answer, err = synthesizeRuleAnswer(parsed, rule, e.ruleTTL)
 	if err != nil {
-		return nil, true, fmt.Errorf("build rule answer: %w", err)
+		return nil, true, true, true, fmt.Errorf("build rule answer: %w", err)
 	}
-	return answer, true, nil
+	return answer, true, true, true, nil
 }
 
 // exchangeUpstream 转发查询到上游。并发超过上限时立刻失败，不排队。

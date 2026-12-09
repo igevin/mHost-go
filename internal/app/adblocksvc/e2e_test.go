@@ -261,17 +261,27 @@ func TestEndToEndFetchCacheEngineDNSAnswers(t *testing.T) {
 	if rcode := ask(t, addr, "ads.example.test.", dnsmessage.TypeAAAA).Header.RCode; rcode != dnsmessage.RCodeNameError {
 		t.Fatalf("ads AAAA rcode = %v, want NXDOMAIN", rcode)
 	}
+	// HTTPS(65) / SVCB(64) 命中广告规则：一并回 NXDOMAIN，防 ipv4hint 绕过与上游泄露（#183）。
+	if rcode := ask(t, addr, "ads.example.test.", dnsmessage.Type(65)).Header.RCode; rcode != dnsmessage.RCodeNameError {
+		t.Fatalf("ads HTTPS rcode = %v, want NXDOMAIN", rcode)
+	}
+	if rcode := ask(t, addr, "banner.example.test.", dnsmessage.Type(64)).Header.RCode; rcode != dnsmessage.RCodeNameError {
+		t.Fatalf("banner SVCB rcode = %v, want NXDOMAIN", rcode)
+	}
 	// 不在列表里的域名照常走上游。
 	if got := addressOf(t, ask(t, addr, "ok.example.test.", dnsmessage.TypeA)); got != e2eUpstreamAddress {
 		t.Fatalf("ok = %s, want the upstream answer", got)
 	}
 
-	// 白名单：最高优先级。
+	// 白名单：最高优先级（HTTPS 也放行）。
 	if err := service.AddWhitelist("ads.example.test"); err != nil {
 		t.Fatalf("add whitelist: %v", err)
 	}
 	if got := addressOf(t, ask(t, addr, "ads.example.test.", dnsmessage.TypeA)); got != e2eUpstreamAddress {
 		t.Fatalf("whitelisted ads = %s, want the upstream answer", got)
+	}
+	if rcode := ask(t, addr, "ads.example.test.", dnsmessage.Type(65)).Header.RCode; rcode != dnsmessage.RCodeSuccess {
+		t.Fatalf("whitelisted ads HTTPS rcode = %v, want success", rcode)
 	}
 
 	stats := service.Stats()
