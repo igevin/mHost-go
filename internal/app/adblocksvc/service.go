@@ -47,6 +47,22 @@ const maxAutoRefreshHours = 8760
 // 了。
 const defaultAutoRefreshIdle = time.Minute
 
+// defaultAutoRefreshStartupDelay 是启动后首次到期巡检的延迟（#184）。
+// 避开应用启动高峰，同时确保跨重启/休眠后已过期的来源能尽快补刷，
+// 不再无条件等满一整轮（如 24 小时）。
+const defaultAutoRefreshStartupDelay = 30 * time.Second
+
+// defaultAutoRefreshCheckInterval 是自动刷新定期用墙钟检查到期来源的周期。
+// 即使 macOS 休眠导致单调时钟暂停，唤醒后最多一个巡检周期就能发现过期来源。
+const defaultAutoRefreshCheckInterval = 15 * time.Minute
+
+// defaultAutoRefreshFailureBackoff 是自动刷新对失败来源的最小重试间隔，
+// 避免断网或故障源在每次巡检时被反复轰炸（手动刷新不受此限制）。
+const defaultAutoRefreshFailureBackoff = time.Hour
+
+// defaultRefreshConcurrency 是 RefreshAll / 批量到期刷新时的最大并发抓取数。
+const defaultRefreshConcurrency = 3
+
 // SourceInput 是界面填进来的来源内容。
 type SourceInput struct {
 	Name     string
@@ -88,6 +104,21 @@ func WithAutoRefreshIdle(idle time.Duration) Option {
 	return func(s *Service) { s.idle = idle }
 }
 
+// WithAutoRefreshStartupDelay 覆盖启动后首次到期巡检的延迟（测试用）。
+func WithAutoRefreshStartupDelay(delay time.Duration) Option {
+	return func(s *Service) { s.startupDelay = delay }
+}
+
+// WithAutoRefreshCheckInterval 覆盖周期性到期巡检的间隔（测试用）。
+func WithAutoRefreshCheckInterval(interval time.Duration) Option {
+	return func(s *Service) { s.checkInterval = interval }
+}
+
+// WithAutoRefreshFailureBackoff 覆盖自动刷新对失败来源的退避时间（测试用）。
+func WithAutoRefreshFailureBackoff(backoff time.Duration) Option {
+	return func(s *Service) { s.failureBackoff = backoff }
+}
+
 // WithOnEffectiveChange 注册「裁决结果发生变化」后的通知回调（#183）。
 //
 // 回调总在所有内部锁之外执行，用于驱动 DNS 运行时刷新系统 DNS 缓存。
@@ -97,14 +128,17 @@ func WithOnEffectiveChange(fn func()) Option {
 
 // Service 是广告屏蔽的服务。
 type Service struct {
-	store     *adblock.Store
-	engine    *adblock.Engine
-	refresher *adblock.Refresher
-	fetcher   *adblock.Fetcher
-	now       func() time.Time
-	newID     func() string
-	tick      func(hours int) time.Duration
-	idle      time.Duration
+	store          *adblock.Store
+	engine         *adblock.Engine
+	refresher      *adblock.Refresher
+	fetcher        *adblock.Fetcher
+	now            func() time.Time
+	newID          func() string
+	tick           func(hours int) time.Duration
+	idle           time.Duration
+	startupDelay   time.Duration
+	checkInterval  time.Duration
+	failureBackoff time.Duration
 
 	// mu 保护 state 与三份 issues。
 	mu         sync.Mutex
@@ -166,6 +200,9 @@ func New(dataDir string, options ...Option) (*Service, error) {
 		newID:           newUUID,
 		tick:            func(hours int) time.Duration { return time.Duration(hours) * time.Hour },
 		idle:            defaultAutoRefreshIdle,
+		startupDelay:    defaultAutoRefreshStartupDelay,
+		checkInterval:   defaultAutoRefreshCheckInterval,
+		failureBackoff:  defaultAutoRefreshFailureBackoff,
 		settingsChanged: make(chan struct{}, 1),
 	}
 	for _, option := range options {
@@ -756,7 +793,8 @@ func formatChangedBySomeoneElse(current, startedWith adblock.Source, fetched *ad
 	return fetched == nil || current.Format != fetched.Format
 }
 
-// RefreshAll 依次刷新所有启用的来源。上下文取消后不再继续。
+// RefreshAll 并发刷新所有启用的来源（有界并发，结束后合并一次引擎重建）。
+// 上下文取消后不再派发剩余来源（#184）。
 func (s *Service) RefreshAll(ctx context.Context) []adblock.RefreshResult {
 	s.mu.Lock()
 	var ids []string
@@ -766,15 +804,181 @@ func (s *Service) RefreshAll(ctx context.Context) []adblock.RefreshResult {
 		}
 	}
 	s.mu.Unlock()
+	return s.refreshSources(ctx, ids)
+}
 
-	var results []adblock.RefreshResult
+// refreshSources 有界并发刷新指定来源集合，并合并为单次引擎重建与单次有效变更通知。
+func (s *Service) refreshSources(ctx context.Context, ids []string) []adblock.RefreshResult {
+	if len(ids) == 0 || ctx.Err() != nil {
+		return nil
+	}
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+
+	if s.closed.Load() {
+		closedErr := errors.New("the ad block service is closed")
+		results := make([]adblock.RefreshResult, len(ids))
+		for i, id := range ids {
+			results[i] = adblock.RefreshResult{SourceID: id, Err: closedErr}
+		}
+		return results
+	}
+
+	// 按调用顺序去重，避免同一批里两个 worker 同时写同一个来源的缓存文件。
+	uniqueIDs := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
 	for _, id := range ids {
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+
+	// 锁内一次拍出各来源起始快照：抓取在锁外并发执行，写回时用起始快照核对并发修改。
+	type refreshTask struct {
+		id          string
+		startedWith adblock.Source
+		found       bool
+	}
+	tasks := make([]refreshTask, len(uniqueIDs))
+	s.mu.Lock()
+	for i, id := range uniqueIDs {
+		if source := s.state.FindSource(id); source != nil {
+			tasks[i] = refreshTask{id: id, startedWith: *source, found: true}
+		} else {
+			tasks[i] = refreshTask{id: id}
+		}
+	}
+	s.mu.Unlock()
+
+	results := make([]adblock.RefreshResult, len(tasks))
+	executed := make([]bool, len(tasks))
+	var anyExecuted atomic.Bool
+	var anyRulesChanged atomic.Bool
+
+	sem := make(chan struct{}, defaultRefreshConcurrency)
+	var wg sync.WaitGroup
+
+	for i, task := range tasks {
 		if ctx.Err() != nil {
 			break
 		}
-		results = append(results, adblock.RefreshResult{SourceID: id, Err: s.Refresh(ctx, id)})
+		executed[i] = true
+		if !task.found {
+			results[i] = adblock.RefreshResult{SourceID: task.id, Err: ErrSourceNotFound}
+			continue
+		}
+		select {
+		case sem <- struct{}{}:
+			if ctx.Err() != nil {
+				<-sem
+				executed[i] = false
+				goto waitDone
+			}
+		case <-ctx.Done():
+			executed[i] = false
+			goto waitDone
+		}
+		anyExecuted.Store(true)
+		wg.Add(1)
+		go func(index int, t refreshTask) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			working := adblock.State{Sources: []adblock.Source{t.startedWith}}
+			refreshOutcome, refreshErr := s.refresher.RefreshWithOutcome(ctx, &working, t.id)
+			outcome, saveErr, rulesChanged := s.applyRefreshResultWithChange(
+				t.id, t.startedWith, working, refreshErr == nil && !refreshOutcome.NotModified,
+			)
+			if rulesChanged {
+				anyRulesChanged.Store(true)
+			}
+			var finalErr error
+			switch {
+			case outcome != nil:
+				finalErr = outcome
+			case refreshErr != nil:
+				finalErr = refreshErr
+			case saveErr != nil:
+				finalErr = fmt.Errorf("the rules were fetched but the state could not be saved: %w", saveErr)
+			}
+			results[index] = adblock.RefreshResult{SourceID: t.id, Err: finalErr}
+		}(i, task)
 	}
-	return results
+
+waitDone:
+	wg.Wait()
+
+	if anyExecuted.Load() {
+		s.syncEngine()
+		if anyRulesChanged.Load() {
+			s.notifyEffectiveChange()
+		}
+	}
+
+	out := make([]adblock.RefreshResult, 0, len(tasks))
+	for i := range tasks {
+		if executed[i] {
+			out = append(out, results[i])
+		}
+	}
+	return out
+}
+
+// dueSourceIDs 用墙钟时间找出当前已到期的启用来源（#184）。
+//
+// 失败来源在退避期内暂跳过，避免离线或故障源在每次巡检时反复尝试；
+// 手动 Refresh / RefreshAll 不走此过滤。
+func (s *Service) dueSourceIDs(now time.Time, interval time.Duration) []string {
+	backoff := minPositiveDuration(s.failureBackoff, interval)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ids []string
+	for _, source := range s.state.Sources {
+		if !source.Enabled {
+			continue
+		}
+		if source.LastRefreshFailedAt != nil {
+			if sinceFailure := now.Sub(*source.LastRefreshFailedAt); sinceFailure >= 0 && sinceFailure < backoff {
+				continue
+			}
+		}
+		if source.LastFetchedAt == nil || now.Sub(*source.LastFetchedAt) >= interval {
+			ids = append(ids, source.ID)
+		}
+	}
+	return ids
+}
+
+// refreshDue 仅刷新已到期的启用来源。
+func (s *Service) refreshDue(ctx context.Context) {
+	s.mu.Lock()
+	enabled := s.state.AutoRefreshEnabled
+	hours := s.state.RefreshIntervalHours
+	s.mu.Unlock()
+	if !enabled || hours <= 0 {
+		return
+	}
+	interval := s.tick(clampAutoRefreshHours(hours))
+	ids := s.dueSourceIDs(s.now(), interval)
+	if len(ids) == 0 {
+		return
+	}
+	s.refreshSources(ctx, ids)
+}
+
+func minPositiveDuration(a, b time.Duration) time.Duration {
+	if a <= 0 {
+		return b
+	}
+	if b <= 0 {
+		return a
+	}
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // StartAutoRefresh 启动后台自动刷新。重复调用只启动一次。
@@ -807,6 +1011,7 @@ func (s *Service) Close() {
 }
 
 func (s *Service) autoRefreshLoop(ctx context.Context) {
+	initial := true
 	for {
 		s.mu.Lock()
 		enabled := s.state.AutoRefreshEnabled
@@ -815,7 +1020,14 @@ func (s *Service) autoRefreshLoop(ctx context.Context) {
 
 		wait := s.idle
 		if enabled && hours > 0 {
-			wait = s.tick(clampAutoRefreshHours(hours))
+			interval := s.tick(clampAutoRefreshHours(hours))
+			if initial {
+				wait = minPositiveDuration(s.startupDelay, interval)
+			} else {
+				wait = minPositiveDuration(s.checkInterval, interval)
+			}
+		} else {
+			initial = true
 		}
 		timer := time.NewTimer(wait)
 		interrupted := false
@@ -824,8 +1036,9 @@ func (s *Service) autoRefreshLoop(ctx context.Context) {
 			timer.Stop()
 			return
 		case <-s.settingsChanged:
-			// 设置变了：重新读一遍、重新计时，不抓取。
+			// 设置变了：重新读一遍、重新按新间隔评估，不立即硬抓。
 			interrupted = true
+			initial = true
 		case <-timer.C:
 		}
 		timer.Stop()
@@ -835,9 +1048,10 @@ func (s *Service) autoRefreshLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		initial = false
 		// 到期时再确认一次：等待期间用户可能已经把它关掉了。
 		if s.autoRefreshActive() {
-			s.RefreshAll(ctx)
+			s.refreshDue(ctx)
 		}
 	}
 }

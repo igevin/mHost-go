@@ -3,6 +3,8 @@ package adblock
 import (
 	"context"
 	"fmt"
+	"os"
+	"sync"
 	"time"
 )
 
@@ -54,6 +56,11 @@ type Refresher struct {
 	store   *Store
 	fetcher *Fetcher
 	options RefresherOptions
+
+	// lastModMu 保护进程内按「sourceID + URL」记录的 Last-Modified 头（#184）。
+	// 不写入 adblock.json，确保与原版 mHost 的 JSON schema 100% 兼容。
+	lastModMu    sync.Mutex
+	lastModified map[string]string
 }
 
 // NewRefresher 用默认参数创建刷新器。
@@ -75,7 +82,12 @@ func NewRefresherWithOptions(store *Store, fetcher *Fetcher, options RefresherOp
 	if options.VerifyRules == nil {
 		options.VerifyRules = verifyCacheRoundTrip
 	}
-	return &Refresher{store: store, fetcher: fetcher, options: options}
+	return &Refresher{
+		store:        store,
+		fetcher:      fetcher,
+		options:      options,
+		lastModified: make(map[string]string),
+	}
 }
 
 // RefreshResult 是一次刷新的结果（RefreshAll 用）。
@@ -134,23 +146,28 @@ func (r *Refresher) RefreshWithOutcome(ctx context.Context, state *State, source
 // refresh 是 Refresh 的主体：成功路径更新记录，失败路径不动缓存。
 func (r *Refresher) refresh(ctx context.Context, source *Source) (RefreshOutcome, error) {
 	// 缓存路径由来源 id 拼出来，id 来自磁盘 —— 先确认它是 UUID（#117）。
-	if _, err := r.store.CachePath(source.ID); err != nil {
+	cachePath, err := r.store.CachePath(source.ID)
+	if err != nil {
 		return RefreshOutcome{}, err
 	}
 	if source.Format != FormatHosts && source.Format != FormatDomains {
 		return RefreshOutcome{}, fmt.Errorf("source %q has an unknown blocklist format %q; re-add it with a supported format", source.Name, source.Format)
 	}
 
-	// 有 ETag 且缓存还在才发条件请求：缓存不在了必须完整抓一遍，304 没有
-	// body，条件请求会让规则凭空消失。
+	// 有 ETag 或 Last-Modified 且缓存还在才发条件请求：缓存不在了必须完整抓一遍，
+	// 304 没有 body，条件请求会让规则凭空消失。
 	etag := ""
-	if source.ETag != nil {
-		if _, ok, err := r.store.ReadCache(source.ID); err == nil && ok {
+	ifModifiedSince := ""
+	if cacheExists(cachePath) {
+		if source.ETag != nil {
 			etag = *source.ETag
+		}
+		if etag == "" {
+			ifModifiedSince = r.getLastModified(source.ID, source.URL)
 		}
 	}
 
-	fetched, err := r.fetcher.FetchConditional(ctx, source.URL, etag)
+	fetched, err := r.fetcher.FetchWithConditions(ctx, source.URL, etag, ifModifiedSince)
 	if err != nil {
 		return RefreshOutcome{}, err
 	}
@@ -164,6 +181,9 @@ func (r *Refresher) refresh(ctx context.Context, source *Source) (RefreshOutcome
 		if fetched.ETag != "" {
 			updated := fetched.ETag
 			source.ETag = &updated
+		}
+		if fetched.LastModified != "" {
+			r.setLastModified(source.ID, source.URL, fetched.LastModified)
 		}
 		return RefreshOutcome{NotModified: true}, nil
 	}
@@ -219,8 +239,35 @@ func (r *Refresher) refresh(ctx context.Context, source *Source) (RefreshOutcome
 		etag := fetched.ETag
 		source.ETag = &etag
 	}
+	r.setLastModified(source.ID, source.URL, fetched.LastModified)
 	source.LastRefreshFailedAt = nil
 	return RefreshOutcome{}, nil
+}
+
+func lastModifiedKey(sourceID, rawURL string) string {
+	return sourceID + "\x00" + rawURL
+}
+
+func (r *Refresher) getLastModified(sourceID, rawURL string) string {
+	r.lastModMu.Lock()
+	defer r.lastModMu.Unlock()
+	return r.lastModified[lastModifiedKey(sourceID, rawURL)]
+}
+
+func (r *Refresher) setLastModified(sourceID, rawURL, value string) {
+	r.lastModMu.Lock()
+	defer r.lastModMu.Unlock()
+	key := lastModifiedKey(sourceID, rawURL)
+	if value == "" {
+		delete(r.lastModified, key)
+		return
+	}
+	r.lastModified[key] = value
+}
+
+func cacheExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
 }
 
 // checkRuleLimit 校验规则数：来源自己的 override 优先，但不能突破绝对

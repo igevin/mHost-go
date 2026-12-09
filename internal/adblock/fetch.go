@@ -26,6 +26,8 @@ const (
 	DefaultMaxResponseBytes int64 = 64 * 1024 * 1024
 	// MaxURLLength 是订阅地址的长度上限。
 	MaxURLLength = 2048
+	// MaxRedirects 是单次抓取允许跟随的最大 HTTP 重定向次数（#184）。
+	MaxRedirects = 10
 	// UserAgent 标识本应用（有些订阅服务会拒绝空 UA）。
 	UserAgent = "mHost-go/1.0"
 )
@@ -67,10 +69,24 @@ func NewFetcherWithOptions(options FetcherOptions) *Fetcher {
 		client = &http.Client{}
 	}
 	// 不改调用方传进来的客户端：超时用 context 控制（见 Fetch），这里的
-	// 拷贝只用来兜底那些没走 context 的路径。
+	// 拷贝只用来兜底那些没走 context 的路径；同时挂上重定向校验，防止
+	// 跳转到非法协议（如 file:// / ftp://）、超长 URL 或无限循环（#184）。
 	ownClient := *client
 	if ownClient.Timeout == 0 {
 		ownClient.Timeout = timeout
+	}
+	prevRedirect := ownClient.CheckRedirect
+	ownClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= MaxRedirects {
+			return fmt.Errorf("stopped after %d redirects", MaxRedirects)
+		}
+		if err := validateSourceURL(req.URL.String()); err != nil {
+			return fmt.Errorf("redirect target rejected: %w", err)
+		}
+		if prevRedirect != nil {
+			return prevRedirect(req, via)
+		}
+		return nil
 	}
 	return &Fetcher{client: &ownClient, maxBytes: maxBytes, userAgent: UserAgent}
 }
@@ -81,6 +97,8 @@ type FetchResult struct {
 	Body []byte
 	// ETag 是响应里的 ETag（没有则为空）。
 	ETag string
+	// LastModified 是响应里的 Last-Modified（没有则为空）。
+	LastModified string
 	// NotModified 表示服务器答了 304：内容没变，Body 为空。
 	NotModified bool
 }
@@ -108,6 +126,13 @@ func (f *Fetcher) FetchWithMetadata(ctx context.Context, rawURL string) (FetchRe
 // etag 为空就是普通抓取。自动刷新每次到期都把整份列表重下一遍是浪费
 // （可达数十 MiB），ETag 存了不用还会给用户「已支持增量更新」的错觉。
 func (f *Fetcher) FetchConditional(ctx context.Context, rawURL string, etag string) (FetchResult, error) {
+	return f.FetchWithConditions(ctx, rawURL, etag, "")
+}
+
+// FetchWithConditions 带 If-None-Match 与 If-Modified-Since 条件抓取：
+// 服务器答 304 时 NotModified 为 true、Body 为空，兼容只发 ETag 或只发
+// Last-Modified 的静态托管源（#184）。
+func (f *Fetcher) FetchWithConditions(ctx context.Context, rawURL, etag, ifModifiedSince string) (FetchResult, error) {
 	if err := validateSourceURL(rawURL); err != nil {
 		return FetchResult{}, err
 	}
@@ -122,6 +147,9 @@ func (f *Fetcher) FetchConditional(ctx context.Context, rawURL string, etag stri
 	if etag != "" {
 		request.Header.Set("If-None-Match", etag)
 	}
+	if ifModifiedSince != "" {
+		request.Header.Set("If-Modified-Since", ifModifiedSince)
+	}
 
 	response, err := f.client.Do(request)
 	if err != nil {
@@ -134,7 +162,11 @@ func (f *Fetcher) FetchConditional(ctx context.Context, rawURL string, etag stri
 
 	if response.StatusCode == http.StatusNotModified {
 		// 304 没有 body：不要往下走去读它。
-		return FetchResult{NotModified: true, ETag: response.Header.Get("ETag")}, nil
+		return FetchResult{
+			NotModified:  true,
+			ETag:         response.Header.Get("ETag"),
+			LastModified: response.Header.Get("Last-Modified"),
+		}, nil
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		return FetchResult{}, fmt.Errorf("fetch %s failed: HTTP %d", rawURL, response.StatusCode)
@@ -161,7 +193,11 @@ func (f *Fetcher) FetchConditional(ctx context.Context, rawURL string, etag stri
 	if !utf8.Valid(body) {
 		return FetchResult{}, fmt.Errorf("fetch %s failed: the body is not valid UTF-8", rawURL)
 	}
-	return FetchResult{Body: body, ETag: response.Header.Get("ETag")}, nil
+	return FetchResult{
+		Body:         body,
+		ETag:         response.Header.Get("ETag"),
+		LastModified: response.Header.Get("Last-Modified"),
+	}, nil
 }
 
 // validateSourceURL 校验订阅地址：只允许 http(s)、必须有主机、长度有限。
