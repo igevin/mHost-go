@@ -60,45 +60,62 @@ func (s *Store) CustomBlocksPath() string {
 	return filepath.Join(s.directory, CustomBlockFileName)
 }
 
-type customBlocksDoc struct {
-	Domains []string `json:"domains"`
+// CustomConfig 是独立侧车文件 adblock-custom.json 里存放的扩展配置（#187/#188）。
+// 放在独立文件里，避免向 adblock.json 写入原版 Rust mHost 不认识的字段。
+type CustomConfig struct {
+	Domains       []string
+	CNAMECloaking bool
 }
 
-// LoadCustomBlocks 读取自定义手动屏蔽域名列表。
-// 文件不存在视为首次使用，返回空切片且无错误；文件内容损坏时返回空切片与 warning，
-// 不阻断广告屏蔽主服务启动。
-func (s *Store) LoadCustomBlocks() ([]string, []Issue, error) {
+type customBlocksDoc struct {
+	Domains       []string `json:"domains"`
+	CNAMECloaking *bool    `json:"cname_cloaking,omitempty"`
+}
+
+// LoadCustomConfig 读取自定义屏蔽域名与 CNAME 伪装检测开关。
+// 文件缺失时返回空域名列表且 CNAMECloaking 默认为 true；文件损坏时返回默认配置 + warning。
+func (s *Store) LoadCustomConfig() (CustomConfig, []Issue, error) {
+	defaults := CustomConfig{Domains: []string{}, CNAMECloaking: true}
 	data, err := os.ReadFile(s.CustomBlocksPath())
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return []string{}, nil, nil
+			return defaults, nil, nil
 		}
-		return nil, nil, fmt.Errorf("read %s: %w", CustomBlockFileName, err)
+		return defaults, nil, fmt.Errorf("read %s: %w", CustomBlockFileName, err)
 	}
 	var doc customBlocksDoc
 	if err := json.Unmarshal(data, &doc); err != nil {
-		return []string{}, []Issue{{
+		return defaults, []Issue{{
 			Code:     "custom_blocks_corrupt",
 			Severity: SeverityWarning,
 			Message:  "The custom blocked domains list could not be read and was skipped.",
 			Detail:   err.Error(),
 		}}, nil
 	}
-	if doc.Domains == nil {
-		return []string{}, nil, nil
+	cfg := defaults
+	if doc.Domains != nil {
+		cfg.Domains = doc.Domains
 	}
-	return doc.Domains, nil, nil
+	if doc.CNAMECloaking != nil {
+		cfg.CNAMECloaking = *doc.CNAMECloaking
+	}
+	return cfg, nil, nil
 }
 
-// SaveCustomBlocks 原子写入自定义手动屏蔽域名列表（独立侧车文件，不动 adblock.json）。
-func (s *Store) SaveCustomBlocks(domains []string) error {
+// SaveCustomConfig 原子写入自定义屏蔽域名与 CNAME 伪装检测开关（不动 adblock.json）。
+func (s *Store) SaveCustomConfig(cfg CustomConfig) error {
 	if err := os.MkdirAll(s.directory, 0o700); err != nil {
 		return fmt.Errorf("create %s: %w", s.directory, err)
 	}
+	domains := cfg.Domains
 	if domains == nil {
 		domains = []string{}
 	}
-	data, err := json.MarshalIndent(customBlocksDoc{Domains: domains}, "", "  ")
+	cname := cfg.CNAMECloaking
+	data, err := json.MarshalIndent(customBlocksDoc{
+		Domains:       domains,
+		CNAMECloaking: &cname,
+	}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode %s: %w", CustomBlockFileName, err)
 	}
@@ -107,6 +124,19 @@ func (s *Store) SaveCustomBlocks(domains []string) error {
 		return fmt.Errorf("write %s: %w", CustomBlockFileName, err)
 	}
 	return nil
+}
+
+// LoadCustomBlocks 读取自定义手动屏蔽域名列表。
+func (s *Store) LoadCustomBlocks() ([]string, []Issue, error) {
+	cfg, issues, err := s.LoadCustomConfig()
+	return cfg.Domains, issues, err
+}
+
+// SaveCustomBlocks 原子写入自定义手动屏蔽域名列表，保留既有 CNAME 伪装设置。
+func (s *Store) SaveCustomBlocks(domains []string) error {
+	cfg, _, _ := s.LoadCustomConfig()
+	cfg.Domains = domains
+	return s.SaveCustomConfig(cfg)
 }
 
 // Load 读状态。

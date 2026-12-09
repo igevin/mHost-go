@@ -951,3 +951,33 @@ func TestStoreCustomBlocksRoundTrip(t *testing.T) {
 		t.Fatalf("corrupt load = (%v, %+v), want empty + warning issue", corruptLoaded, corruptIssues)
 	}
 }
+
+func TestStoreCustomConfigPersistsCNAMECloakingWithoutTouchingAdBlockJSON(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+
+	// 首次加载：CNAMECloaking 默认开启。
+	cfg, issues, err := store.LoadCustomConfig()
+	if err != nil || len(issues) != 0 || !cfg.CNAMECloaking || len(cfg.Domains) != 0 {
+		t.Fatalf("initial config = (%+v, %+v, %v), want CNAMECloaking=true and empty domains", cfg, issues, err)
+	}
+
+	// 关闭 CNAMECloaking 并保留自定义域名。
+	if err := store.SaveCustomConfig(CustomConfig{
+		Domains:       []string{"ads.example.com"},
+		CNAMECloaking: false,
+	}); err != nil {
+		t.Fatalf("save custom config: %v", err)
+	}
+	if _, err := os.Stat(store.StatePath()); !os.IsNotExist(err) {
+		t.Fatalf("SaveCustomConfig must not touch adblock.json (err=%v)", err)
+	}
+
+	loaded, issues, err := store.LoadCustomConfig()
+	if err != nil || len(issues) != 0 {
+		t.Fatalf("reload custom config: issues=%+v err=%v", issues, err)
+	}
+	if loaded.CNAMECloaking || len(loaded.Domains) != 1 || loaded.Domains[0] != "ads.example.com" {
+		t.Fatalf("loaded = %+v, want CNAMECloaking=false and [ads.example.com]", loaded)
+	}
+}

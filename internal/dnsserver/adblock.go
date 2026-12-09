@@ -96,29 +96,32 @@ func (e *Engine) AdBlock() *adblock.Engine {
 // answerFromAdBlock 按广告屏蔽规则作答。没命中（放行）时返回 ok=false，
 // 交给缓存与上游。localRuleChecked/hasLocalRule 复用 answerFromRules 的单趟
 // 扫描结果，避免 A/AAAA 热路径重复遍历本地规则集。
-func (e *Engine) answerFromAdBlock(parsed parsedQuery, localRuleChecked, hasLocalRule bool) ([]byte, bool, error) {
+//
+// bypassCNAME 在查询命中本地 DNS 规则或广告白名单时为 true，用于告知后续的
+// CNAME 伪装检测直接放行（#188）。
+func (e *Engine) answerFromAdBlock(parsed parsedQuery, localRuleChecked, hasLocalRule bool) (answer []byte, ok bool, bypassCNAME bool, err error) {
 	engine := e.adBlock.engine.Load()
 	if engine == nil {
-		return nil, false, nil
+		return nil, false, true, nil
 	}
 	// 关着的时候立刻返回：省掉构造查询名与进引擎的开销。关闭是常态，这条
 	// 路径要尽量短。
 	if !engine.Enabled() {
-		return nil, false, nil
+		return nil, false, true, nil
 	}
 	// 只有 A / AAAA / HTTPS / SVCB 走广告屏蔽。
 	if !isAdBlockQueryType(parsed.Question.Type) {
-		return nil, false, nil
+		return nil, false, true, nil
 	}
 	// 本地 DNS 规则优先于广告屏蔽（#155/#183）：只要任意地址族的本地规则
 	// 覆盖了这个域名，其 AAAA / HTTPS / SVCB 查询同样不该被广告屏蔽错杀。
 	if localRuleChecked {
 		if hasLocalRule {
-			return nil, false, nil
+			return nil, false, true, nil
 		}
 	} else if rules := e.Rules(); rules != nil {
-		if _, ok := rules.Lookup(parsed.Question.Name.String(), dnsrule.FamilyAny); ok {
-			return nil, false, nil
+		if _, matched := rules.Lookup(parsed.Question.Name.String(), dnsrule.FamilyAny); matched {
+			return nil, false, true, nil
 		}
 	}
 	// 引擎自己会规范化（转小写、去尾点），这里把原始名字给它就行。
@@ -134,15 +137,60 @@ func (e *Engine) answerFromAdBlock(parsed parsedQuery, localRuleChecked, hasLoca
 			MatchedRule: decision.MatchedRule,
 		})
 	}
-	switch decision.Action {
-	case adblock.ActionNone:
+	if decision.Reason == adblock.ReasonWhitelist {
+		return nil, false, true, nil
+	}
+	if decision.Action == adblock.ActionNone {
+		return nil, false, false, nil
+	}
+	answer, err = e.buildAdBlockAnswer(parsed, decision.Action)
+	return answer, true, false, err
+}
+
+// answerFromAdBlockCNAME 检查上游或缓存应答中的 Answer CNAME 链是否指向被屏蔽域名（#188）。
+//
+// 仅在广告屏蔽开启、CNAME 伪装开关开启、未命中本地 DNS 规则且原始查询名未命中白名单时触发。
+// 畸形/截断/循环指针报文安全回退（返回 ok=false，不拦截也不 panic）。
+func (e *Engine) answerFromAdBlockCNAME(parsed parsedQuery, response []byte, bypassCNAME bool) ([]byte, bool, error) {
+	if bypassCNAME {
 		return nil, false, nil
+	}
+	engine := e.adBlock.engine.Load()
+	if engine == nil || !engine.Enabled() || !engine.CNAMECloaking() {
+		return nil, false, nil
+	}
+	if !isAdBlockQueryType(parsed.Question.Type) {
+		return nil, false, nil
+	}
+	targets, err := extractAnswerCNAMEs(response)
+	if err != nil || len(targets) == 0 {
+		return nil, false, nil
+	}
+	decision, cnameTarget := engine.CheckCNAMEChain(targets)
+	if decision.Action == adblock.ActionNone {
+		return nil, false, nil
+	}
+	engine.RecordActivity(adblock.ActivityEvent{
+		Domain:      adblock.CanonicalQueryDomain(parsed.Question.Name.String()),
+		QueryType:   adBlockQueryTypeLabel(parsed.Question.Type),
+		Action:      decision.Action,
+		Reason:      decision.Reason,
+		MatchedRule: decision.MatchedRule,
+		CNAMETarget: cnameTarget,
+	})
+	answer, err := e.buildAdBlockAnswer(parsed, decision.Action)
+	return answer, true, err
+}
+
+// buildAdBlockAnswer 按广告屏蔽裁决动作构造最终 DNS 应答报文。
+func (e *Engine) buildAdBlockAnswer(parsed parsedQuery, action adblock.Action) ([]byte, error) {
+	switch action {
 	case adblock.ActionNXDomain:
 		answer, err := nxdomainResponse(parsed)
 		if err != nil {
-			return nil, true, fmt.Errorf("build ad block NXDOMAIN answer: %w", err)
+			return nil, fmt.Errorf("build ad block NXDOMAIN answer: %w", err)
 		}
-		return answer, true, nil
+		return answer, nil
 	case adblock.ActionZeroAddress:
 		// 0.0.0.0 是 IPv4：只有 A 查询能回它。AAAA / HTTPS / SVCB 命中
 		// zero_address 规则时统一回带短 TTL SOA 的 NXDOMAIN，避免客户端通过
@@ -150,16 +198,16 @@ func (e *Engine) answerFromAdBlock(parsed parsedQuery, localRuleChecked, hasLoca
 		if parsed.Question.Type != dnsmessage.TypeA {
 			answer, err := nxdomainResponse(parsed)
 			if err != nil {
-				return nil, true, fmt.Errorf("build ad block NXDOMAIN answer: %w", err)
+				return nil, fmt.Errorf("build ad block NXDOMAIN answer: %w", err)
 			}
-			return answer, true, nil
+			return answer, nil
 		}
 		answer, err := synthesizeAddressAnswer(parsed, netip.AddrFrom4([4]byte{}), e.ruleTTL)
 		if err != nil {
-			return nil, true, fmt.Errorf("build ad block answer: %w", err)
+			return nil, fmt.Errorf("build ad block answer: %w", err)
 		}
-		return answer, true, nil
+		return answer, nil
 	default:
-		return nil, false, nil
+		return nil, nil
 	}
 }

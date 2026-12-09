@@ -173,7 +173,8 @@ type Engine struct {
 	hitsWhitelist   atomic.Uint64
 	misses          atomic.Uint64
 
-	activity *activityRing
+	cnameCloaking atomic.Bool
+	activity      *activityRing
 }
 
 // NewEngine 创建一个空引擎：没有规则、开关关闭，附带默认容量的内存活动日志。
@@ -187,6 +188,7 @@ func NewEngineWithActivityCapacity(capacity int) *Engine {
 	engine := &Engine{
 		activity: newActivityRing(capacity),
 	}
+	engine.cnameCloaking.Store(true)
 	engine.current.Store(&snapshot{
 		zeroAddr:    newRuleSet(nil),
 		nxdomain:    newRuleSet(nil),
@@ -194,6 +196,22 @@ func NewEngineWithActivityCapacity(capacity int) *Engine {
 		whitelist:   newRuleSet(nil),
 	})
 	return engine
+}
+
+// SetCNAMECloaking 设置是否开启 CNAME 伪装检测与拦截（#188）。
+func (e *Engine) SetCNAMECloaking(enabled bool) {
+	if e == nil {
+		return
+	}
+	e.cnameCloaking.Store(enabled)
+}
+
+// CNAMECloaking 无锁返回当前是否开启 CNAME 伪装检测（#188）。
+func (e *Engine) CNAMECloaking() bool {
+	if e == nil {
+		return false
+	}
+	return e.cnameCloaking.Load()
 }
 
 // Apply 原子地换入一套规则与开关状态。
@@ -345,6 +363,97 @@ func (e *Engine) checkSnapshot(snap *snapshot, domain string) Decision {
 func (e *Engine) Explain(domain string) Decision {
 	snap := e.current.Load()
 	return evaluateSnapshot(snap, domain)
+}
+
+// CheckCNAMEChain 对上游 DNS 应答里提取出的 CNAME 目标链做广告屏蔽检查（#188）。
+//
+// 逐跳独立裁决（与 AdGuard / Pi-hole CNAME 检测口径一致）：
+//  1. 广告屏蔽关闭、CNAME 伪装检测关闭、或没有屏蔽规则时直接放行；
+//  2. 每一跳先查白名单：该跳命中白名单则放行该跳（例如放行 safe.adtech.net 时不误杀），
+//     但不会替链上其他无关的追踪跳（如后续跳向 tracker.adtech.net）开绿灯；
+//  3. 未被白名单豁免的各跳中，NXDOMAIN 规则优先于 0.0.0.0 / 自定义屏蔽规则；
+//  4. 仅在真正拦截时推进拦截计数器，未命中不额外推进 misses（原 QNAME 查询已计过一次）。
+func (e *Engine) CheckCNAMEChain(targets []string) (Decision, string) {
+	if e == nil || len(targets) == 0 || !e.cnameCloaking.Load() {
+		return Decision{Action: ActionNone, Reason: ReasonNoMatch}, ""
+	}
+	snap := e.current.Load()
+	if snap == nil || !snap.enabled {
+		return Decision{Action: ActionNone, Reason: ReasonDisabled, Enabled: false}, ""
+	}
+	if snap.blockRules == 0 {
+		return Decision{Action: ActionNone, Reason: ReasonNoMatch, Enabled: true}, ""
+	}
+
+	var zeroMatch Decision
+	zeroTarget := ""
+	var whitelistMatch Decision
+	whitelistTarget := ""
+
+	for _, raw := range targets {
+		name := canonicalQueryName(raw)
+		if name == "" {
+			continue
+		}
+		// 逐跳白名单优先：命中白名单的这一跳不参与拦截。
+		if rule, ok := snap.whitelist.matchRule(name); ok {
+			if whitelistTarget == "" {
+				whitelistTarget = name
+				whitelistMatch = Decision{
+					Domain:      name,
+					Action:      ActionNone,
+					Reason:      ReasonWhitelist,
+					MatchedRule: rule,
+					Enabled:     true,
+				}
+			}
+			continue
+		}
+		if rule, ok := snap.nxdomain.matchRule(name); ok {
+			e.hitsNXDomain.Add(1)
+			return Decision{
+				Domain:      name,
+				Action:      ActionNXDomain,
+				Reason:      ReasonNXDomain,
+				MatchedRule: rule,
+				Enabled:     true,
+			}, name
+		}
+		if zeroTarget == "" {
+			if rule, ok := snap.zeroAddr.matchRule(name); ok {
+				zeroTarget = name
+				zeroMatch = Decision{
+					Domain:      name,
+					Action:      ActionZeroAddress,
+					Reason:      ReasonZeroAddress,
+					MatchedRule: rule,
+					Enabled:     true,
+				}
+			} else if rule, ok := snap.customBlock.matchRule(name); ok {
+				zeroTarget = name
+				zeroMatch = Decision{
+					Domain:      name,
+					Action:      ActionZeroAddress,
+					Reason:      ReasonZeroAddress,
+					MatchedRule: rule,
+					Enabled:     true,
+				}
+			}
+		}
+	}
+	if zeroTarget != "" {
+		e.hitsZeroAddress.Add(1)
+		return zeroMatch, zeroTarget
+	}
+	if whitelistTarget != "" {
+		return whitelistMatch, whitelistTarget
+	}
+	return Decision{Action: ActionNone, Reason: ReasonNoMatch, Enabled: true}, ""
+}
+
+// CanonicalQueryDomain 把 DNS 报文里的域名规范化为小写且无尾点的展示形式。
+func CanonicalQueryDomain(domain string) string {
+	return canonicalQueryName(domain)
 }
 
 func evaluateSnapshot(snap *snapshot, domain string) Decision {

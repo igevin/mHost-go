@@ -776,6 +776,218 @@ func TestAdBlockRecordsActivityEvents(t *testing.T) {
 	}
 }
 
+// —— CNAME 伪装检测与拦截（#188）——
+
+// buildCNAMEResponse 用真实 DNS wire 格式构造含单跳或多跳 CNAME 链的应答报文。
+func buildCNAMEResponse(t *testing.T, query []byte, cnames [][2]string, finalIP string, ttl uint32) []byte {
+	t.Helper()
+	var req dnsmessage.Message
+	if err := req.Unpack(query); err != nil {
+		t.Fatalf("unpack query: %v", err)
+	}
+	q := req.Questions[0]
+	var answers []dnsmessage.Resource
+	for _, pair := range cnames {
+		answers = append(answers, dnsmessage.Resource{
+			Header: dnsmessage.ResourceHeader{
+				Name:  dnsmessage.MustNewName(pair[0]),
+				Type:  dnsmessage.TypeCNAME,
+				Class: dnsmessage.ClassINET,
+				TTL:   ttl,
+			},
+			Body: &dnsmessage.CNAMEResource{
+				CNAME: dnsmessage.MustNewName(pair[1]),
+			},
+		})
+	}
+	if finalIP != "" && q.Type == dnsmessage.TypeA {
+		addr := netip.MustParseAddr(finalIP).As4()
+		owner := q.Name
+		if len(cnames) > 0 {
+			owner = dnsmessage.MustNewName(cnames[len(cnames)-1][1])
+		}
+		answers = append(answers, dnsmessage.Resource{
+			Header: dnsmessage.ResourceHeader{
+				Name:  owner,
+				Type:  dnsmessage.TypeA,
+				Class: dnsmessage.ClassINET,
+				TTL:   ttl,
+			},
+			Body: &dnsmessage.AResource{A: addr},
+		})
+	}
+	resp := dnsmessage.Message{
+		Header: dnsmessage.Header{
+			ID:                 req.Header.ID,
+			Response:           true,
+			RecursionDesired:   req.Header.RecursionDesired,
+			RecursionAvailable: true,
+			RCode:              dnsmessage.RCodeSuccess,
+		},
+		Questions: req.Questions,
+		Answers:   answers,
+	}
+	wire, err := resp.Pack()
+	if err != nil {
+		t.Fatalf("pack CNAME response: %v", err)
+	}
+	return wire
+}
+
+func TestExtractAnswerCNAMEsHandlesCompressionAndMalformedPackets(t *testing.T) {
+	// 真实压缩指针多跳 CNAME 报文（dnsmessage.Pack 会自动对重复后缀写压缩指针）。
+	q := queryPacket(t, 0x42, "metrics.example.com.", dnsmessage.TypeA, false)
+	wire := buildCNAMEResponse(t, q, [][2]string{
+		{"metrics.example.com.", "edge.cdn.example.net."},
+		{"edge.cdn.example.net.", "tracker.adtech.net."},
+	}, "203.0.113.55", 300)
+
+	targets, err := extractAnswerCNAMEs(wire)
+	if err != nil {
+		t.Fatalf("extractAnswerCNAMEs: %v", err)
+	}
+	if len(targets) != 2 || targets[0] != "edge.cdn.example.net." || targets[1] != "tracker.adtech.net." {
+		t.Fatalf("targets = %v, want [edge.cdn.example.net. tracker.adtech.net.]", targets)
+	}
+
+	// 截断报文与循环压缩指针必须安全返回错误，不 panic、不死循环。
+	if _, err := extractAnswerCNAMEs(wire[:len(wire)-10]); err == nil {
+		t.Fatal("truncated packet must return error")
+	}
+	// 手工构造一个 Answer RDATA 指向自身偏移的循环压缩指针报文。
+	loop := make([]byte, 0, 64)
+	loop = append(loop,
+		0x00, 0x01, 0x81, 0x80, // ID + flags
+		0x00, 0x01, 0x00, 0x01, // QD=1, AN=1
+		0x00, 0x00, 0x00, 0x00, // NS=0, AR=0
+		0x01, 'a', 0x00, 0x00, 0x01, 0x00, 0x01, // Question: a. A IN (offset 12..19)
+		0xC0, 0x0C, // Answer owner: ptr to offset 12 ("a.")
+		0x00, 0x05, // Type CNAME
+		0x00, 0x01, // Class IN
+		0x00, 0x00, 0x00, 0x3C, // TTL 60
+		0x00, 0x02, // RDLENGTH 2
+	)
+	rdataOffset := len(loop)
+	loop = append(loop, byte(0xC0|(rdataOffset>>8)), byte(rdataOffset&0xFF)) // ptr to self!
+	if _, err := extractAnswerCNAMEs(loop); err == nil {
+		t.Fatal("circular compression pointer must return error without hanging")
+	}
+}
+
+func TestAdBlockCNAMECloakingBlocksSingleAndMultiHopWithoutPollutingCache(t *testing.T) {
+	upstream := &fakeUpstream{respond: func(query []byte) []byte {
+		return buildCNAMEResponse(t, query, [][2]string{
+			{"metrics.example.com.", "hop1.cdn.example.org."},
+			{"hop1.cdn.example.org.", "collector.adtech.net."},
+		}, "203.0.113.88", 300)
+	}}
+	adBlock := newAdBlockEngine(adblock.Rules{
+		ZeroAddress: []string{"adtech.net"},
+	})
+	engine := NewEngine(EngineOptions{Upstream: upstream, AdBlock: adBlock, RuleTTL: 60})
+
+	// 1. A 查询命中 CNAME 伪装：拦截返回 0.0.0.0，且记录 CNAME 目标到活动日志。
+	qA := queryPacket(t, 1, "metrics.example.com.", dnsmessage.TypeA, false)
+	resp, err := engine.Resolve(context.Background(), qA)
+	if err != nil {
+		t.Fatalf("resolve A: %v", err)
+	}
+	msg := parseAnswer(t, resp)
+	if msg.Header.RCode != dnsmessage.RCodeSuccess || len(msg.Answers) != 1 {
+		t.Fatalf("blocked A msg = %+v", msg)
+	}
+	if body, ok := msg.Answers[0].Body.(*dnsmessage.AResource); !ok || netip.AddrFrom4(body.A) != netip.MustParseAddr("0.0.0.0") {
+		t.Fatalf("blocked A answer = %+v, want 0.0.0.0", msg.Answers[0])
+	}
+	events := adBlock.RecentActivity()
+	if len(events) != 1 || events[0].Domain != "metrics.example.com" ||
+		events[0].CNAMETarget != "collector.adtech.net" || events[0].MatchedRule != "adtech.net" {
+		t.Fatalf("activity = %+v, want metrics.example.com -> collector.adtech.net (rule adtech.net)", events)
+	}
+
+	// 2. AAAA / HTTPS 查询命中 CNAME 伪装：返回 NXDOMAIN。
+	for _, qt := range []dnsmessage.Type{dnsmessage.TypeAAAA, typeHTTPS} {
+		q := queryPacket(t, 2, "metrics.example.com.", qt, false)
+		r, err := engine.Resolve(context.Background(), q)
+		if err != nil {
+			t.Fatalf("resolve %v: %v", qt, err)
+		}
+		if got := parseAnswer(t, r).Header.RCode; got != dnsmessage.RCodeNameError {
+			t.Fatalf("%v rcode = %v, want NXDOMAIN", qt, got)
+		}
+	}
+
+	// 3. 被 CNAME 拦截的应答不能污染缓存：把原域名加入白名单或关掉屏蔽后立刻正常解析！
+	adBlock.SetWhitelist([]string{"metrics.example.com"})
+	respAllowed, err := engine.Resolve(context.Background(), qA)
+	if err != nil {
+		t.Fatalf("resolve after whitelist: %v", err)
+	}
+	allowedMsg := parseAnswer(t, respAllowed)
+	foundUpstreamIP := false
+	for _, ans := range allowedMsg.Answers {
+		if a, ok := ans.Body.(*dnsmessage.AResource); ok && netip.AddrFrom4(a.A) == netip.MustParseAddr("203.0.113.88") {
+			foundUpstreamIP = true
+		}
+	}
+	if !foundUpstreamIP {
+		t.Fatalf("after whitelist, answers = %+v, want real upstream IP 203.0.113.88", allowedMsg.Answers)
+	}
+}
+
+func TestAdBlockCNAMECloakingRespectsLocalRulesWhitelistAndToggleAndCache(t *testing.T) {
+	upstream := &fakeUpstream{respond: func(query []byte) []byte {
+		return buildCNAMEResponse(t, query, [][2]string{
+			{"metrics.example.com.", "collector.adtech.net."},
+		}, "203.0.113.99", 300)
+	}}
+
+	// 1. 先在关闭广告屏蔽时查询一次，让 CNAME 应答进入本地缓存；随后开启广告屏蔽，
+	//    命中缓存时也必须立即被 CNAME 伪装检测拦住（不泄露旧缓存）。
+	adBlock := adblock.NewEngine()
+	adBlock.Apply(adblock.Rules{NXDomain: []string{"adtech.net"}}, false)
+	engine := NewEngine(EngineOptions{Upstream: upstream, AdBlock: adBlock})
+
+	q := queryPacket(t, 10, "metrics.example.com.", dnsmessage.TypeA, false)
+	first, err := engine.Resolve(context.Background(), q)
+	if err != nil {
+		t.Fatalf("first resolve (disabled): %v", err)
+	}
+	if parseAnswer(t, first).Header.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("disabled resolve failed")
+	}
+	adBlock.SetEnabled(true)
+	second, err := engine.Resolve(context.Background(), q)
+	if err != nil {
+		t.Fatalf("second resolve (enabled over cache): %v", err)
+	}
+	if got := parseAnswer(t, second).Header.RCode; got != dnsmessage.RCodeNameError {
+		t.Fatalf("cached CNAME cloaked response rcode = %v, want NXDOMAIN", got)
+	}
+
+	// 2. 关闭 CNAME 伪装独立开关后，放行。
+	adBlock.SetCNAMECloaking(false)
+	third, err := engine.Resolve(context.Background(), q)
+	if err != nil {
+		t.Fatalf("third resolve (cname off): %v", err)
+	}
+	if got := parseAnswer(t, third).Header.RCode; got != dnsmessage.RCodeSuccess {
+		t.Fatalf("with CNAME cloaking off, rcode = %v, want NOERROR", got)
+	}
+	adBlock.SetCNAMECloaking(true)
+
+	// 3. 本地 DNS 规则覆盖该域名（哪怕只有 IPv4 规则，查询 AAAA 也不该被 CNAME 拦截）。
+	engine.SetRules(rulesWith(t, "v1", rule(t, "r1", dnsrule.KindExact, "metrics.example.com", "127.0.0.1")))
+	qAAAA := queryPacket(t, 11, "metrics.example.com.", dnsmessage.TypeAAAA, false)
+	fourth, err := engine.Resolve(context.Background(), qAAAA)
+	if err != nil {
+		t.Fatalf("resolve AAAA with local IPv4 rule: %v", err)
+	}
+	if got := parseAnswer(t, fourth).Header.RCode; got != dnsmessage.RCodeSuccess {
+		t.Fatalf("local rule protected AAAA rcode = %v, want NOERROR", got)
+	}
+}
+
 // BenchmarkResolveWithAdBlock 记录广告屏蔽在查询路径上的开销。
 //
 // 只是把数字摆出来（不设门槛）：关着时应该与不接广告屏蔽一样；开着时多出
