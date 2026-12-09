@@ -944,7 +944,7 @@ func (s *Service) dueSourceIDs(now time.Time, interval time.Duration) []string {
 				continue
 			}
 		}
-		if source.LastFetchedAt == nil || now.Sub(*source.LastFetchedAt) >= interval {
+		if source.LastFetchedAt == nil || now.Sub(*source.LastFetchedAt) >= interval || !s.store.HasCache(source.ID) {
 			ids = append(ids, source.ID)
 		}
 	}

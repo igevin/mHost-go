@@ -1812,6 +1812,9 @@ func TestAutoRefreshChecksLastFetchedAtOnStartupAndAfterClockJump(t *testing.T) 
 	if err := store.Save(seed); err != nil {
 		t.Fatalf("seed state: %v", err)
 	}
+	if err := store.WriteCache("22222222-2222-4222-8222-222222222222", []byte("0.0.0.0 ads.example.com")); err != nil {
+		t.Fatalf("seed fresh cache: %v", err)
+	}
 
 	service, err := New(dir,
 		WithClock(nowFn),
@@ -1827,16 +1830,22 @@ func TestAutoRefreshChecksLastFetchedAtOnStartupAndAfterClockJump(t *testing.T) 
 	defer cancel()
 	service.StartAutoRefresh(ctx)
 
-	// 启动延迟后应自动补刷已过期的 stale，但不刷仍新鲜的 fresh。
+	// 启动延迟后应自动补刷已过期的 stale，但不刷仍新鲜且有缓存的 fresh。
 	waitFor(t, func() bool { return hitsStale.Load() >= 1 }, "stale source was not refreshed after startup delay")
 	time.Sleep(80 * time.Millisecond)
 	if got := hitsFresh.Load(); got != 0 {
-		t.Fatalf("fresh source hits = %d, want 0 while within interval", got)
+		t.Fatalf("fresh source hits = %d, want 0 while within interval and cached", got)
 	}
+
+	// 即使 fresh 的 LastFetchedAt 仍新鲜，若缓存文件丢失也应视为到期自动补刷。
+	if err := store.DeleteCache("22222222-2222-4222-8222-222222222222"); err != nil {
+		t.Fatalf("delete fresh cache: %v", err)
+	}
+	waitFor(t, func() bool { return hitsFresh.Load() >= 1 }, "fresh source with missing cache was not refetched")
 
 	// 模拟休眠/跨天：墙钟推进 25 小时，两个来源都到期，下一次巡检应全部刷新。
 	advanceClock(25 * time.Hour)
-	waitFor(t, func() bool { return hitsFresh.Load() >= 1 && hitsStale.Load() >= 2 }, "sources were not refreshed after wall-clock jump")
+	waitFor(t, func() bool { return hitsFresh.Load() >= 2 && hitsStale.Load() >= 2 }, "sources were not refreshed after wall-clock jump")
 }
 
 func TestAutoRefreshBacksOffFailedSources(t *testing.T) {

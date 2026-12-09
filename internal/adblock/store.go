@@ -339,6 +339,16 @@ func (s *Store) CachePath(sourceID string) (string, error) {
 	return filepath.Join(s.directory, CacheDirName, sourceID+CacheFileExtension), nil
 }
 
+// HasCache 报告该来源的缓存文件是否存在（不读取文件内容）。
+func (s *Store) HasCache(sourceID string) bool {
+	path, err := s.CachePath(sourceID)
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
 // ReadCache 读一个来源的缓存内容。从没抓过（文件不存在）时 ok 为 false。
 func (s *Store) ReadCache(sourceID string) (string, bool, error) {
 	path, err := s.CachePath(sourceID)

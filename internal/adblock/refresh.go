@@ -3,7 +3,6 @@ package adblock
 import (
 	"context"
 	"fmt"
-	"os"
 	"sync"
 	"time"
 )
@@ -58,7 +57,9 @@ type Refresher struct {
 	options RefresherOptions
 
 	// lastModMu 保护进程内按「sourceID + URL」记录的 Last-Modified 头（#184）。
-	// 不写入 adblock.json，确保与原版 mHost 的 JSON schema 100% 兼容。
+	// 为保持与原版 mHost 的 adblock.json schema 100% 兼容，该值不落盘：
+	// 对仅返回 Last-Modified（无 ETag）的来源，应用重启后首次到期刷新会做
+	// 一次全量拉取，之后在本次运行期内持续复用 If-Modified-Since。
 	lastModMu    sync.Mutex
 	lastModified map[string]string
 }
@@ -146,8 +147,7 @@ func (r *Refresher) RefreshWithOutcome(ctx context.Context, state *State, source
 // refresh 是 Refresh 的主体：成功路径更新记录，失败路径不动缓存。
 func (r *Refresher) refresh(ctx context.Context, source *Source) (RefreshOutcome, error) {
 	// 缓存路径由来源 id 拼出来，id 来自磁盘 —— 先确认它是 UUID（#117）。
-	cachePath, err := r.store.CachePath(source.ID)
-	if err != nil {
+	if _, err := r.store.CachePath(source.ID); err != nil {
 		return RefreshOutcome{}, err
 	}
 	if source.Format != FormatHosts && source.Format != FormatDomains {
@@ -158,7 +158,7 @@ func (r *Refresher) refresh(ctx context.Context, source *Source) (RefreshOutcome
 	// 304 没有 body，条件请求会让规则凭空消失。
 	etag := ""
 	ifModifiedSince := ""
-	if cacheExists(cachePath) {
+	if r.store.HasCache(source.ID) {
 		if source.ETag != nil {
 			etag = *source.ETag
 		}
@@ -263,11 +263,6 @@ func (r *Refresher) setLastModified(sourceID, rawURL, value string) {
 		return
 	}
 	r.lastModified[key] = value
-}
-
-func cacheExists(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && !info.IsDir()
 }
 
 // checkRuleLimit 校验规则数：来源自己的 override 优先，但不能突破绝对
