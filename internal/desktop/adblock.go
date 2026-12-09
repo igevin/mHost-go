@@ -631,11 +631,13 @@ func (m *AdBlockModel) AddWhitelist() {
 		if len(result.Added) > 0 || len(result.Skipped) > 0 || len(result.Invalid) > 1 {
 			m.WhitelistInput = strings.Join(badInputs, ", ")
 		}
+		headline := "The whitelist could not be changed"
 		msg := strings.Join(reasons, "; ")
 		if len(result.Added) > 0 {
-			msg = fmt.Sprintf("added %d, skipped invalid: %s", len(result.Added), msg)
+			headline = fmt.Sprintf("Added %d whitelist %s, skipped %d invalid",
+				len(result.Added), domainNoun(len(result.Added)), len(result.Invalid))
 		}
-		m.finish("The whitelist could not be changed", fmt.Errorf("%s", msg))
+		m.finish(headline, fmt.Errorf("%s", msg))
 		return
 	}
 	if len(result.Added) == 0 && len(result.Skipped) > 0 {
@@ -681,11 +683,13 @@ func (m *AdBlockModel) AddCustomBlocks() {
 		if len(result.Added) > 0 || len(result.Skipped) > 0 || len(result.Invalid) > 1 {
 			m.CustomBlockInput = strings.Join(badInputs, ", ")
 		}
+		headline := "Custom blocked domains could not be changed"
 		msg := strings.Join(reasons, "; ")
 		if len(result.Added) > 0 {
-			msg = fmt.Sprintf("added %d, skipped invalid: %s", len(result.Added), msg)
+			headline = fmt.Sprintf("Blocked %d %s, skipped %d invalid",
+				len(result.Added), domainNoun(len(result.Added)), len(result.Invalid))
 		}
-		m.finish("Custom blocked domains could not be changed", fmt.Errorf("%s", msg))
+		m.finish(headline, fmt.Errorf("%s", msg))
 		return
 	}
 	if len(result.Added) == 0 && len(result.Skipped) > 0 {
@@ -694,6 +698,13 @@ func (m *AdBlockModel) AddCustomBlocks() {
 	}
 	m.CustomBlockInput = ""
 	m.finish("", nil)
+}
+
+func domainNoun(n int) string {
+	if n == 1 {
+		return "domain"
+	}
+	return "domains"
 }
 
 // RemoveCustomBlock 从自定义手动屏蔽列表中移除一个域名（#187）。

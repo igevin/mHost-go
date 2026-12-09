@@ -70,6 +70,8 @@ type Rules struct {
 	ZeroAddress []string
 	// NXDomain 是「回 NXDOMAIN」的来源解析出的域名。
 	NXDomain []string
+	// CustomBlocks 是用户手动添加的自定义屏蔽域名（按 0.0.0.0 语义拦截，#187）。
+	CustomBlocks []string
 	// Whitelist 是白名单域名。
 	Whitelist []string
 }
@@ -154,11 +156,12 @@ func (s *ruleSet) matchRule(domain string) (string, bool) {
 
 // snapshot 是引擎发布的不可变快照：规则集与开关一起换。
 type snapshot struct {
-	enabled    bool
-	zeroAddr   *ruleSet
-	nxdomain   *ruleSet
-	whitelist  *ruleSet
-	blockRules int
+	enabled     bool
+	zeroAddr    *ruleSet
+	nxdomain    *ruleSet
+	customBlock *ruleSet
+	whitelist   *ruleSet
+	blockRules  int
 }
 
 // Engine 是拦截引擎。并发安全：查询路径无锁（原子读快照 + 原子计数器）。
@@ -185,9 +188,10 @@ func NewEngineWithActivityCapacity(capacity int) *Engine {
 		activity: newActivityRing(capacity),
 	}
 	engine.current.Store(&snapshot{
-		zeroAddr:  newRuleSet(nil),
-		nxdomain:  newRuleSet(nil),
-		whitelist: newRuleSet(nil),
+		zeroAddr:    newRuleSet(nil),
+		nxdomain:    newRuleSet(nil),
+		customBlock: newRuleSet(nil),
+		whitelist:   newRuleSet(nil),
 	})
 	return engine
 }
@@ -199,12 +203,14 @@ func NewEngineWithActivityCapacity(capacity int) *Engine {
 func (e *Engine) Apply(rules Rules, enabled bool) {
 	zeroAddr := newRuleSet(rules.ZeroAddress)
 	nxdomain := newRuleSet(rules.NXDomain)
+	customBlock := newRuleSet(rules.CustomBlocks)
 	next := &snapshot{
-		enabled:    enabled,
-		zeroAddr:   zeroAddr,
-		nxdomain:   nxdomain,
-		whitelist:  newRuleSet(rules.Whitelist),
-		blockRules: zeroAddr.len() + nxdomain.len(),
+		enabled:     enabled,
+		zeroAddr:    zeroAddr,
+		nxdomain:    nxdomain,
+		customBlock: customBlock,
+		whitelist:   newRuleSet(rules.Whitelist),
+		blockRules:  zeroAddr.len() + nxdomain.len() + customBlock.len(),
 	}
 	e.current.Store(next)
 }
@@ -225,11 +231,12 @@ func (e *Engine) SetEnabled(enabled bool) {
 			return
 		}
 		next := &snapshot{
-			enabled:    enabled,
-			zeroAddr:   current.zeroAddr,
-			nxdomain:   current.nxdomain,
-			whitelist:  current.whitelist,
-			blockRules: current.blockRules,
+			enabled:     enabled,
+			zeroAddr:    current.zeroAddr,
+			nxdomain:    current.nxdomain,
+			customBlock: current.customBlock,
+			whitelist:   current.whitelist,
+			blockRules:  current.blockRules,
 		}
 		if e.current.CompareAndSwap(current, next) {
 			return
@@ -249,11 +256,35 @@ func (e *Engine) SetWhitelist(domains []string) {
 			return
 		}
 		next := &snapshot{
-			enabled:    current.enabled,
-			zeroAddr:   current.zeroAddr,
-			nxdomain:   current.nxdomain,
-			whitelist:  whitelist,
-			blockRules: current.blockRules,
+			enabled:     current.enabled,
+			zeroAddr:    current.zeroAddr,
+			nxdomain:    current.nxdomain,
+			customBlock: current.customBlock,
+			whitelist:   whitelist,
+			blockRules:  current.blockRules,
+		}
+		if e.current.CompareAndSwap(current, next) {
+			return
+		}
+	}
+}
+
+// SetCustomBlocks 只换自定义屏蔽域名集合：来源屏蔽规则与白名单原样沿用
+// （不重读缓存、不重建几十万条来源规则，与 SetWhitelist 保持同一增量语义，#187）。
+func (e *Engine) SetCustomBlocks(domains []string) {
+	customBlock := newRuleSet(domains)
+	for {
+		current := e.current.Load()
+		if current == nil {
+			return
+		}
+		next := &snapshot{
+			enabled:     current.enabled,
+			zeroAddr:    current.zeroAddr,
+			nxdomain:    current.nxdomain,
+			customBlock: customBlock,
+			whitelist:   current.whitelist,
+			blockRules:  current.zeroAddr.len() + current.nxdomain.len() + customBlock.len(),
 		}
 		if e.current.CompareAndSwap(current, next) {
 			return
@@ -363,6 +394,15 @@ func evaluateSnapshot(snap *snapshot, domain string) Decision {
 			Enabled:     true,
 		}
 	}
+	if rule, ok := snap.customBlock.matchRule(name); ok {
+		return Decision{
+			Domain:      name,
+			Action:      ActionZeroAddress,
+			Reason:      ReasonZeroAddress,
+			MatchedRule: rule,
+			Enabled:     true,
+		}
+	}
 	return Decision{
 		Domain:  name,
 		Action:  ActionNone,
@@ -411,7 +451,7 @@ func (e *Engine) View() View {
 	}
 	return View{
 		Enabled:     snap.enabled,
-		ZeroAddress: snap.zeroAddr.len(),
+		ZeroAddress: snap.zeroAddr.len() + snap.customBlock.len(),
 		NXDomain:    snap.nxdomain.len(),
 		Whitelist:   snap.whitelist.len(),
 	}

@@ -321,9 +321,7 @@ func (s *Service) syncEngine() {
 	s.whitelistIssues = whitelistIssues
 	s.mu.Unlock()
 
-	if len(custom) > 0 {
-		rules.ZeroAddress = append(rules.ZeroAddress, custom...)
-	}
+	rules.CustomBlocks = custom
 	rules.Whitelist = whitelist
 	s.runBeforeEngineApply()
 	s.engine.Apply(rules, enabled)
@@ -530,6 +528,7 @@ func (s *Service) resumeFromTimer(gen uint64) {
 	if shouldNotify {
 		s.notifyEffectiveChange()
 	}
+	s.notifyPauseChange()
 }
 
 func (s *Service) stopPauseLocked() {
@@ -872,7 +871,6 @@ func (s *Service) AddCustomBlockBatch(raw string) (DomainBatchResult, error) {
 	}
 
 	var result DomainBatchResult
-	effectiveChanged := false
 	s.mu.Lock()
 	next := make([]string, len(s.customBlocks))
 	copy(next, s.customBlocks)
@@ -906,14 +904,27 @@ func (s *Service) AddCustomBlockBatch(raw string) (DomainBatchResult, error) {
 		return DomainBatchResult{}, fmt.Errorf("save custom blocked domains: %w", err)
 	}
 	s.customBlocks = next
-	effectiveChanged = s.state.Enabled && s.pausedUntil.IsZero()
+	effectiveChanged := s.state.Enabled && s.pausedUntil.IsZero()
 	s.mu.Unlock()
 
-	s.syncEngine()
+	s.applyCustomBlocks()
 	if effectiveChanged {
 		s.notifyEffectiveChange()
 	}
 	return result, nil
+}
+
+// applyCustomBlocks 增量更新引擎里的自定义屏蔽集合，不重读来源缓存（#187）。
+func (s *Service) applyCustomBlocks() {
+	s.engineMu.Lock()
+	defer s.engineMu.Unlock()
+
+	s.mu.Lock()
+	custom := append([]string(nil), s.customBlocks...)
+	s.mu.Unlock()
+
+	s.runBeforeEngineApply()
+	s.engine.SetCustomBlocks(custom)
 }
 
 // RemoveCustomBlock 从自定义手动屏蔽列表中移除一个域名（#187）。
@@ -945,7 +956,7 @@ func (s *Service) RemoveCustomBlock(raw string) error {
 	effectiveChanged := s.state.Enabled && s.pausedUntil.IsZero()
 	s.mu.Unlock()
 
-	s.syncEngine()
+	s.applyCustomBlocks()
 	if effectiveChanged {
 		s.notifyEffectiveChange()
 	}

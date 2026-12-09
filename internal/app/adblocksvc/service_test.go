@@ -2114,7 +2114,9 @@ func TestServiceRulesLimitOverrideValidationAndPersistence(t *testing.T) {
 func TestServiceTemporaryPauseAutoResumesAndDoesNotPersistOff(t *testing.T) {
 	service, _ := newServiceWithRules(t, 1)
 	var flushes atomic.Int32
+	var pauseExpired atomic.Int32
 	service.SetOnEffectiveChange(func() { flushes.Add(1) })
+	service.SetOnPauseChange(func() { pauseExpired.Add(1) })
 
 	// 关闭态不允许暂停。
 	if err := service.PauseFor(time.Minute); err == nil {
@@ -2149,11 +2151,11 @@ func TestServiceTemporaryPauseAutoResumesAndDoesNotPersistOff(t *testing.T) {
 		t.Fatal("syncEngine must keep engine disabled while temporarily paused")
 	}
 
-	// 到期自动恢复。
+	// 到期自动恢复：引擎重新启用、刷新系统缓存并触发 UI/托盘刷新回调。
 	waitFor(t, func() bool {
 		_, paused := service.PausedUntil()
-		return !paused && service.Engine().Enabled() && flushes.Load() >= 2
-	}, "temporary pause did not auto-resume")
+		return !paused && service.Engine().Enabled() && flushes.Load() >= 2 && pauseExpired.Load() >= 1
+	}, "temporary pause did not auto-resume and notify UI")
 
 	// 手动提前 Resume 立即恢复。
 	if err := service.PauseFor(10 * time.Minute); err != nil {
