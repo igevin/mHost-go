@@ -910,3 +910,44 @@ func TestSweepTemporariesLeavesOtherComponentsAlone(t *testing.T) {
 		}
 	}
 }
+
+// TestStoreCustomBlocksRoundTrip 自定义屏蔽域名存在独立侧车文件中，
+// 不修改 adblock.json 的字段结构，保持与原版 mHost 完全兼容（#187）。
+func TestStoreCustomBlocksRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+
+	// 缺失文件视为首次使用，返回空切片且无错误。
+	initial, issues, err := store.LoadCustomBlocks()
+	if err != nil || len(issues) != 0 || len(initial) != 0 {
+		t.Fatalf("initial = (%v, %+v, %v), want empty", initial, issues, err)
+	}
+
+	if err := store.SaveCustomBlocks([]string{"ads.example.com", "tracker.example.net"}); err != nil {
+		t.Fatalf("save custom blocks: %v", err)
+	}
+	// 不应触发创建或改动 adblock.json。
+	if _, err := os.Stat(store.StatePath()); !os.IsNotExist(err) {
+		t.Fatalf("SaveCustomBlocks must not touch adblock.json (stat err=%v)", err)
+	}
+
+	loaded, issues, err := store.LoadCustomBlocks()
+	if err != nil || len(issues) != 0 {
+		t.Fatalf("load custom blocks: issues=%+v err=%v", issues, err)
+	}
+	if len(loaded) != 2 || loaded[0] != "ads.example.com" || loaded[1] != "tracker.example.net" {
+		t.Fatalf("loaded = %v, want [ads.example.com tracker.example.net]", loaded)
+	}
+
+	// 损坏的自定义文件返回 warning 且不阻止主服务启动。
+	if err := os.WriteFile(store.CustomBlocksPath(), []byte("{not-json"), 0o600); err != nil {
+		t.Fatalf("corrupt custom file: %v", err)
+	}
+	corruptLoaded, corruptIssues, err := store.LoadCustomBlocks()
+	if err != nil {
+		t.Fatalf("corrupt custom file must not fail startup: %v", err)
+	}
+	if len(corruptLoaded) != 0 || len(corruptIssues) == 0 {
+		t.Fatalf("corrupt load = (%v, %+v), want empty + warning issue", corruptLoaded, corruptIssues)
+	}
+}

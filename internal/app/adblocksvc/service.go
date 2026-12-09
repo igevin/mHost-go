@@ -65,10 +65,24 @@ const defaultRefreshConcurrency = 3
 
 // SourceInput 是界面填进来的来源内容。
 type SourceInput struct {
-	Name     string
-	URL      string
-	Response adblock.Response
-	Format   adblock.Format
+	Name               string
+	URL                string
+	Response           adblock.Response
+	Format             adblock.Format
+	RulesLimitOverride *int
+}
+
+// InvalidDomainEntry 记录批量添加中校验失败的单条输入及原因（#187）。
+type InvalidDomainEntry struct {
+	Input  string
+	Reason string
+}
+
+// DomainBatchResult 汇总一次批量添加白名单或自定义屏蔽域名的处理结果（#187）。
+type DomainBatchResult struct {
+	Added   []string
+	Skipped []string
+	Invalid []InvalidDomainEntry
 }
 
 // Option 配置服务。
@@ -140,10 +154,15 @@ type Service struct {
 	checkInterval  time.Duration
 	failureBackoff time.Duration
 
-	// mu 保护 state 与三份 issues。
-	mu         sync.Mutex
-	state      adblock.State
-	loadIssues []adblock.Issue
+	// mu 保护 state、customBlocks、三份 issues 与临时暂停状态。
+	mu              sync.Mutex
+	state           adblock.State
+	customBlocks    []string
+	loadIssues      []adblock.Issue
+	pausedUntil     time.Time
+	pauseTimer      *time.Timer
+	pauseGen        uint64
+	pausedUntilNano atomic.Int64
 	// blockIssues 是上一次全量编译里与来源、缓存有关的问题；whitelistIssues
 	// 是白名单的问题。分开存：改白名单只重算白名单那一份，不重读缓存
 	// （#138）。
@@ -178,6 +197,10 @@ type Service struct {
 	// 单独一把 RWMutex 保护，调用时总在锁外，不与 mu/engineMu/compileMu 成环。
 	onEffectiveChangeMu sync.RWMutex
 	onEffectiveChange   func()
+
+	// onPauseChange 在临时暂停自动到期或变更时回调（用于唤醒 UI/托盘刷新，#187）。
+	onPauseChangeMu sync.RWMutex
+	onPauseChange   func()
 
 	autoMu     sync.Mutex
 	autoCancel context.CancelFunc
@@ -246,7 +269,19 @@ func New(dataDir string, options ...Option) (*Service, error) {
 			Detail: "set the interval on the Ad Blocking page",
 		})
 	}
+	customBlocks, customIssues, err := service.store.LoadCustomBlocks()
+	if err != nil {
+		loadIssues = append(loadIssues, adblock.Issue{
+			Code:     "custom_blocks_unreadable",
+			Severity: adblock.SeverityWarning,
+			Message:  "The custom blocked domains list could not be read.",
+			Detail:   err.Error(),
+		})
+	} else {
+		loadIssues = append(loadIssues, customIssues...)
+	}
 	service.state = state
+	service.customBlocks = customBlocks
 	service.loadIssues = append(loadIssues, issues...)
 	service.syncEngine()
 	return service, nil
@@ -273,19 +308,20 @@ func (s *Service) syncEngine() {
 	rules, issues := s.compile(s.store, state)
 	blockIssues, _ := splitIssues(issues)
 
-	// 编译期间状态可能又变了：开关与白名单必须在**最新**状态上取，屏蔽规则
-	// 用这次编译的结果（缓存是这次编译读的；期间来源变了会有下一次编译跟
-	// 上）。
+	// 编译期间状态可能又变了：开关、白名单与自定义屏蔽必须在**最新**状态上取，
+	// 屏蔽规则用这次编译的结果（缓存是这次编译读的；期间来源变了会有下一次编译跟上）。
 	s.engineMu.Lock()
 	defer s.engineMu.Unlock()
 	s.mu.Lock()
 	current := s.state
-	enabled := current.Enabled
+	enabled := current.Enabled && s.pausedUntil.IsZero()
+	custom := append([]string(nil), s.customBlocks...)
 	whitelist, whitelistIssues := adblock.CompileWhitelist(current)
 	s.blockIssues = blockIssues
 	s.whitelistIssues = whitelistIssues
 	s.mu.Unlock()
 
+	rules.CustomBlocks = custom
 	rules.Whitelist = whitelist
 	s.runBeforeEngineApply()
 	s.engine.Apply(rules, enabled)
@@ -298,12 +334,12 @@ func (s *Service) runBeforeEngineApply() {
 	}
 }
 
-// applyEnabled 把引擎的开关对齐到最新状态。
+// applyEnabled 把引擎的开关对齐到最新状态（兼顾临时暂停态）。
 func (s *Service) applyEnabled() {
 	s.engineMu.Lock()
 	defer s.engineMu.Unlock()
 	s.mu.Lock()
-	enabled := s.state.Enabled
+	enabled := s.state.Enabled && s.pausedUntil.IsZero()
 	s.mu.Unlock()
 	s.runBeforeEngineApply()
 	s.engine.SetEnabled(enabled)
@@ -381,11 +417,18 @@ func (s *Service) Issues() []adblock.Issue {
 
 // SetOnEffectiveChange 设置（或清除）「裁决结果发生变化」后的通知回调（#183）。
 //
-// 用于在服务与 DNS 运行时分步组装的场景（如 alphaboot）后置接线。
+// 回调总在所有内部锁之外执行，用于驱动 DNS 运行时刷新系统 DNS 缓存。
 func (s *Service) SetOnEffectiveChange(fn func()) {
 	s.onEffectiveChangeMu.Lock()
 	s.onEffectiveChange = fn
 	s.onEffectiveChangeMu.Unlock()
+}
+
+// SetOnPauseChange 设置临时暂停到期自动恢复时的通知回调（用于唤醒 UI/托盘，#187）。
+func (s *Service) SetOnPauseChange(fn func()) {
+	s.onPauseChangeMu.Lock()
+	s.onPauseChange = fn
+	s.onPauseChangeMu.Unlock()
 }
 
 // notifyEffectiveChange 在锁外触发有效变更回调。
@@ -398,23 +441,129 @@ func (s *Service) notifyEffectiveChange() {
 	}
 }
 
+func (s *Service) notifyPauseChange() {
+	s.onPauseChangeMu.RLock()
+	fn := s.onPauseChange
+	s.onPauseChangeMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// PausedUntil 无锁返回当前是否处于临时暂停状态以及预计恢复时间（#187）。
+func (s *Service) PausedUntil() (time.Time, bool) {
+	nano := s.pausedUntilNano.Load()
+	if nano == 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(0, nano), true
+}
+
+// PauseFor 临时暂停广告屏蔽指定时长（仅内存生效，不把 adblock.json 改为关闭，#187）。
+// 到期后自动恢复引擎并刷新系统 DNS 缓存。
+func (s *Service) PauseFor(duration time.Duration) error {
+	if duration <= 0 {
+		return errors.New("pause duration must be positive")
+	}
+	if s.closed.Load() {
+		return errors.New("the ad block service is closed")
+	}
+	s.mu.Lock()
+	if !s.state.Enabled {
+		s.mu.Unlock()
+		return errors.New("ad blocking is already off")
+	}
+	wasEffective := s.pausedUntil.IsZero()
+	if s.pauseTimer != nil {
+		s.pauseTimer.Stop()
+	}
+	s.pauseGen++
+	gen := s.pauseGen
+	until := s.now().Add(duration)
+	s.pausedUntil = until
+	s.pausedUntilNano.Store(until.UnixNano())
+	s.pauseTimer = time.AfterFunc(duration, func() {
+		s.resumeFromTimer(gen)
+	})
+	s.mu.Unlock()
+
+	s.applyEnabled()
+	if wasEffective {
+		s.notifyEffectiveChange()
+	}
+	return nil
+}
+
+// Resume 手动提前结束临时暂停并立即恢复广告屏蔽（#187）。
+func (s *Service) Resume() {
+	s.mu.Lock()
+	if s.pausedUntil.IsZero() {
+		s.mu.Unlock()
+		return
+	}
+	s.stopPauseLocked()
+	shouldNotify := s.state.Enabled
+	s.mu.Unlock()
+
+	s.applyEnabled()
+	if shouldNotify {
+		s.notifyEffectiveChange()
+	}
+}
+
+func (s *Service) resumeFromTimer(gen uint64) {
+	if s.closed.Load() {
+		return
+	}
+	s.mu.Lock()
+	if s.pauseGen != gen || s.pausedUntil.IsZero() {
+		s.mu.Unlock()
+		return
+	}
+	s.stopPauseLocked()
+	shouldNotify := s.state.Enabled
+	s.mu.Unlock()
+
+	s.applyEnabled()
+	if shouldNotify {
+		s.notifyEffectiveChange()
+	}
+	s.notifyPauseChange()
+}
+
+func (s *Service) stopPauseLocked() {
+	if s.pauseTimer != nil {
+		s.pauseTimer.Stop()
+		s.pauseTimer = nil
+	}
+	s.pauseGen++
+	s.pausedUntil = time.Time{}
+	s.pausedUntilNano.Store(0)
+}
+
 // SetEnabled 开或关广告屏蔽。
 //
 // 走增量路径：只换引擎的开关，规则原样沿用（不重读缓存、不重建规则集，
 // #138）。开关是用户最常点的按钮，规则可能有几十万条。
 func (s *Service) SetEnabled(enabled bool) error {
-	changed := false
+	wasEnabled := false
 	if err := s.commitState(func(state *adblock.State) error {
-		if state.Enabled != enabled {
-			changed = true
-			state.Enabled = enabled
-		}
+		wasEnabled = state.Enabled
+		state.Enabled = enabled
 		return nil
 	}); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	wasPaused := !s.pausedUntil.IsZero()
+	if wasPaused {
+		s.stopPauseLocked()
+	}
+	s.mu.Unlock()
+
 	s.applyEnabled()
-	if changed {
+	wasEffective := wasEnabled && !wasPaused
+	if wasEffective != enabled {
 		s.notifyEffectiveChange()
 	}
 	return nil
@@ -468,12 +617,13 @@ func (s *Service) AddSource(input SourceInput) (adblock.Source, error) {
 	var created adblock.Source
 	err = s.commit(func(state *adblock.State) error {
 		created = adblock.Source{
-			ID:       s.newID(),
-			Name:     normalized.Name,
-			URL:      normalized.URL,
-			Enabled:  true,
-			Response: normalized.Response,
-			Format:   normalized.Format,
+			ID:                 s.newID(),
+			Name:               normalized.Name,
+			URL:                normalized.URL,
+			Enabled:            true,
+			Response:           normalized.Response,
+			Format:             normalized.Format,
+			RulesLimitOverride: cloneIntPtr(normalized.RulesLimitOverride),
 		}
 		state.Sources = append(state.Sources, created)
 		return nil
@@ -532,6 +682,7 @@ func (s *Service) UpdateSource(sourceID string, input SourceInput) error {
 		source.URL = normalized.URL
 		source.Response = normalized.Response
 		source.Format = normalized.Format
+		source.RulesLimitOverride = cloneIntPtr(normalized.RulesLimitOverride)
 		return nil
 	}); err != nil {
 		if !dropCache {
@@ -648,6 +799,174 @@ func (s *Service) applyWhitelist() {
 	s.mu.Lock()
 	s.whitelistIssues = issues
 	s.mu.Unlock()
+}
+
+// AddWhitelistBatch 解析多行/逗号/空白分隔的域名并批量加入白名单（#187）。
+// 合法新条目一次原子落盘并刷新白名单引擎；重复条目记入 Skipped，非法条目记入 Invalid。
+func (s *Service) AddWhitelistBatch(raw string) (DomainBatchResult, error) {
+	tokens := splitDomainBatchTokens(raw)
+	if len(tokens) == 0 {
+		return DomainBatchResult{}, errors.New("invalid whitelist entry: domain is empty")
+	}
+
+	var result DomainBatchResult
+	effectiveChanged := false
+	err := s.commitState(func(state *adblock.State) error {
+		existing := make(map[string]struct{}, len(state.Whitelist))
+		for _, item := range state.Whitelist {
+			existing[item] = struct{}{}
+		}
+		for _, token := range tokens {
+			domain, normErr := adblock.NormalizeDomain(token)
+			if normErr != nil {
+				result.Invalid = append(result.Invalid, InvalidDomainEntry{
+					Input:  token,
+					Reason: normErr.Error(),
+				})
+				continue
+			}
+			if _, dup := existing[domain]; dup {
+				result.Skipped = append(result.Skipped, domain)
+				continue
+			}
+			existing[domain] = struct{}{}
+			state.Whitelist = append(state.Whitelist, domain)
+			result.Added = append(result.Added, domain)
+		}
+		if len(result.Added) == 0 {
+			// 没有需要落盘的变更：用哨兵错误跳过无谓写盘。
+			return errNoopBatch
+		}
+		effectiveChanged = state.Enabled && s.pausedUntil.IsZero()
+		return nil
+	})
+	if err != nil && !errors.Is(err, errNoopBatch) {
+		return result, err
+	}
+	if len(result.Added) > 0 {
+		s.applyWhitelist()
+		if effectiveChanged {
+			s.notifyEffectiveChange()
+		}
+	}
+	return result, nil
+}
+
+var errNoopBatch = errors.New("no batch changes to persist")
+
+// CustomBlocks 返回自定义手动屏蔽域名列表的拷贝（#187）。
+func (s *Service) CustomBlocks() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, len(s.customBlocks))
+	copy(out, s.customBlocks)
+	return out
+}
+
+// AddCustomBlockBatch 批量添加自定义手动屏蔽域名，写入独立侧车文件并同步引擎（#187）。
+func (s *Service) AddCustomBlockBatch(raw string) (DomainBatchResult, error) {
+	tokens := splitDomainBatchTokens(raw)
+	if len(tokens) == 0 {
+		return DomainBatchResult{}, errors.New("invalid blocked domain: domain is empty")
+	}
+
+	var result DomainBatchResult
+	s.mu.Lock()
+	next := make([]string, len(s.customBlocks))
+	copy(next, s.customBlocks)
+	existing := make(map[string]struct{}, len(next))
+	for _, item := range next {
+		existing[item] = struct{}{}
+	}
+	for _, token := range tokens {
+		domain, normErr := adblock.NormalizeDomain(token)
+		if normErr != nil {
+			result.Invalid = append(result.Invalid, InvalidDomainEntry{
+				Input:  token,
+				Reason: normErr.Error(),
+			})
+			continue
+		}
+		if _, dup := existing[domain]; dup {
+			result.Skipped = append(result.Skipped, domain)
+			continue
+		}
+		existing[domain] = struct{}{}
+		next = append(next, domain)
+		result.Added = append(result.Added, domain)
+	}
+	if len(result.Added) == 0 {
+		s.mu.Unlock()
+		return result, nil
+	}
+	if err := s.store.SaveCustomBlocks(next); err != nil {
+		s.mu.Unlock()
+		return DomainBatchResult{}, fmt.Errorf("save custom blocked domains: %w", err)
+	}
+	s.customBlocks = next
+	effectiveChanged := s.state.Enabled && s.pausedUntil.IsZero()
+	s.mu.Unlock()
+
+	s.applyCustomBlocks()
+	if effectiveChanged {
+		s.notifyEffectiveChange()
+	}
+	return result, nil
+}
+
+// applyCustomBlocks 增量更新引擎里的自定义屏蔽集合，不重读来源缓存（#187）。
+func (s *Service) applyCustomBlocks() {
+	s.engineMu.Lock()
+	defer s.engineMu.Unlock()
+
+	s.mu.Lock()
+	custom := append([]string(nil), s.customBlocks...)
+	s.mu.Unlock()
+
+	s.runBeforeEngineApply()
+	s.engine.SetCustomBlocks(custom)
+}
+
+// RemoveCustomBlock 从自定义手动屏蔽列表中移除一个域名（#187）。
+func (s *Service) RemoveCustomBlock(raw string) error {
+	domain, err := adblock.NormalizeDomain(raw)
+	if err != nil {
+		return fmt.Errorf("invalid blocked domain: %w", err)
+	}
+	s.mu.Lock()
+	idx := -1
+	for i, existing := range s.customBlocks {
+		if existing == domain {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.mu.Unlock()
+		return fmt.Errorf("%q is not in the custom blocked list", domain)
+	}
+	next := make([]string, 0, len(s.customBlocks)-1)
+	next = append(next, s.customBlocks[:idx]...)
+	next = append(next, s.customBlocks[idx+1:]...)
+	if err := s.store.SaveCustomBlocks(next); err != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("save custom blocked domains: %w", err)
+	}
+	s.customBlocks = next
+	effectiveChanged := s.state.Enabled && s.pausedUntil.IsZero()
+	s.mu.Unlock()
+
+	s.applyCustomBlocks()
+	if effectiveChanged {
+		s.notifyEffectiveChange()
+	}
+	return nil
+}
+
+func splitDomainBatchTokens(raw string) []string {
+	return strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '\n' || r == '\r' || r == ',' || r == ';' || r == ' ' || r == '\t'
+	})
 }
 
 // RemoveWhitelist 把一个域名从白名单里去掉。
@@ -1021,9 +1340,13 @@ func (s *Service) StartAutoRefresh(ctx context.Context) {
 	}()
 }
 
-// Close 停掉后台刷新并等待其退出。可以重复调用。
+// Close 停掉后台刷新与临时暂停计时器并等待后台刷新退出。可以重复调用。
 func (s *Service) Close() {
 	s.closed.Store(true)
+
+	s.mu.Lock()
+	s.stopPauseLocked()
+	s.mu.Unlock()
 
 	s.autoMu.Lock()
 	cancel := s.autoCancel
@@ -1115,10 +1438,23 @@ func (s *Service) commit(mutate func(*adblock.State) error) error {
 // normalizeSourceInput 校验界面填进来的来源内容。
 func normalizeSourceInput(input SourceInput) (SourceInput, error) {
 	normalized := SourceInput{
-		Name:     strings.TrimSpace(input.Name),
-		URL:      strings.TrimSpace(input.URL),
-		Response: input.Response,
-		Format:   input.Format,
+		Name:               strings.TrimSpace(input.Name),
+		URL:                strings.TrimSpace(input.URL),
+		Response:           input.Response,
+		Format:             input.Format,
+		RulesLimitOverride: cloneIntPtr(input.RulesLimitOverride),
+	}
+	if normalized.RulesLimitOverride != nil {
+		limit := *normalized.RulesLimitOverride
+		if limit < 1 {
+			return SourceInput{}, fmt.Errorf("the rules limit must be at least 1, got %d", limit)
+		}
+		if limit > adblock.AbsoluteMaxRulesPerSource {
+			return SourceInput{}, fmt.Errorf(
+				"the rules limit cannot exceed %d, got %d",
+				adblock.AbsoluteMaxRulesPerSource, limit,
+			)
+		}
 	}
 	if normalized.Name == "" {
 		return SourceInput{}, errors.New("the source name is empty")
@@ -1155,6 +1491,14 @@ func clampAutoRefreshHours(hours int) int {
 		return maxAutoRefreshHours
 	}
 	return hours
+}
+
+func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 func indexOfSource(state *adblock.State, sourceID string) int {

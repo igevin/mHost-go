@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/igevin/mHost-go/internal/adblock"
@@ -370,6 +371,68 @@ func TestAlphaModelTraySnapshotAndSwitchHostsProfile(t *testing.T) {
 	}
 	if model.SelectedNav != navDNS {
 		t.Fatalf("SelectedNav after failed tray DNS action = %d, want navDNS", model.SelectedNav)
+	}
+}
+
+// TestTrayAdBlockHonestStatusAndTemporaryPause 验证托盘诚实表达「AdBlock 已开但
+// DNS 模式未开」的依赖状态，并提供临时暂停与提前恢复快捷菜单项（#187）。
+func TestTrayAdBlockHonestStatusAndTemporaryPause(t *testing.T) {
+	// 1. AdBlock 开启但 DNS 模式关闭：必须诚实提示 waiting for DNS Mode。
+	snapWaiting := traySnapshot{
+		AppName:          "mHost-go",
+		DNSAvailable:     true,
+		DNSState:         dnsstatus.DisplayOff,
+		AdBlockAvailable: true,
+		AdBlockEnabled:   true,
+	}
+	itemsWaiting := buildTrayMenuItems(snapWaiting, trayActions{})
+	if item := findMenuItemByLabel(itemsWaiting, "Ad Blocking: On (waiting for DNS Mode)"); item == nil || !item.Disabled {
+		t.Fatalf("missing honest waiting status in tray menu: %+v", itemsWaiting)
+	}
+
+	// 2. AdBlock 开启且 DNS 运行中：显示 On，并提供 Pause Ad Blocking 子菜单（5/10/15/30 min）。
+	var pausedFor time.Duration
+	var resumed bool
+	actions := trayActions{
+		PauseAdBlock:  func(d time.Duration) { pausedFor = d },
+		ResumeAdBlock: func() { resumed = true },
+	}
+	snapOn := traySnapshot{
+		AppName:          "mHost-go",
+		DNSAvailable:     true,
+		DNSState:         dnsstatus.DisplayRunning,
+		AdBlockAvailable: true,
+		AdBlockEnabled:   true,
+	}
+	itemsOn := buildTrayMenuItems(snapOn, actions)
+	if item := findMenuItemByLabel(itemsOn, "Ad Blocking: On"); item == nil || !item.Disabled {
+		t.Fatalf("missing Ad Blocking: On summary: %+v", itemsOn)
+	}
+	pauseMenu := findMenuItemByLabel(itemsOn, "Pause Ad Blocking")
+	if pauseMenu == nil || len(pauseMenu.Submenu) != 4 {
+		t.Fatalf("Pause Ad Blocking submenu invalid: %+v", pauseMenu)
+	}
+	// 点击 "For 10 minutes"（第 2 项）。
+	pauseMenu.Submenu[1].Click(pauseMenu.Submenu[1], nil)
+	if pausedFor != 10*time.Minute {
+		t.Fatalf("pausedFor = %v, want 10m", pausedFor)
+	}
+
+	// 3. 暂停期间显示剩余分钟与 Resume Ad Blocking 快捷项。
+	snapPaused := snapOn
+	snapPaused.AdBlockPaused = true
+	snapPaused.AdBlockPausedMinutes = 10
+	itemsPaused := buildTrayMenuItems(snapPaused, actions)
+	if item := findMenuItemByLabel(itemsPaused, "Ad Blocking: Paused (10 min left)"); item == nil || !item.Disabled {
+		t.Fatalf("missing paused summary with remaining minutes: %+v", itemsPaused)
+	}
+	resumeItem := findMenuItemByLabel(itemsPaused, "Resume Ad Blocking")
+	if resumeItem == nil || resumeItem.Click == nil {
+		t.Fatalf("missing Resume Ad Blocking item: %+v", itemsPaused)
+	}
+	resumeItem.Click(resumeItem, nil)
+	if !resumed {
+		t.Fatal("Resume Ad Blocking did not invoke ResumeAdBlock")
 	}
 }
 

@@ -3,6 +3,7 @@ package desktop
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -39,6 +40,7 @@ func (m *AdBlockModel) View(c *ui.Context) {
 			m.statusCard(c)
 			m.sourcesCard(c)
 			m.whitelistCard(c)
+			m.customBlocksCard(c)
 			m.domainCheckCard(c)
 			m.statsCard(c)
 			m.activityCard(c)
@@ -78,7 +80,29 @@ func (m *AdBlockModel) statusCard(c *ui.Context) {
 				m.SetEnabled(enabled)
 			}
 			ui.Text(c, "Blocking applies to domains looked up through this app.").
-				FontSize(fontCaption).TextColor(theme.TextMuted)
+				FontSize(fontCaption).TextColor(theme.TextMuted).Grow(1).MinWidth(0)
+			if m.State.Enabled {
+				if m.IsPaused() {
+					if ui.Button(c, "Resume Now").Disabled(m.BusyLabel != "").Clicked() {
+						m.ResumePause()
+					}
+				} else {
+					ui.MenuButton(c, "Pause…", func(menu *ui.Menu) {
+						if menu.Item("Pause for 5 minutes").Chosen() {
+							m.PauseFor(5 * time.Minute)
+						}
+						if menu.Item("Pause for 10 minutes").Chosen() {
+							m.PauseFor(10 * time.Minute)
+						}
+						if menu.Item("Pause for 15 minutes").Chosen() {
+							m.PauseFor(15 * time.Minute)
+						}
+						if menu.Item("Pause for 30 minutes").Chosen() {
+							m.PauseFor(30 * time.Minute)
+						}
+					}).Disabled(m.BusyLabel != "")
+				}
+			}
 		})
 
 		// 自动刷新：复选框 + 间隔输入框（没勾选时禁用），Enter 提交。
@@ -138,6 +162,9 @@ func (m *AdBlockModel) sourcesCard(c *ui.Context) {
 				// 其余动作进菜单：与 Hosts / DNS 页的「Profile actions」同一
 				// 套惯例，一行里不再平铺三个按钮。
 				ui.MenuButton(c, "Source actions", func(menu *ui.Menu) {
+					if menu.Item("Edit…").Disabled(m.BusyLabel != "").Chosen() {
+						m.OpenEditSource(source.ID)
+					}
 					if menu.Item("Refresh").Disabled(m.BusyLabel != "").Chosen() {
 						m.RefreshSource(source.ID)
 					}
@@ -160,11 +187,20 @@ func (m *AdBlockModel) addSourceDialog(c *ui.Context) {
 		return
 	}
 	open := true
+	editing := m.EditingSourceID != ""
+	dialogTitle := "Add a Source"
+	dialogSubtitle := "Choose a popular list or paste the address of your own."
+	submitLabel := "Add"
+	if editing {
+		dialogTitle = "Edit Source"
+		dialogSubtitle = "Update the list name, address, or advanced limits."
+		submitLabel = "Save"
+	}
 	ui.Modal(c, &open, func() {
 		theme := c.Theme()
 		ui.Column(c).Width(480).Gap(12).Padding(16).Children(func() {
-			ui.Text(c, "Add a Source").FontSize(fontTitle).Bold()
-			ui.Text(c, "Choose a popular list or paste the address of your own.").
+			ui.Text(c, dialogTitle).FontSize(fontTitle).Bold()
+			ui.Text(c, dialogSubtitle).
 				FontSize(fontSecondary).TextColor(theme.TextMuted)
 			name := ui.TextInput(c, &m.NewName).AutoFocus().Placeholder("Name")
 			nameSubmitted := name.Submitted()
@@ -201,38 +237,46 @@ func (m *AdBlockModel) addSourceDialog(c *ui.Context) {
 						m.NewResponse = adblock.ResponseNXDomain
 					}
 				})
-			})
-
-			ui.Text(c, "Popular lists").FontSize(fontSecondary).Bold()
-			ui.Column(c).Gap(6).Children(func() {
-				for _, preset := range adblock.PresetSources() {
-					added := m.HasSourceURL(preset.URL)
-					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-							ui.Text(c, preset.Name).FontSize(fontBody).MinWidth(0)
-							ui.Text(c, preset.Description).FontSize(fontCaption).TextColor(theme.TextMuted).MinWidth(0)
-						})
-						label := "Use"
-						if added {
-							label = "Added"
-						}
-						if ui.Button(c, label).Disabled(added || m.BusyLabel != "").Clicked() {
-							m.AddPreset(preset)
-						}
-					})
+				ui.Text(c, "Maximum rules per list (leave empty for default 500,000; up to 2,000,000)").
+					FontSize(fontCaption).TextColor(theme.TextMuted)
+				limitInput := ui.TextInput(c, &m.NewRulesLimit).Placeholder("500000")
+				if limitInput.Submitted() {
+					submitted = true
 				}
 			})
+
+			if !editing {
+				ui.Text(c, "Popular lists").FontSize(fontSecondary).Bold()
+				ui.Column(c).Gap(6).Children(func() {
+					for _, preset := range adblock.PresetSources() {
+						added := m.HasSourceURL(preset.URL)
+						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+							ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+								ui.Text(c, preset.Name).FontSize(fontBody).MinWidth(0)
+								ui.Text(c, preset.Description).FontSize(fontCaption).TextColor(theme.TextMuted).MinWidth(0)
+							})
+							label := "Use"
+							if added {
+								label = "Added"
+							}
+							if ui.Button(c, label).Disabled(added || m.BusyLabel != "").Clicked() {
+								m.AddPreset(preset)
+							}
+						})
+					}
+				})
+			}
 
 			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 				if ui.Button(c, "Cancel").Clicked() {
 					m.CancelAddSource()
 				}
-				if ui.PrimaryButton(c, "Add").Disabled(m.BusyLabel != "" || !m.canAddSource()).Clicked() {
-					m.AddSource()
+				if ui.PrimaryButton(c, submitLabel).Disabled(m.BusyLabel != "" || !m.canAddSource()).Clicked() {
+					m.SaveSource()
 				}
 			})
 			if submitted && m.canAddSource() {
-				m.AddSource()
+				m.SaveSource()
 			}
 		})
 	})
@@ -241,17 +285,23 @@ func (m *AdBlockModel) addSourceDialog(c *ui.Context) {
 	}
 }
 
-// whitelistCard 是白名单：这些域名永远放行。
+// whitelistCard 是白名单：这些域名永远放行，支持批量粘贴添加与关键字筛选（#187）。
 func (m *AdBlockModel) whitelistCard(c *ui.Context) {
 	theme := c.Theme()
 	card(c).Children(func() {
 		ui.Text(c, "Whitelist").FontSize(fontCardTitle).Bold()
-		ui.Text(c, "Domains on the whitelist are never blocked, even when a source lists them.").
+		ui.Text(c, "Domains on the whitelist are never blocked, even when a source lists them. Separate multiple domains with commas or new lines.").
 			FontSize(fontSecondary).TextColor(theme.TextMuted)
+		if len(m.State.Whitelist) > 0 || m.WhitelistFilter != "" {
+			ui.TextInput(c, &m.WhitelistFilter).Placeholder("Filter whitelist…")
+		}
+		filtered := m.FilteredWhitelist()
 		if len(m.State.Whitelist) == 0 {
 			ui.Text(c, "The whitelist is empty.").FontSize(fontSecondary).TextColor(theme.TextMuted)
+		} else if len(filtered) == 0 {
+			ui.Text(c, "No whitelist entries match this filter.").FontSize(fontSecondary).TextColor(theme.TextMuted)
 		}
-		for _, domain := range m.State.Whitelist {
+		for _, domain := range filtered {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, domain).FontSize(fontBody).Grow(1).MinWidth(0)
 				if ui.Button(c, "Remove").Disabled(m.BusyLabel != "").Clicked() {
@@ -260,11 +310,44 @@ func (m *AdBlockModel) whitelistCard(c *ui.Context) {
 			})
 		}
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			input := ui.TextInput(c, &m.WhitelistInput).Placeholder("example.com").Grow(1)
+			input := ui.TextInput(c, &m.WhitelistInput).Placeholder("example.com, cdn.example.com").Grow(1)
 			canAdd := m.BusyLabel == "" && strings.TrimSpace(m.WhitelistInput) != ""
 			if ui.Button(c, "Add").Disabled(!canAdd).Clicked() || (input.Submitted() && canAdd) {
 				m.AddWhitelist()
 			}
+		})
+	})
+}
+
+// customBlocksCard 是可折叠的自定义手动屏蔽域名卡片（#187）。
+func (m *AdBlockModel) customBlocksCard(c *ui.Context) {
+	theme := c.Theme()
+	header := "Custom blocked domains"
+	if len(m.CustomBlocks) > 0 {
+		header = fmt.Sprintf("Custom blocked domains (%s)", formatCount(len(m.CustomBlocks)))
+	}
+	card(c).Children(func() {
+		ui.Collapsible(c, header, &m.CustomBlocksOpen, func() {
+			ui.Text(c, "Block specific domains manually without subscribing to a list. Separate multiple domains with commas or new lines.").
+				FontSize(fontSecondary).TextColor(theme.TextMuted)
+			if len(m.CustomBlocks) == 0 {
+				ui.Text(c, "No custom blocked domains yet.").FontSize(fontSecondary).TextColor(theme.TextMuted)
+			}
+			for _, domain := range m.CustomBlocks {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, domain).FontSize(fontBody).Grow(1).MinWidth(0)
+					if ui.Button(c, "Unblock").Disabled(m.BusyLabel != "").Clicked() {
+						m.RemoveCustomBlock(domain)
+					}
+				})
+			}
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				input := ui.TextInput(c, &m.CustomBlockInput).Placeholder("ads.example.com, tracker.example.net").Grow(1)
+				canBlock := m.BusyLabel == "" && strings.TrimSpace(m.CustomBlockInput) != ""
+				if ui.Button(c, "Block").Disabled(!canBlock).Clicked() || (input.Submitted() && canBlock) {
+					m.AddCustomBlocks()
+				}
+			})
 		})
 	})
 }
@@ -391,10 +474,13 @@ func (m *AdBlockModel) unavailableCard(c *ui.Context) {
 	})
 }
 
-// lightState 是状态灯：开着且真的在拦才是绿色。
+// lightState 是状态灯：开着且真的在拦才是绿色；临时暂停时显示琥珀色提醒。
 func (m *AdBlockModel) lightState() lightState {
 	if m.Service == nil || !m.State.Enabled {
 		return lightMuted
+	}
+	if m.IsPaused() {
+		return lightWarning
 	}
 	if !m.dnsRunning() || m.Rules.ZeroAddress+m.Rules.NXDomain == 0 {
 		return lightWarning
