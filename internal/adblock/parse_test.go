@@ -445,3 +445,113 @@ func TestDroppedRulesCountsOnlyWhatWasReallyMissed(t *testing.T) {
 		t.Fatalf("warning = %q, want none", ParseWarning(result))
 	}
 }
+
+// —— Adblock DNS 语法（||domain^、! 注释、[Adblock Plus] 头）与预设源（#185）——
+
+func TestParseAdblockDNSSyntax(t *testing.T) {
+	content := `[Adblock Plus 2.0]
+! Title: OISD Sample
+! Last modified: 2026-12-09
+!
+||ads.example.com^
+||TRACKER.Example.com^$important
+||drop-me.example.com^
+@@||drop-me.example.com^
+bare.example.com # inline comment
+`
+	result := ParseDomainsBlocklist(content)
+	want := []string{"ads.example.com", "tracker.example.com", "bare.example.com"}
+	if result.ErrorCount != 0 {
+		t.Fatalf("error count = %d, want 0 (domains = %v)", result.ErrorCount, result.Domains)
+	}
+	if len(result.Domains) != len(want) {
+		t.Fatalf("domains = %v, want %v", result.Domains, want)
+	}
+	for i, domain := range want {
+		if result.Domains[i] != domain {
+			t.Fatalf("domains = %v, want %v", result.Domains, want)
+		}
+	}
+
+	// 默认声明 hosts 时，ParseBlocklistDetecting 应自动切到 domains 并保证缓存往返一致。
+	detected, used, err := ParseBlocklistDetecting(content, FormatHosts)
+	if err != nil {
+		t.Fatalf("ParseBlocklistDetecting: %v", err)
+	}
+	if used != FormatDomains {
+		t.Fatalf("used format = %q, want %q", used, FormatDomains)
+	}
+	if len(detected.Domains) != len(want) || detected.ErrorCount != 0 {
+		t.Fatalf("detected = %+v", detected)
+	}
+	if err := verifyCacheRoundTrip(detected.Domains); err != nil {
+		t.Fatalf("verifyCacheRoundTrip: %v", err)
+	}
+}
+
+func TestParseAdblockDNSRejectsUnsupportedBrowserRules(t *testing.T) {
+	// 浏览器级规则（元素隐藏、路径、条件修饰符、正则、通配符）绝不能被截断
+	// 成整域封禁，必须计数为错误行以便在占比过高时告警（#185）。
+	content := `! browser rules sample
+||good.example.com^
+example.com##.ad-banner
+example.com#@#.ad-banner
+example.com#?#.ad-banner
+||path.example.com/ads.js
+||cond.example.com^$third-party
+||scoped.example.com^$domain=news.example.org
+||typed.example.com^$dnstype=A
+/^ad[0-9]+\.example\.com$/
+||*.wildcard.example.com^
+@@||cond-allow.example.com^$third-party
+`
+	result := ParseDomainsBlocklist(content)
+	if len(result.Domains) != 1 || result.Domains[0] != "good.example.com" {
+		t.Fatalf("domains = %v, want only [good.example.com]", result.Domains)
+	}
+	if result.ErrorCount != 10 {
+		t.Fatalf("error count = %d, want 10 unsupported browser rules counted", result.ErrorCount)
+	}
+	if ParseWarning(result) == "" {
+		t.Fatal("a list dominated by unsupported browser rules must produce a warning")
+	}
+}
+
+func TestPresetSourcesAreValid(t *testing.T) {
+	presets := PresetSources()
+	if len(presets) == 0 {
+		t.Fatal("PresetSources() must not be empty")
+	}
+	seenURL := make(map[string]bool, len(presets))
+	banned := []string{"blocklist", "snapshot", "trie", "ruleset", "rule set", "adblock.json", "engine", "cache"}
+	for _, preset := range presets {
+		if strings.TrimSpace(preset.Name) == "" {
+			t.Fatalf("preset has empty name: %+v", preset)
+		}
+		if strings.TrimSpace(preset.Description) == "" {
+			t.Fatalf("preset %q has empty description", preset.Name)
+		}
+		if err := ValidateSourceURL(preset.URL); err != nil {
+			t.Fatalf("preset %q invalid URL %q: %v", preset.Name, preset.URL, err)
+		}
+		if !strings.HasPrefix(preset.URL, "https://") {
+			t.Fatalf("preset %q URL %q must use https://", preset.Name, preset.URL)
+		}
+		if seenURL[preset.URL] {
+			t.Fatalf("duplicate preset URL %q", preset.URL)
+		}
+		seenURL[preset.URL] = true
+		if preset.Format != FormatHosts && preset.Format != FormatDomains {
+			t.Fatalf("preset %q invalid format %q", preset.Name, preset.Format)
+		}
+		if preset.Response != ResponseZeroAddress && preset.Response != ResponseNXDomain {
+			t.Fatalf("preset %q invalid response %q", preset.Name, preset.Response)
+		}
+		lowerDesc := strings.ToLower(preset.Description)
+		for _, word := range banned {
+			if strings.Contains(lowerDesc, word) {
+				t.Fatalf("preset %q description %q contains internal jargon %q", preset.Name, preset.Description, word)
+			}
+		}
+	}
+}
