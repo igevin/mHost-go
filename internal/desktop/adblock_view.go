@@ -39,7 +39,9 @@ func (m *AdBlockModel) View(c *ui.Context) {
 			m.statusCard(c)
 			m.sourcesCard(c)
 			m.whitelistCard(c)
+			m.domainCheckCard(c)
 			m.statsCard(c)
+			m.activityCard(c)
 		})
 	})
 	m.addSourceDialog(c)
@@ -285,6 +287,80 @@ func (m *AdBlockModel) removeSourceDialog(c *ui.Context) {
 			m.CancelRemoveSource()
 		}
 	}
+}
+
+// domainCheckCard 是域名裁决测试器：输入任意域名即时显示当前裁决与命中规则（#186）。
+func (m *AdBlockModel) domainCheckCard(c *ui.Context) {
+	theme := c.Theme()
+	card(c).Children(func() {
+		ui.Text(c, "Check a domain").FontSize(fontCardTitle).Bold()
+		ui.Text(c, "See whether a domain would be blocked or allowed with your current settings.").
+			FontSize(fontSecondary).TextColor(theme.TextMuted)
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.TextInput(c, &m.CheckDomainInput).Placeholder("ads.example.com").Grow(1)
+			if candidate, ok := m.CheckDomainAllowCandidate(); ok {
+				if ui.Button(c, "Allow").Disabled(m.BusyLabel != "").Clicked() {
+					m.AllowDomain(candidate)
+				}
+			}
+		})
+		if result := m.CheckDomainResult(); result != "" {
+			ui.Text(c, result).FontSize(fontSecondary).Grow(1).MinWidth(0)
+		}
+	})
+}
+
+// maxVisibleActivityRows 控制单次渲染展示的活动记录条数上限，保持页面流畅。
+const maxVisibleActivityRows = 50
+
+// activityCard 是可折叠的近期拦截与放行记录面板，支持过滤、清空与一键加白（#186）。
+func (m *AdBlockModel) activityCard(c *ui.Context) {
+	theme := c.Theme()
+	filtered := m.FilteredActivity()
+	hasFilter := strings.TrimSpace(m.ActivityFilter) != ""
+	card(c).Children(func() {
+		ui.Collapsible(c, adBlockActivityHeader(len(filtered), len(m.Activity), hasFilter), &m.ActivityOpen, func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.TextInput(c, &m.ActivityFilter).Placeholder("Filter domains…").Grow(1)
+				if ui.Button(c, "Clear").Disabled(len(m.Activity) == 0).Clicked() {
+					m.ClearActivity()
+				}
+			})
+			if len(m.Activity) == 0 {
+				ui.Text(c, "No recent blocks or whitelist matches yet.").
+					FontSize(fontSecondary).TextColor(theme.TextMuted)
+				return
+			}
+			if len(filtered) == 0 {
+				ui.Text(c, "No activity matches this filter.").
+					FontSize(fontSecondary).TextColor(theme.TextMuted)
+				return
+			}
+			visible := filtered
+			if len(visible) > maxVisibleActivityRows {
+				visible = visible[:maxVisibleActivityRows]
+			}
+			for _, event := range visible {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+						ui.Text(c, event.Domain).FontSize(fontBody).Grow(1).MinWidth(0)
+						ui.Text(c, adBlockActivitySummary(event)).FontSize(fontCaption).TextColor(theme.TextMuted)
+					})
+					if event.Action != adblock.ActionNone {
+						if m.IsDomainWhitelisted(event.Domain) {
+							ui.Button(c, "Allowed").Disabled(true)
+						} else if ui.Button(c, "Allow").Disabled(m.BusyLabel != "").Clicked() {
+							m.AllowDomain(event.Domain)
+						}
+					}
+				})
+			}
+			if len(filtered) > len(visible) {
+				ui.Text(c, fmt.Sprintf("Showing the latest %d of %s matching entries.", len(visible), formatCount(len(filtered)))).
+					FontSize(fontCaption).TextColor(theme.TextMuted)
+			}
+		})
+	})
 }
 
 // statsCard 是拦截统计：主数字是「拦了多少次」，放行的数只做补充。

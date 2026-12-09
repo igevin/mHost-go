@@ -143,6 +143,19 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 	model.AdBlock.DNSRunning = func() bool {
 		return model.DNS != nil && model.DNS.Runtime != nil && model.DNS.Runtime.Running()
 	}
+	if boot.DNSRuntime != nil {
+		model.AdBlock.LocalRuleMatch = func(domain string) (string, bool) {
+			rules := boot.DNSRuntime.Rules()
+			if rules == nil {
+				return "", false
+			}
+			matched, ok := rules.Lookup(domain, dnsrule.FamilyAny)
+			if !ok {
+				return "", false
+			}
+			return matched.IP.String(), true
+		}
+	}
 	if boot.AdBlock == nil {
 		model.AdBlock.UnavailableReason = adBlockUnavailableReason(boot.Issues)
 	}

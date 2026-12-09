@@ -58,6 +58,23 @@ func isAdBlockQueryType(queryType dnsmessage.Type) bool {
 	}
 }
 
+// adBlockQueryTypeLabel 返回用于活动日志展示的标准 DNS 记录类型名。
+// dnsmessage.Type(65).String() 返回 "Type65"，这里显式转成 "HTTPS" / "SVCB"。
+func adBlockQueryTypeLabel(queryType dnsmessage.Type) string {
+	switch queryType {
+	case dnsmessage.TypeA:
+		return "A"
+	case dnsmessage.TypeAAAA:
+		return "AAAA"
+	case typeHTTPS:
+		return "HTTPS"
+	case typeSVCB:
+		return "SVCB"
+	default:
+		return queryType.String()
+	}
+}
+
 // adBlockHolder 持有当前的广告屏蔽引擎。
 //
 // 引擎本身是并发安全的（原子快照），这里只需要一个原子指针：换引擎与读
@@ -105,7 +122,19 @@ func (e *Engine) answerFromAdBlock(parsed parsedQuery, localRuleChecked, hasLoca
 		}
 	}
 	// 引擎自己会规范化（转小写、去尾点），这里把原始名字给它就行。
-	switch engine.Check(parsed.Question.Name.String()) {
+	decision := engine.CheckDecision(parsed.Question.Name.String())
+	if decision.Reason == adblock.ReasonZeroAddress ||
+		decision.Reason == adblock.ReasonNXDomain ||
+		decision.Reason == adblock.ReasonWhitelist {
+		engine.RecordActivity(adblock.ActivityEvent{
+			Domain:      decision.Domain,
+			QueryType:   adBlockQueryTypeLabel(parsed.Question.Type),
+			Action:      decision.Action,
+			Reason:      decision.Reason,
+			MatchedRule: decision.MatchedRule,
+		})
+	}
+	switch decision.Action {
 	case adblock.ActionNone:
 		return nil, false, nil
 	case adblock.ActionNXDomain:

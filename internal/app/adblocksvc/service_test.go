@@ -1841,7 +1841,18 @@ func TestAutoRefreshChecksLastFetchedAtOnStartupAndAfterClockJump(t *testing.T) 
 	if err := store.DeleteCache("22222222-2222-4222-8222-222222222222"); err != nil {
 		t.Fatalf("delete fresh cache: %v", err)
 	}
-	waitFor(t, func() bool { return hitsFresh.Load() >= 1 }, "fresh source with missing cache was not refetched")
+	// 等两个来源本次刷新都落盘（LastFetchedAt == base）再推进墙钟，避免在
+	// Refresher 写入 LastFetchedAt 之前就把时钟拨快 25 小时。
+	waitFor(t, func() bool {
+		if hitsFresh.Load() < 1 {
+			return false
+		}
+		st := service.State()
+		s1 := st.FindSource("11111111-1111-4111-8111-111111111111")
+		s2 := st.FindSource("22222222-2222-4222-8222-222222222222")
+		return s1 != nil && s1.LastFetchedAt != nil && s1.LastFetchedAt.Equal(base) &&
+			s2 != nil && s2.LastFetchedAt != nil && s2.LastFetchedAt.Equal(base)
+	}, "fresh source with missing cache was not refetched and persisted")
 
 	// 模拟休眠/跨天：墙钟推进 25 小时，两个来源都到期，下一次巡检应全部刷新。
 	advanceClock(25 * time.Hour)
@@ -1976,5 +1987,62 @@ func TestRefreshAllRunsConcurrentlyAndCompilesOnce(t *testing.T) {
 	}
 	if got := service.View().ZeroAddress; got != count {
 		t.Fatalf("engine rules = %d, want %d", got, count)
+	}
+}
+
+// —— 域名裁决解释与环形活动日志（#186）——
+
+func TestServiceExplainAndActivity(t *testing.T) {
+	service, _ := newServiceWithRules(t, 2)
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+
+	// Explain 返回命中的具体规则，且不污染统计计数。
+	decision := service.Explain("pixel.ads1.example.com.")
+	if decision.Action != adblock.ActionZeroAddress ||
+		decision.Reason != adblock.ReasonZeroAddress ||
+		decision.MatchedRule != "ads1.example.com" ||
+		!decision.Enabled {
+		t.Fatalf("Explain = %+v, want zero_address matched ads1.example.com", decision)
+	}
+	if stats := service.Stats(); stats != (adblock.Stats{}) {
+		t.Fatalf("Explain mutated stats: %+v", stats)
+	}
+
+	// 加白名单后，Explain 立即反映白名单放行。
+	if err := service.AddWhitelist("ads1.example.com"); err != nil {
+		t.Fatalf("add whitelist: %v", err)
+	}
+	afterAllow := service.Explain("pixel.ads1.example.com")
+	if afterAllow.Action != adblock.ActionNone ||
+		afterAllow.Reason != adblock.ReasonWhitelist ||
+		afterAllow.MatchedRule != "ads1.example.com" {
+		t.Fatalf("Explain after whitelist = %+v, want whitelist", afterAllow)
+	}
+
+	// 关闭开关后，Explain 反映已关闭。
+	if err := service.SetEnabled(false); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	whenOff := service.Explain("ads2.example.com")
+	if whenOff.Enabled || whenOff.Reason != adblock.ReasonDisabled {
+		t.Fatalf("Explain while off = %+v, want disabled", whenOff)
+	}
+
+	// 活动日志透传引擎环形缓冲并支持清空。
+	service.Engine().RecordActivity(adblock.ActivityEvent{
+		Domain:      "ads2.example.com",
+		QueryType:   "A",
+		Action:      adblock.ActionZeroAddress,
+		Reason:      adblock.ReasonZeroAddress,
+		MatchedRule: "ads2.example.com",
+	})
+	if events := service.RecentActivity(); len(events) != 1 || events[0].Domain != "ads2.example.com" {
+		t.Fatalf("RecentActivity = %+v, want 1 event", events)
+	}
+	service.ClearActivity()
+	if events := service.RecentActivity(); len(events) != 0 {
+		t.Fatalf("RecentActivity after clear = %+v, want empty", events)
 	}
 }

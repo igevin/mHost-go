@@ -339,6 +339,26 @@ func (s *Service) View() adblock.View { return s.engine.View() }
 // Stats 返回拦截统计。
 func (s *Service) Stats() adblock.Stats { return s.engine.Stats() }
 
+// Explain 只读评估某个域名在当前开关与规则下的裁决结果，不修改统计计数与活动日志（#186）。
+func (s *Service) Explain(domain string) adblock.Decision {
+	return s.engine.Explain(domain)
+}
+
+// RecentActivity 返回最近记录的拦截与白名单放行事件（最新在前，#186）。
+func (s *Service) RecentActivity() []adblock.ActivityEvent {
+	return s.engine.RecentActivity()
+}
+
+// ClearActivity 清空内存中的近期活动记录（#186）。
+func (s *Service) ClearActivity() {
+	s.engine.ClearActivity()
+}
+
+// ActivityVersion 返回近期活动日志的版本号，供 UI 按需刷新快照。
+func (s *Service) ActivityVersion() uint64 {
+	return s.engine.ActivityVersion()
+}
+
 // State 返回状态的一份拷贝。调用方改了它不会影响服务。
 func (s *Service) State() adblock.State {
 	s.mu.Lock()

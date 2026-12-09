@@ -459,6 +459,12 @@ func TestAdBlockTextHasNoInternalJargon(t *testing.T) {
 		adBlockStatsDetail(adblock.Stats{}),
 		adBlockResponseLabel(adblock.ResponseZeroAddress),
 		adBlockResponseLabel(adblock.ResponseNXDomain),
+		adBlockDecisionLine(adblock.Decision{Enabled: true, Action: adblock.ActionZeroAddress, Reason: adblock.ReasonZeroAddress, MatchedRule: "ads.example.com"}, "", false, true),
+		adBlockDecisionLine(adblock.Decision{Enabled: true, Action: adblock.ActionNXDomain, Reason: adblock.ReasonNXDomain, MatchedRule: "ads.example.com"}, "", false, false),
+		adBlockDecisionLine(adblock.Decision{Enabled: true, Action: adblock.ActionNone, Reason: adblock.ReasonWhitelist, MatchedRule: "example.com"}, "", false, true),
+		adBlockDecisionLine(adblock.Decision{Enabled: true, Action: adblock.ActionNone, Reason: adblock.ReasonNoMatch}, "127.0.0.1", true, true),
+		adBlockActivitySummary(adblock.ActivityEvent{Time: time.Now(), Domain: "pixel.ads.example.com", QueryType: "HTTPS", Action: adblock.ActionZeroAddress, Reason: adblock.ReasonZeroAddress, MatchedRule: "ads.example.com"}),
+		adBlockActivitySummary(adblock.ActivityEvent{Time: time.Now(), Domain: "safe.example.com", QueryType: "A", Action: adblock.ActionNone, Reason: adblock.ReasonWhitelist, MatchedRule: "example.com"}),
 	}
 	banned := []string{"blocklist", "snapshot", "trie", "rule set", "ruleset", "adblock.json", "engine", "cache"}
 	for _, text := range texts {
@@ -1284,5 +1290,234 @@ func TestAdBlockAddSourceDialogRendersPresetsAndAddedState(t *testing.T) {
 	}
 	if !tester.HasText("Use") {
 		t.Fatalf("Add Source dialog missing Use button for unadded presets: %q", tester.Texts())
+	}
+}
+
+// —— 环形拦截日志、一键加白与域名测试器（#186）——
+
+func TestAdBlockModelCheckDomainResult(t *testing.T) {
+	model, service := newAdBlockModel(t, true)
+	service.Engine().Apply(adblock.Rules{
+		ZeroAddress: []string{"ads.example.com"},
+		NXDomain:    []string{"tracker.example.net"},
+		Whitelist:   []string{"safe.ads.example.com"},
+	}, true)
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	model.Load()
+
+	// 空输入不输出结论。
+	model.CheckDomainInput = "   "
+	if got := model.CheckDomainResult(); got != "" {
+		t.Fatalf("empty input result = %q, want empty", got)
+	}
+
+	// 非法域名给出可读提示。
+	model.CheckDomainInput = "*.ads.example.com"
+	if got := model.CheckDomainResult(); !strings.Contains(strings.ToLower(got), "valid domain") {
+		t.Fatalf("invalid input result = %q, want validation guidance", got)
+	}
+
+	// 命中 0.0.0.0 父级规则。
+	model.CheckDomainInput = "pixel.ads.example.com"
+	got := model.CheckDomainResult()
+	if !strings.Contains(got, "Blocked") || !strings.Contains(got, "ads.example.com") {
+		t.Fatalf("zero_address result = %q, want matched parent rule", got)
+	}
+	if candidate, ok := model.CheckDomainAllowCandidate(); !ok || candidate != "pixel.ads.example.com" {
+		t.Fatalf("allow candidate = (%q, %v), want (pixel.ads.example.com, true)", candidate, ok)
+	}
+
+	// 命中 NXDOMAIN 规则。
+	model.CheckDomainInput = "sub.tracker.example.net"
+	got = model.CheckDomainResult()
+	if !strings.Contains(got, "Blocked") || !strings.Contains(got, "tracker.example.net") {
+		t.Fatalf("nxdomain result = %q, want matched parent rule", got)
+	}
+
+	// 命中白名单。
+	model.CheckDomainInput = "cdn.safe.ads.example.com"
+	got = model.CheckDomainResult()
+	if !strings.Contains(got, "Allowed by whitelist") || !strings.Contains(got, "safe.ads.example.com") {
+		t.Fatalf("whitelist result = %q, want whitelist rule", got)
+	}
+	if _, ok := model.CheckDomainAllowCandidate(); ok {
+		t.Fatal("whitelisted domain must not offer Allow candidate")
+	}
+
+	// 未命中。
+	model.CheckDomainInput = "clean.example.org"
+	got = model.CheckDomainResult()
+	if !strings.Contains(got, "Not blocked") {
+		t.Fatalf("miss result = %q, want Not blocked", got)
+	}
+
+	// 命中本地 DNS 规则时优先放行并说明。
+	model.LocalRuleMatch = func(domain string) (string, bool) {
+		if domain == "pixel.ads.example.com" {
+			return "127.0.0.1", true
+		}
+		return "", false
+	}
+	model.CheckDomainInput = "pixel.ads.example.com"
+	got = model.CheckDomainResult()
+	if !strings.Contains(got, "local DNS rule") || !strings.Contains(got, "127.0.0.1") {
+		t.Fatalf("local rule result = %q, want local DNS rule precedence", got)
+	}
+	if _, ok := model.CheckDomainAllowCandidate(); ok {
+		t.Fatal("domain covered by local DNS rule must not offer Allow candidate")
+	}
+	model.LocalRuleMatch = nil
+
+	// DNS 模式关闭时仍显示命中规则，但诚实说明生效前提。
+	model.DNSRunning = func() bool { return false }
+	model.CheckDomainInput = "pixel.ads.example.com"
+	got = model.CheckDomainResult()
+	if !strings.Contains(got, "ads.example.com") || !strings.Contains(got, "DNS mode") {
+		t.Fatalf("dns off result = %q, want matched rule and DNS mode caveat", got)
+	}
+
+	// 广告屏蔽总开关关闭时反映关闭状态。
+	if err := service.SetEnabled(false); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	model.Load()
+	got = model.CheckDomainResult()
+	if !strings.Contains(strings.ToLower(got), "off") {
+		t.Fatalf("disabled result = %q, want off notice", got)
+	}
+}
+
+func TestAdBlockModelRecentActivityFilterAllowAndClear(t *testing.T) {
+	model, service := newAdBlockModel(t, true)
+	flushed := 0
+	service.SetOnEffectiveChange(func() { flushed++ })
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	flushed = 0
+
+	now := time.Date(2026, 12, 9, 14, 30, 0, 0, time.UTC)
+	service.Engine().RecordActivity(adblock.ActivityEvent{
+		Time:        now,
+		Domain:      "pixel.ads.example.com",
+		QueryType:   "A",
+		Action:      adblock.ActionZeroAddress,
+		Reason:      adblock.ReasonZeroAddress,
+		MatchedRule: "ads.example.com",
+	})
+	service.Engine().RecordActivity(adblock.ActivityEvent{
+		Time:        now.Add(time.Second),
+		Domain:      "metrics.tracker.net",
+		QueryType:   "HTTPS",
+		Action:      adblock.ActionNXDomain,
+		Reason:      adblock.ReasonNXDomain,
+		MatchedRule: "tracker.net",
+	})
+	model.Load()
+
+	if len(model.Activity) != 2 {
+		t.Fatalf("Activity = %+v, want 2 entries", model.Activity)
+	}
+	// 按关键词过滤（支持匹配查询域名或父级规则域名）。
+	model.ActivityFilter = "TRACKER"
+	filtered := model.FilteredActivity()
+	if len(filtered) != 1 || filtered[0].Domain != "metrics.tracker.net" {
+		t.Fatalf("filtered = %+v, want metrics.tracker.net", filtered)
+	}
+	model.ActivityFilter = ""
+
+	// 一键加入白名单并触发有效变更通知（系统 DNS 缓存刷新）。
+	if model.IsDomainWhitelisted("pixel.ads.example.com") {
+		t.Fatal("domain must not be whitelisted before AllowDomain")
+	}
+	model.AllowDomain("pixel.ads.example.com")
+	if model.Problem != nil {
+		t.Fatalf("problem = %+v", model.Problem)
+	}
+	if !model.IsDomainWhitelisted("pixel.ads.example.com") {
+		t.Fatal("domain must be marked whitelisted after AllowDomain")
+	}
+	if flushed != 1 {
+		t.Fatalf("effective change callbacks = %d, want 1", flushed)
+	}
+	// 子域也应识别为已被父级白名单覆盖。
+	if !model.IsDomainWhitelisted("sub.pixel.ads.example.com") {
+		t.Fatal("subdomain of whitelisted domain must report IsDomainWhitelisted=true")
+	}
+
+	// 清空日志立即生效。
+	model.ClearActivity()
+	if len(model.Activity) != 0 || len(service.RecentActivity()) != 0 {
+		t.Fatalf("activity after ClearActivity = %+v / %+v, want empty", model.Activity, service.RecentActivity())
+	}
+}
+
+func TestAdBlockViewRendersDomainTesterAndCollapsibleActivity(t *testing.T) {
+	model, service := newAdBlockModel(t, true)
+	service.Engine().Apply(adblock.Rules{
+		ZeroAddress: []string{"ads.example.com"},
+	}, true)
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	service.Engine().RecordActivity(adblock.ActivityEvent{
+		Time:        time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC),
+		Domain:      "pixel.ads.example.com",
+		QueryType:   "HTTPS",
+		Action:      adblock.ActionZeroAddress,
+		Reason:      adblock.ReasonZeroAddress,
+		MatchedRule: "ads.example.com",
+	})
+	model.CheckDomainInput = "pixel.ads.example.com"
+	model.Load()
+
+	// 默认收起 Recent activity，页面保持克制，但域名测试器直接可见。
+	if model.ActivityOpen {
+		t.Fatal("Recent activity panel must start collapsed by default")
+	}
+	tester := ui.NewTester(model.View, 1120, 1200)
+	tester.Frame()
+	if !tester.HasText("Check a domain") {
+		t.Fatalf("View missing Check a domain card: %q", tester.Texts())
+	}
+	if !tester.HasText("ads.example.com") {
+		t.Fatalf("View missing domain check verdict: %q", tester.Texts())
+	}
+	if !tester.HasText("Recent activity (1)") {
+		t.Fatalf("View missing Recent activity collapsible header: %q", tester.Texts())
+	}
+
+	// 展开后可见记录、Clear 与 Allow 按钮。
+	model.ActivityOpen = true
+	tester.Frame()
+	if !tester.HasText("pixel.ads.example.com") {
+		t.Fatalf("Expanded activity panel missing domain: %q", tester.Texts())
+	}
+	if !tester.HasText("Allow") || !tester.HasText("Clear") {
+		t.Fatalf("Expanded activity panel missing Allow/Clear controls: %q", tester.Texts())
+	}
+
+	// 允许后按钮变为 Allowed。
+	model.AllowDomain("pixel.ads.example.com")
+	tester.Frame()
+	if !tester.HasText("Allowed") {
+		t.Fatalf("Expanded activity panel missing Allowed state after whitelisting: %q", tester.Texts())
+	}
+
+	// 启用过滤时标题同步展示匹配条数与总数（PR #193 review）。
+	service.Engine().RecordActivity(adblock.ActivityEvent{
+		Time:        time.Date(2026, 12, 9, 15, 1, 0, 0, time.UTC),
+		Domain:      "metrics.tracker.net",
+		QueryType:   "A",
+		Action:      adblock.ActionNXDomain,
+		Reason:      adblock.ReasonNXDomain,
+		MatchedRule: "tracker.net",
+	})
+	model.ActivityFilter = "tracker"
+	tester.Frame()
+	if !tester.HasText("Recent activity (1 of 2)") {
+		t.Fatalf("Filtered activity header mismatch: %q", tester.Texts())
 	}
 }
