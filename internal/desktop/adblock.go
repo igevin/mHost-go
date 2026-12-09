@@ -109,6 +109,7 @@ type AdBlockModel struct {
 	Issues              []adblock.Issue
 	Activity            []adblock.ActivityEvent
 	CustomBlocks        []string
+	CNAMECloaking       bool
 	PausedUntil         time.Time
 	activityLoaded      bool
 	lastActivityVersion uint64
@@ -150,6 +151,7 @@ func (m *AdBlockModel) Load() {
 		m.Issues = nil
 		m.Activity = nil
 		m.CustomBlocks = nil
+		m.CNAMECloaking = false
 		m.PausedUntil = time.Time{}
 		m.activityLoaded = false
 		m.lastActivityVersion = 0
@@ -160,6 +162,7 @@ func (m *AdBlockModel) Load() {
 	m.Stats = m.Service.Stats()
 	m.Issues = m.Service.Issues()
 	m.CustomBlocks = m.Service.CustomBlocks()
+	m.CNAMECloaking = m.Service.CNAMECloaking()
 	if until, paused := m.Service.PausedUntil(); paused {
 		m.PausedUntil = until
 	} else {
@@ -252,6 +255,11 @@ func (m *AdBlockModel) OpenDNSMode() {
 // SetEnabled 开或关广告屏蔽。
 func (m *AdBlockModel) SetEnabled(enabled bool) {
 	m.mutate("Ad blocking could not be changed", func() error { return m.Service.SetEnabled(enabled) })
+}
+
+// SetCNAMECloaking 开或关 CNAME 伪装检测（#188）。
+func (m *AdBlockModel) SetCNAMECloaking(enabled bool) {
+	m.mutate("CNAME cloaking could not be changed", func() error { return m.Service.SetCNAMECloaking(enabled) })
 }
 
 // SetAutoRefresh 设置自动刷新开关与间隔（小时）。
@@ -746,7 +754,7 @@ func (m *AdBlockModel) ClearActivity() {
 	m.activityLoaded = true
 }
 
-// FilteredActivity 返回按关键词过滤后的近期活动（匹配查询域名或命中规则域名）。
+// FilteredActivity 返回按关键词过滤后的近期活动（匹配查询域名、CNAME 目标或命中规则域名）。
 func (m *AdBlockModel) FilteredActivity() []adblock.ActivityEvent {
 	needle := strings.ToLower(strings.TrimSpace(m.ActivityFilter))
 	if needle == "" {
@@ -755,6 +763,7 @@ func (m *AdBlockModel) FilteredActivity() []adblock.ActivityEvent {
 	filtered := make([]adblock.ActivityEvent, 0, len(m.Activity))
 	for _, event := range m.Activity {
 		if strings.Contains(strings.ToLower(event.Domain), needle) ||
+			strings.Contains(strings.ToLower(event.CNAMETarget), needle) ||
 			strings.Contains(strings.ToLower(event.MatchedRule), needle) {
 			filtered = append(filtered, event)
 		}
@@ -1190,27 +1199,36 @@ func adBlockActivityHeader(filteredCount, totalCount int, hasFilter bool) string
 	return fmt.Sprintf("Recent activity (%s)", formatCount(totalCount))
 }
 
-// adBlockActivitySummary 生成一条活动记录的次要说明行（时间、记录类型与命中规则）。
+// adBlockActivitySummary 生成一条活动记录的次要说明行（时间、记录类型、CNAME 目标与命中规则）。
 func adBlockActivitySummary(event adblock.ActivityEvent) string {
 	stamp := event.Time.Local().Format("15:04:05")
 	qtype := event.QueryType
 	if qtype == "" {
 		qtype = "DNS"
 	}
+	parts := []string{stamp, qtype}
+	if event.CNAMETarget != "" {
+		parts = append(parts, "CNAME "+event.CNAMETarget)
+	}
 	switch event.Reason {
 	case adblock.ReasonWhitelist:
 		if event.MatchedRule != "" {
-			return fmt.Sprintf("%s · %s · Allowed by whitelist (%s)", stamp, qtype, event.MatchedRule)
+			parts = append(parts, fmt.Sprintf("Allowed by whitelist (%s)", event.MatchedRule))
+		} else {
+			parts = append(parts, "Allowed by whitelist")
 		}
-		return fmt.Sprintf("%s · %s · Allowed by whitelist", stamp, qtype)
 	case adblock.ReasonZeroAddress, adblock.ReasonNXDomain:
-		if event.MatchedRule != "" && event.MatchedRule != event.Domain {
-			return fmt.Sprintf("%s · %s · Blocked by rule %s", stamp, qtype, event.MatchedRule)
+		compareTarget := event.Domain
+		if event.CNAMETarget != "" {
+			compareTarget = event.CNAMETarget
 		}
-		return fmt.Sprintf("%s · %s · Blocked", stamp, qtype)
-	default:
-		return fmt.Sprintf("%s · %s", stamp, qtype)
+		if event.MatchedRule != "" && event.MatchedRule != compareTarget {
+			parts = append(parts, "Blocked by rule "+event.MatchedRule)
+		} else {
+			parts = append(parts, "Blocked")
+		}
 	}
+	return strings.Join(parts, " · ")
 }
 
 // formatCount 给数字加千分位。

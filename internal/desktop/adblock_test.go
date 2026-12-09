@@ -465,6 +465,7 @@ func TestAdBlockTextHasNoInternalJargon(t *testing.T) {
 		adBlockDecisionLine(adblock.Decision{Enabled: true, Action: adblock.ActionNone, Reason: adblock.ReasonNoMatch}, "127.0.0.1", true, true),
 		adBlockActivitySummary(adblock.ActivityEvent{Time: time.Now(), Domain: "pixel.ads.example.com", QueryType: "HTTPS", Action: adblock.ActionZeroAddress, Reason: adblock.ReasonZeroAddress, MatchedRule: "ads.example.com"}),
 		adBlockActivitySummary(adblock.ActivityEvent{Time: time.Now(), Domain: "safe.example.com", QueryType: "A", Action: adblock.ActionNone, Reason: adblock.ReasonWhitelist, MatchedRule: "example.com"}),
+		adBlockActivitySummary(adblock.ActivityEvent{Time: time.Now(), Domain: "metrics.example.com", QueryType: "A", Action: adblock.ActionZeroAddress, Reason: adblock.ReasonZeroAddress, MatchedRule: "adtech.net", CNAMETarget: "tracker.adtech.net"}),
 		adBlockPausedStatusLine(10 * time.Minute),
 		adBlockPausedStatusLine(30 * time.Second),
 	}
@@ -1704,5 +1705,51 @@ func TestAdBlockViewRendersEditMenuPauseAndCustomBlocks(t *testing.T) {
 	tester.Frame()
 	if !tester.HasText("Resume Now") {
 		t.Fatalf("View missing Resume Now button while paused: %q", tester.Texts())
+	}
+}
+
+// —— CNAME 伪装开关与活动日志展示（#188）——
+
+func TestAdBlockModelCNAMECloakingToggleAndActivitySummary(t *testing.T) {
+	model, service := newAdBlockModel(t, true)
+	if !model.CNAMECloaking {
+		t.Fatal("CNAMECloaking must start enabled")
+	}
+	model.SetCNAMECloaking(false)
+	if model.Problem != nil || model.CNAMECloaking || service.CNAMECloaking() {
+		t.Fatalf("after disable: problem=%+v model=%v service=%v", model.Problem, model.CNAMECloaking, service.CNAMECloaking())
+	}
+	model.SetCNAMECloaking(true)
+	if !model.CNAMECloaking || !service.CNAMECloaking() {
+		t.Fatal("SetCNAMECloaking(true) did not re-enable")
+	}
+
+	// CNAME 拦截事件在摘要中标明 CNAME 目标，且支持按 CNAME 目标关键字筛选。
+	event := adblock.ActivityEvent{
+		Time:        time.Date(2026, 12, 9, 16, 0, 0, 0, time.UTC),
+		Domain:      "metrics.example.com",
+		QueryType:   "A",
+		Action:      adblock.ActionZeroAddress,
+		Reason:      adblock.ReasonZeroAddress,
+		MatchedRule: "adtech.net",
+		CNAMETarget: "tracker.adtech.net",
+	}
+	summary := adBlockActivitySummary(event)
+	if !strings.Contains(summary, "CNAME tracker.adtech.net") || !strings.Contains(summary, "adtech.net") {
+		t.Fatalf("summary = %q, want CNAME target and matched rule", summary)
+	}
+	service.Engine().RecordActivity(event)
+	model.Load()
+	model.ActivityFilter = "tracker.adtech"
+	filtered := model.FilteredActivity()
+	if len(filtered) != 1 || filtered[0].Domain != "metrics.example.com" {
+		t.Fatalf("filtered by CNAME target = %+v, want metrics.example.com", filtered)
+	}
+
+	// 页面渲染包含 CNAME 伪装开关。
+	tester := ui.NewTester(model.View, 1120, 1200)
+	tester.Frame()
+	if !tester.HasText("Block CNAME cloaking") {
+		t.Fatalf("View missing Block CNAME cloaking toggle: %q", tester.Texts())
 	}
 }

@@ -2270,3 +2270,44 @@ func TestServiceCustomBlockedDomainsPersistAndRespectWhitelist(t *testing.T) {
 		t.Fatalf("Check after RemoveCustomBlock = %v, want ActionNone", got)
 	}
 }
+
+// —— CNAME 伪装独立开关与持久化（#188）——
+
+func TestServiceCNAMECloakingTogglePersistsAndNotifiesOnEffectiveChange(t *testing.T) {
+	dir := t.TempDir()
+	service, err := New(dir)
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	if !service.CNAMECloaking() || !service.Engine().CNAMECloaking() {
+		t.Fatal("CNAMECloaking must default to true")
+	}
+
+	var flushes atomic.Int32
+	service.SetOnEffectiveChange(func() { flushes.Add(1) })
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	flushes.Store(0)
+
+	if err := service.SetCNAMECloaking(false); err != nil {
+		t.Fatalf("SetCNAMECloaking(false): %v", err)
+	}
+	if service.CNAMECloaking() || service.Engine().CNAMECloaking() {
+		t.Fatal("CNAMECloaking must be false after disabling")
+	}
+	if got := flushes.Load(); got != 1 {
+		t.Fatalf("effective change callbacks = %d, want 1", got)
+	}
+
+	// 重启后保持关闭状态，且与自定义屏蔽域名共存。
+	service.Close()
+	restarted, err := New(dir)
+	if err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	defer restarted.Close()
+	if restarted.CNAMECloaking() || restarted.Engine().CNAMECloaking() {
+		t.Fatal("restarted service must preserve CNAMECloaking=false")
+	}
+}

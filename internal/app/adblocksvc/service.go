@@ -154,10 +154,11 @@ type Service struct {
 	checkInterval  time.Duration
 	failureBackoff time.Duration
 
-	// mu 保护 state、customBlocks、三份 issues 与临时暂停状态。
+	// mu 保护 state、customBlocks、cnameCloaking、三份 issues 与临时暂停状态。
 	mu              sync.Mutex
 	state           adblock.State
 	customBlocks    []string
+	cnameCloaking   bool
 	loadIssues      []adblock.Issue
 	pausedUntil     time.Time
 	pauseTimer      *time.Timer
@@ -269,7 +270,7 @@ func New(dataDir string, options ...Option) (*Service, error) {
 			Detail: "set the interval on the Ad Blocking page",
 		})
 	}
-	customBlocks, customIssues, err := service.store.LoadCustomBlocks()
+	customCfg, customIssues, err := service.store.LoadCustomConfig()
 	if err != nil {
 		loadIssues = append(loadIssues, adblock.Issue{
 			Code:     "custom_blocks_unreadable",
@@ -281,7 +282,9 @@ func New(dataDir string, options ...Option) (*Service, error) {
 		loadIssues = append(loadIssues, customIssues...)
 	}
 	service.state = state
-	service.customBlocks = customBlocks
+	service.customBlocks = customCfg.Domains
+	service.cnameCloaking = customCfg.CNAMECloaking
+	service.engine.SetCNAMECloaking(customCfg.CNAMECloaking)
 	service.loadIssues = append(loadIssues, issues...)
 	service.syncEngine()
 	return service, nil
@@ -854,6 +857,33 @@ func (s *Service) AddWhitelistBatch(raw string) (DomainBatchResult, error) {
 
 var errNoopBatch = errors.New("no batch changes to persist")
 
+// CNAMECloaking 无锁返回当前是否开启 CNAME 伪装检测（#188）。
+func (s *Service) CNAMECloaking() bool {
+	return s.engine.CNAMECloaking()
+}
+
+// SetCNAMECloaking 开关 CNAME 伪装检测并落盘到独立侧车文件（#188）。
+func (s *Service) SetCNAMECloaking(enabled bool) error {
+	s.mu.Lock()
+	changed := s.cnameCloaking != enabled
+	if err := s.store.SaveCustomConfig(adblock.CustomConfig{
+		Domains:       s.customBlocks,
+		CNAMECloaking: enabled,
+	}); err != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("save CNAME cloaking setting: %w", err)
+	}
+	s.cnameCloaking = enabled
+	effective := changed && s.state.Enabled && s.pausedUntil.IsZero()
+	s.mu.Unlock()
+
+	s.engine.SetCNAMECloaking(enabled)
+	if effective {
+		s.notifyEffectiveChange()
+	}
+	return nil
+}
+
 // CustomBlocks 返回自定义手动屏蔽域名列表的拷贝（#187）。
 func (s *Service) CustomBlocks() []string {
 	s.mu.Lock()
@@ -899,7 +929,10 @@ func (s *Service) AddCustomBlockBatch(raw string) (DomainBatchResult, error) {
 		s.mu.Unlock()
 		return result, nil
 	}
-	if err := s.store.SaveCustomBlocks(next); err != nil {
+	if err := s.store.SaveCustomConfig(adblock.CustomConfig{
+		Domains:       next,
+		CNAMECloaking: s.cnameCloaking,
+	}); err != nil {
 		s.mu.Unlock()
 		return DomainBatchResult{}, fmt.Errorf("save custom blocked domains: %w", err)
 	}
@@ -948,7 +981,10 @@ func (s *Service) RemoveCustomBlock(raw string) error {
 	next := make([]string, 0, len(s.customBlocks)-1)
 	next = append(next, s.customBlocks[:idx]...)
 	next = append(next, s.customBlocks[idx+1:]...)
-	if err := s.store.SaveCustomBlocks(next); err != nil {
+	if err := s.store.SaveCustomConfig(adblock.CustomConfig{
+		Domains:       next,
+		CNAMECloaking: s.cnameCloaking,
+	}); err != nil {
 		s.mu.Unlock()
 		return fmt.Errorf("save custom blocked domains: %w", err)
 	}

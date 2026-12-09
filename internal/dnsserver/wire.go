@@ -19,6 +19,8 @@ import (
 const (
 	// headerSize 是 DNS 报文头的长度。
 	headerSize = 12
+	// typeCNAME 是 CNAME 记录类型（RFC 1035）。
+	typeCNAME = 5
 	// typeOPT 是 EDNS0 的记录类型。
 	typeOPT = 41
 	// maxNamePointers 是名字里允许跟随的压缩指针上限，防止死循环。
@@ -126,6 +128,8 @@ func readWireName(payload []byte, offset int) (string, int, error) {
 				next = offset + 2
 			}
 			offset = int(binary.BigEndian.Uint16(payload[offset:offset+2]) & 0x3FFF)
+		case length&0xC0 != 0:
+			return "", 0, fmt.Errorf("invalid DNS label length byte 0x%02x", length)
 		default:
 			offset++
 			if offset+length > len(payload) {
@@ -166,6 +170,63 @@ func skipWireRecord(payload []byte, offset int) (int, error) {
 		return 0, err
 	}
 	return next, nil
+}
+
+// extractAnswerCNAMEs 从 DNS 应答报文的 Answer 段提取全部 CNAME 目标域名（#188）。
+//
+// 正确处理压缩指针与多跳链，保留 maxNamePointers 跳转上限防护；
+// 报文截断、RDATA 越界或存在循环指针时返回 error，不 panic、不死循环。
+func extractAnswerCNAMEs(payload []byte) ([]string, error) {
+	if len(payload) < headerSize {
+		return nil, fmt.Errorf("DNS response too short: %d bytes", len(payload))
+	}
+	questions := int(binary.BigEndian.Uint16(payload[4:6]))
+	answers := int(binary.BigEndian.Uint16(payload[6:8]))
+	if answers == 0 {
+		return nil, nil
+	}
+
+	offset := headerSize
+	for index := 0; index < questions; index++ {
+		_, next, err := readWireName(payload, offset)
+		if err != nil {
+			return nil, fmt.Errorf("parse question name: %w", err)
+		}
+		if next+4 > len(payload) {
+			return nil, fmt.Errorf("truncated question")
+		}
+		offset = next + 4
+	}
+
+	var targets []string
+	for index := 0; index < answers; index++ {
+		_, next, err := readWireName(payload, offset)
+		if err != nil {
+			return nil, fmt.Errorf("parse answer name: %w", err)
+		}
+		if next+10 > len(payload) {
+			return nil, fmt.Errorf("truncated answer header")
+		}
+		recordType := binary.BigEndian.Uint16(payload[next : next+2])
+		dataLength := int(binary.BigEndian.Uint16(payload[next+8 : next+10]))
+		rdataStart := next + 10
+		rdataEnd := rdataStart + dataLength
+		if rdataEnd > len(payload) {
+			return nil, fmt.Errorf("truncated answer data")
+		}
+		if recordType == typeCNAME {
+			target, targetEnd, err := readWireName(payload, rdataStart)
+			if err != nil {
+				return nil, fmt.Errorf("parse CNAME target: %w", err)
+			}
+			if targetEnd > rdataEnd {
+				return nil, fmt.Errorf("CNAME target exceeds RDLENGTH")
+			}
+			targets = append(targets, target)
+		}
+		offset = rdataEnd
+	}
+	return targets, nil
 }
 
 // rcodeSuccess 与 rcodeNameError 是应答码里我们需要区分的两种。

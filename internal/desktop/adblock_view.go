@@ -105,6 +105,15 @@ func (m *AdBlockModel) statusCard(c *ui.Context) {
 			}
 		})
 
+		cnameCloaking := m.CNAMECloaking
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			if ui.Checkbox(c, &cnameCloaking, "Block CNAME cloaking").Clicked() {
+				m.SetCNAMECloaking(cnameCloaking)
+			}
+			ui.Text(c, "Catches trackers disguised behind first-party CNAME aliases.").
+				FontSize(fontCaption).TextColor(theme.TextMuted)
+		})
+
 		// 自动刷新：复选框 + 间隔输入框（没勾选时禁用），Enter 提交。
 		// 关掉自动刷新就是取消勾选，不再有「间隔填 0」这个特例。
 		auto := m.autoRefreshOn()

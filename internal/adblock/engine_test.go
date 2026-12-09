@@ -862,3 +862,55 @@ func TestEngineWhitelistFloodDoesNotEvictBlockedActivity(t *testing.T) {
 		t.Fatal("ClearActivity must advance ActivityVersion")
 	}
 }
+
+// —— CNAME 伪装检测（#188）——
+
+func TestEngineCheckCNAMEChainSemanticsAndToggle(t *testing.T) {
+	engine := NewEngine()
+	if !engine.CNAMECloaking() {
+		t.Fatal("CNAME cloaking detection must be enabled by default")
+	}
+	engine.Apply(Rules{
+		ZeroAddress: []string{"adtech.net"},
+		NXDomain:    []string{"hardblock.org"},
+		Whitelist:   []string{"allowed-cdn.net"},
+	}, true)
+
+	// 多跳 CNAME 链：第 2 跳命中 0.0.0.0 父级规则。
+	dec, target := engine.CheckCNAMEChain([]string{"edge.site.net.", "tracker.adtech.net."})
+	if dec.Action != ActionZeroAddress || dec.Reason != ReasonZeroAddress || dec.MatchedRule != "adtech.net" || target != "tracker.adtech.net" {
+		t.Fatalf("multi-hop zero_address = (%+v, %q), want zero_address/adtech.net/tracker.adtech.net", dec, target)
+	}
+
+	// 多跳中既有 0.0.0.0 又有 NXDOMAIN：NXDOMAIN 优先。
+	dec, target = engine.CheckCNAMEChain([]string{"tracker.adtech.net", "pixel.hardblock.org"})
+	if dec.Action != ActionNXDomain || dec.Reason != ReasonNXDomain || dec.MatchedRule != "hardblock.org" || target != "pixel.hardblock.org" {
+		t.Fatalf("nxdomain priority = (%+v, %q), want nxdomain/hardblock.org", dec, target)
+	}
+
+	// CNAME 链中任一目标命中白名单：优先放行不误杀。
+	dec, target = engine.CheckCNAMEChain([]string{"tracker.adtech.net", "edge.allowed-cdn.net"})
+	if dec.Action != ActionNone || dec.Reason != ReasonWhitelist || dec.MatchedRule != "allowed-cdn.net" || target != "edge.allowed-cdn.net" {
+		t.Fatalf("whitelist hop = (%+v, %q), want whitelist allow", dec, target)
+	}
+
+	// 全部不命中时放行，且不额外污染 misses 计数器。
+	beforeStats := engine.Stats()
+	dec, target = engine.CheckCNAMEChain([]string{"cdn.safe.example.com"})
+	if dec.Action != ActionNone || dec.Reason != ReasonNoMatch || target != "" {
+		t.Fatalf("no match = (%+v, %q), want ActionNone/ReasonNoMatch", dec, target)
+	}
+	if afterStats := engine.Stats(); afterStats.Misses != beforeStats.Misses {
+		t.Fatalf("CheckCNAMEChain miss mutated misses: %d -> %d", beforeStats.Misses, afterStats.Misses)
+	}
+
+	// 关闭 CNAME 伪装开关后不再拦截。
+	engine.SetCNAMECloaking(false)
+	if engine.CNAMECloaking() {
+		t.Fatal("CNAMECloaking() must report false after SetCNAMECloaking(false)")
+	}
+	dec, target = engine.CheckCNAMEChain([]string{"tracker.adtech.net"})
+	if dec.Action != ActionNone || target != "" {
+		t.Fatalf("disabled CNAME cloaking = (%+v, %q), want ActionNone", dec, target)
+	}
+}

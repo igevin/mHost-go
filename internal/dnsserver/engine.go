@@ -167,7 +167,8 @@ func (e *Engine) Resolve(ctx context.Context, query []byte) ([]byte, error) {
 	}
 
 	// 广告屏蔽排在缓存之前：开了就立刻生效（见 adblock.go）。
-	if answer, ok, err := e.answerFromAdBlock(parsed, localRuleChecked, hasLocalRule); ok {
+	answer, blocked, bypassCNAME, err := e.answerFromAdBlock(parsed, localRuleChecked, hasLocalRule)
+	if blocked {
 		if err != nil {
 			return nil, err
 		}
@@ -176,6 +177,14 @@ func (e *Engine) Resolve(ctx context.Context, query []byte) ([]byte, error) {
 
 	key := cacheKey(parsed)
 	if cached, remaining, ok := e.cache.GetWithTTL(key); ok {
+		// 即使该域名是在开启屏蔽前缓存的，只要 CNAME 链指向黑名单，开启屏蔽后
+		// 必须立刻拦截，不能泄露旧缓存（#188）。
+		if blockedResp, hit, err := e.answerFromAdBlockCNAME(parsed, cached, bypassCNAME); hit {
+			if err != nil {
+				return nil, err
+			}
+			return blockedResp, nil
+		}
 		// 回包时把 TTL 改成剩余时间：缓存里的 TTL 是上游给的值，
 		// 原样回给客户端等于让客户端再多缓存一个完整周期。
 		adjusted, err := rewriteTTLs(cached, remaining)
@@ -191,6 +200,14 @@ func (e *Engine) Resolve(ctx context.Context, query []byte) ([]byte, error) {
 	}
 	if err := validateUpstreamResponse(query, response); err != nil {
 		return nil, err
+	}
+	// 上游应答进缓存前检查 CNAME 伪装：命中拦截时不写入缓存，确保关闭屏蔽或
+	// 把原域名加入白名单后立即可正常解析（#188）。
+	if blockedResp, hit, err := e.answerFromAdBlockCNAME(parsed, response, bypassCNAME); hit {
+		if err != nil {
+			return nil, err
+		}
+		return blockedResp, nil
 	}
 	e.storeInCache(key, response)
 	return withID(response, parsed.Header.ID)

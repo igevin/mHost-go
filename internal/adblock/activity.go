@@ -67,6 +67,8 @@ type ActivityEvent struct {
 	Action      Action
 	Reason      Reason
 	MatchedRule string
+	// CNAMETarget 非空表示本次拦截是由上游应答中的 CNAME 伪装目标触发（#188）。
+	CNAMETarget string
 }
 
 type sequencedEvent struct {
