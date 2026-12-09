@@ -11,4 +11,4 @@ package version
 // Version 是应用版本。发布线用 v 前缀的 tag（如 v0.1.2、v0.1.2-alpha），
 // 与本常量保持一致：发布脚本会拿 tag 去掉 v 前缀后与本常量比对，对不上
 // 就直接拒绝发布。
-const Version = "0.2.3"
+const Version = "0.2.4"
