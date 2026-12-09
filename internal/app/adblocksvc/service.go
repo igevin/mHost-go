@@ -181,6 +181,7 @@ type Service struct {
 
 	autoMu     sync.Mutex
 	autoCancel context.CancelFunc
+	autoWg     sync.WaitGroup
 	// settingsChanged 在自动刷新的设置变了的时候被通知（缓冲 1，非阻塞）。
 	// 等待期间必须能被打断：否则用户把间隔从 24 小时改成 1 小时，实际还要
 	// 等最多 24 小时才按新间隔抓取，看起来就像设置没生效。
@@ -981,22 +982,26 @@ func minPositiveDuration(a, b time.Duration) time.Duration {
 	return b
 }
 
-// StartAutoRefresh 启动后台自动刷新。重复调用只启动一次。
+// StartAutoRefresh 启动后台自动刷新。重复调用或 Close 之后调用均为空操作。
 //
 // 自动刷新被关掉时不会退出循环，只是隔一会儿再看一眼设置：用户随时
 // 可能再打开它。
 func (s *Service) StartAutoRefresh(ctx context.Context) {
 	s.autoMu.Lock()
 	defer s.autoMu.Unlock()
-	if s.autoCancel != nil {
+	if s.closed.Load() || s.autoCancel != nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	s.autoCancel = cancel
-	go s.autoRefreshLoop(ctx)
+	s.autoWg.Add(1)
+	go func() {
+		defer s.autoWg.Done()
+		s.autoRefreshLoop(ctx)
+	}()
 }
 
-// Close 停掉后台刷新。可以重复调用。
+// Close 停掉后台刷新并等待其退出。可以重复调用。
 func (s *Service) Close() {
 	s.closed.Store(true)
 
@@ -1008,6 +1013,7 @@ func (s *Service) Close() {
 	if cancel != nil {
 		cancel()
 	}
+	s.autoWg.Wait()
 }
 
 func (s *Service) autoRefreshLoop(ctx context.Context) {

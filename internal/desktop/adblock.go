@@ -3,6 +3,7 @@ package desktop
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -40,6 +41,8 @@ type AdBlockModel struct {
 	Async func(func())
 	// Dispatch 回到界面线程。
 	Dispatch func(func())
+	// AutoRefreshOnAdd 控制添加来源后是否自动触发一次后台抓取（默认开启，#185）。
+	AutoRefreshOnAdd bool
 
 	Problem *app.UIError
 	// BusyLabel 是进行中的操作说明（空表示没有）。
@@ -91,10 +94,11 @@ type AdBlockModel struct {
 func NewAdBlockModel(service *adblocksvc.Service) *AdBlockModel {
 	refreshCtx, refreshCancel := context.WithCancel(context.Background())
 	return &AdBlockModel{
-		Service:     service,
-		Async:       func(fn func()) { go fn() },
-		Dispatch:    func(fn func()) { fn() },
-		NewResponse: adblock.ResponseZeroAddress,
+		Service:          service,
+		Async:            func(fn func()) { go fn() },
+		Dispatch:         func(fn func()) { fn() },
+		AutoRefreshOnAdd: true,
+		NewResponse:      adblock.ResponseZeroAddress,
 		// 格式不再是用户要选的：默认 hosts，读不顺时服务端会探测并回写。
 		NewFormat:     adblock.FormatHosts,
 		refreshCtx:    refreshCtx,
@@ -246,13 +250,46 @@ func (m *AdBlockModel) canAddSource() bool {
 	return strings.TrimSpace(m.NewName) != "" && strings.TrimSpace(m.NewURL) != ""
 }
 
-// AddSource 按表单添加一个来源。成功后清空表单并关掉对话框，失败时留着
-// 让用户改，并把原因摆进对话框里。
+// HasSourceURL 报告当前来源列表里是否已经包含相同的地址（忽略首尾空白，
+// 协议与主机名不区分大小写，路径保持区分大小写）。
+func (m *AdBlockModel) HasSourceURL(rawURL string) bool {
+	target := canonicalSourceURL(rawURL)
+	if target == "" {
+		return false
+	}
+	for _, source := range m.State.Sources {
+		if canonicalSourceURL(source.URL) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalSourceURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return trimmed
+	}
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	parsed.Host = strings.ToLower(parsed.Host)
+	return parsed.String()
+}
+
+// AddSource 按表单添加一个来源。成功后清空表单、关掉对话框并自动后台抓取，
+// 失败时留着让用户改，并把原因摆进对话框里（#185）。
 func (m *AdBlockModel) AddSource() {
 	if m.Service == nil {
 		return
 	}
-	_, err := m.Service.AddSource(adblocksvc.SourceInput{
+	if m.HasSourceURL(m.NewURL) {
+		m.addSourceProblem = "This list has already been added."
+		return
+	}
+	created, err := m.Service.AddSource(adblocksvc.SourceInput{
 		Name:     m.NewName,
 		URL:      m.NewURL,
 		Response: m.NewResponse,
@@ -271,6 +308,40 @@ func (m *AdBlockModel) AddSource() {
 	m.NewName = ""
 	m.NewURL = ""
 	m.AddSourceOpen = false
+	if m.AutoRefreshOnAdd {
+		m.RefreshSource(created.ID)
+	}
+}
+
+// AddPreset 一键添加一个内置精选来源，并在成功后自动后台抓取（#185）。
+func (m *AdBlockModel) AddPreset(preset adblock.PresetSource) {
+	if m.Service == nil || m.BusyLabel != "" {
+		return
+	}
+	if m.HasSourceURL(preset.URL) {
+		m.addSourceProblem = "This list has already been added."
+		return
+	}
+	created, err := m.Service.AddSource(adblocksvc.SourceInput{
+		Name:     preset.Name,
+		URL:      preset.URL,
+		Response: preset.Response,
+		Format:   preset.Format,
+	})
+	m.finish("The source could not be added", err)
+	if err != nil {
+		if m.Problem != nil {
+			m.addSourceProblem = m.Problem.Message
+		}
+		return
+	}
+	m.addSourceProblem = ""
+	m.addSourceNameTouched = false
+	m.addSourceURLTouched = false
+	m.AddSourceOpen = false
+	if m.AutoRefreshOnAdd {
+		m.RefreshSource(created.ID)
+	}
 }
 
 // RequestRemoveSource 把指定来源置为待确认删除目标（#175）。

@@ -2,6 +2,8 @@ package desktop
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -9,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/igevin/mHost-go/internal/adblock"
 	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/app/adblocksvc"
@@ -32,6 +35,9 @@ func newAdBlockModel(t *testing.T, dnsRunning bool) (*AdBlockModel, *adblocksvc.
 	t.Cleanup(service.Close)
 	model := NewAdBlockModel(service)
 	model.DNSRunning = func() bool { return dnsRunning }
+	// 既有单测普遍填入 https://example.com/hosts 等占位地址，关闭添加后自动
+	// 联网抓取以保持离线确定性；默认自动刷新路径由专门的本地 httptest 测试覆盖。
+	model.AutoRefreshOnAdd = false
 	// 测试里同步跑：异步只会让断言变得不确定。
 	model.Async = func(fn func()) { fn() }
 	model.Dispatch = func(fn func()) { fn() }
@@ -962,10 +968,14 @@ func TestShellNotificationsIncludeAdBlockingOnlyOnItsPage(t *testing.T) {
 	t.Cleanup(service.Close)
 	adBlock := NewAdBlockModel(service)
 	adBlock.Load()
-	// 造一条问题：来源从没抓过。
-	adBlock.NewName = "list"
-	adBlock.NewURL = "https://example.com/hosts"
-	adBlock.AddSource()
+	// 造一条问题：来源从没抓过（直接走服务添加，避免测试发起真实外网请求）。
+	if _, err := service.AddSource(adblocksvc.SourceInput{
+		Name: "list", URL: "https://example.com/hosts",
+		Response: adblock.ResponseZeroAddress, Format: adblock.FormatHosts,
+	}); err != nil {
+		t.Fatalf("add source: %v", err)
+	}
+	adBlock.Load()
 
 	model := &AlphaModel{AdBlock: adBlock, Boot: &alphaboot.Result{}}
 	model.SelectedNav = navDNS
@@ -1130,5 +1140,149 @@ func TestDNSModelOffersTheAdBlockingEntry(t *testing.T) {
 	model.DNS.OnOpenAdBlocking()
 	if model.SelectedNav != navAdBlock {
 		t.Fatalf("selected nav = %d, want the Ad Blocking page", model.SelectedNav)
+	}
+}
+
+// —— 添加后自动抓取与预设来源（#185）——
+
+func TestAdBlockModelAddSourceAutoRefreshesByDefault(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("[Adblock Plus 2.0]\n! Title: Local\n||ads.example.com^\n||tracker.example.com^\n"))
+	}))
+	defer server.Close()
+
+	service, err := adblocksvc.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	t.Cleanup(service.Close)
+
+	model := NewAdBlockModel(service)
+	model.DNSRunning = func() bool { return true }
+	model.Async = func(fn func()) { fn() }
+	model.Dispatch = func(fn func()) { fn() }
+	model.Load()
+
+	if !model.AutoRefreshOnAdd {
+		t.Fatal("AutoRefreshOnAdd must default to true")
+	}
+
+	model.OpenAddSource()
+	model.NewName = "Local OISD"
+	model.NewURL = server.URL + "/list.txt"
+	model.AddSource()
+
+	if model.AddSourceOpen {
+		t.Fatal("dialog must close after adding source")
+	}
+	if model.Problem != nil {
+		t.Fatalf("problem = %+v, want nil after auto-refresh succeeds", model.Problem)
+	}
+	if len(model.State.Sources) != 1 {
+		t.Fatalf("sources = %+v, want 1", model.State.Sources)
+	}
+	source := model.State.Sources[0]
+	if source.RuleCount != 2 || source.LastFetchedAt == nil {
+		t.Fatalf("source = %+v, want 2 fetched rules immediately after add", source)
+	}
+	if source.Format != adblock.FormatDomains {
+		t.Fatalf("format = %q, want %q detected and persisted", source.Format, adblock.FormatDomains)
+	}
+}
+
+func TestAdBlockModelAddPresetAndRejectDuplicateURL(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("||ads.example.com^\n"))
+	}))
+	defer server.Close()
+
+	service, err := adblocksvc.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	t.Cleanup(service.Close)
+
+	model := NewAdBlockModel(service)
+	model.DNSRunning = func() bool { return true }
+	model.Async = func(fn func()) { fn() }
+	model.Dispatch = func(fn func()) { fn() }
+	model.Load()
+
+	preset := adblock.PresetSource{
+		Name:        "Sample Preset",
+		URL:         server.URL + "/preset.txt",
+		Description: "Compact ads and trackers",
+		Format:      adblock.FormatDomains,
+		Response:    adblock.ResponseZeroAddress,
+	}
+	model.OpenAddSource()
+	model.AddPreset(preset)
+
+	if model.AddSourceOpen {
+		t.Fatal("dialog must close after adding preset")
+	}
+	if model.Problem != nil {
+		t.Fatalf("problem = %+v", model.Problem)
+	}
+	if !model.HasSourceURL(preset.URL) {
+		t.Fatal("HasSourceURL must return true for an added preset")
+	}
+	if len(model.State.Sources) != 1 || model.State.Sources[0].RuleCount != 1 {
+		t.Fatalf("sources = %+v, want 1 fetched preset source", model.State.Sources)
+	}
+
+	// 重复添加同一个 URL（无论走预设还是手工表单）都应拒绝并给出内联提示。
+	model.OpenAddSource()
+	model.AddPreset(preset)
+	if !model.AddSourceOpen || model.addSourceProblem == "" {
+		t.Fatalf("duplicate preset: open=%v problem=%q, want inline duplicate error", model.AddSourceOpen, model.addSourceProblem)
+	}
+	if len(model.State.Sources) != 1 {
+		t.Fatalf("sources = %+v, want duplicate rejected", model.State.Sources)
+	}
+
+	model.NewName = "Custom duplicate"
+	model.NewURL = preset.URL
+	model.AddSource()
+	if !model.AddSourceOpen || model.addSourceProblem == "" {
+		t.Fatalf("duplicate manual add: open=%v problem=%q, want inline duplicate error", model.AddSourceOpen, model.addSourceProblem)
+	}
+	if len(model.State.Sources) != 1 {
+		t.Fatalf("sources = %+v, want duplicate rejected", model.State.Sources)
+	}
+}
+
+func TestAdBlockAddSourceDialogRendersPresetsAndAddedState(t *testing.T) {
+	model, service := newAdBlockModel(t, true)
+	presets := adblock.PresetSources()
+	if len(presets) == 0 {
+		t.Fatal("PresetSources() must not be empty")
+	}
+	if _, err := service.AddSource(adblocksvc.SourceInput{
+		Name:     presets[0].Name,
+		URL:      presets[0].URL,
+		Response: presets[0].Response,
+		Format:   presets[0].Format,
+	}); err != nil {
+		t.Fatalf("seed preset: %v", err)
+	}
+	model.Load()
+	model.OpenAddSource()
+
+	tester := ui.NewTester(model.View, 1120, 760)
+	tester.Frame()
+	if !tester.HasText("Popular lists") {
+		t.Fatalf("Add Source dialog missing Popular lists section: %q", tester.Texts())
+	}
+	for _, preset := range presets {
+		if !tester.HasText(preset.Name) {
+			t.Fatalf("Add Source dialog missing preset %q: %q", preset.Name, tester.Texts())
+		}
+	}
+	if !tester.HasText("Added") {
+		t.Fatalf("Add Source dialog missing Added badge for existing preset: %q", tester.Texts())
+	}
+	if !tester.HasText("Use") {
+		t.Fatalf("Add Source dialog missing Use button for unadded presets: %q", tester.Texts())
 	}
 }

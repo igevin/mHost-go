@@ -160,9 +160,9 @@ func (m *AdBlockModel) addSourceDialog(c *ui.Context) {
 	open := true
 	ui.Modal(c, &open, func() {
 		theme := c.Theme()
-		ui.Column(c).Width(420).Gap(12).Padding(16).Children(func() {
+		ui.Column(c).Width(480).Gap(12).Padding(16).Children(func() {
 			ui.Text(c, "Add a Source").FontSize(fontTitle).Bold()
-			ui.Text(c, "Paste the address of a list of ad domains.").
+			ui.Text(c, "Choose a popular list or paste the address of your own.").
 				FontSize(fontSecondary).TextColor(theme.TextMuted)
 			name := ui.TextInput(c, &m.NewName).AutoFocus().Placeholder("Name")
 			nameSubmitted := name.Submitted()
@@ -199,6 +199,26 @@ func (m *AdBlockModel) addSourceDialog(c *ui.Context) {
 						m.NewResponse = adblock.ResponseNXDomain
 					}
 				})
+			})
+
+			ui.Text(c, "Popular lists").FontSize(fontSecondary).Bold()
+			ui.Column(c).Gap(6).Children(func() {
+				for _, preset := range adblock.PresetSources() {
+					added := m.HasSourceURL(preset.URL)
+					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+							ui.Text(c, preset.Name).FontSize(fontBody).MinWidth(0)
+							ui.Text(c, preset.Description).FontSize(fontCaption).TextColor(theme.TextMuted).MinWidth(0)
+						})
+						label := "Use"
+						if added {
+							label = "Added"
+						}
+						if ui.Button(c, label).Disabled(added || m.BusyLabel != "").Clicked() {
+							m.AddPreset(preset)
+						}
+					})
+				}
 			})
 
 			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {

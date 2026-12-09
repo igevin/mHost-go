@@ -199,23 +199,67 @@ func ParseHostsBlocklist(content string) ParseResult {
 	return ParseResult{Domains: domains, ErrorCount: errorCount}
 }
 
-// ParseDomainsBlocklist 解析「一行一个裸域名」的 blocklist（anti-AD 的
-// domains 版、oisd、Peter Lowe 的列表等）。
+// ParseDomainsBlocklist 解析「一行一个域名」的 blocklist（裸域名列表如
+// anti-AD domains / Peter Lowe，以及主流 Adblock DNS 语法如 OISD / HaGeZi /
+// AdGuard DNS Filter 的 `||example.com^` 与 `!` 注释，#185）。
 //
-// 先去掉行内注释（`#` 之后的部分；`#` 不是合法域名字符，截掉是安全的），
-// 再走 NormalizeDomain 校验：非法行计数，不静默保留。
+// 兼容与安全边界：
+//   - 注释行：`#`、`!` 开头与 `[Adblock ...]` 元数据头忽略不计错；
+//   - 纯域名 Adblock 规则：`||domain^`（及无范围收窄的 `||domain^$important`）
+//     语义上与本引擎的标签边界后缀匹配完全一致；
+//   - 本源例外规则：`@@||domain^` 按标签边界后缀剔除本列表内该域名及其所有
+//     子域（因为缓存格式与原版 mHost 互通，仅存屏蔽域名列表，故若同列表存在
+//     其父域屏蔽规则，子域放行需通过用户白名单配置）；
+//   - 浏览器级规则：元素隐藏（`##` / `#@#` / `#?#` / `#$#` / `#%#`）、路径规则
+//     （`||example.com/ad.js`）、条件修饰符（`$third-party` / `$domain=...` 等）、
+//     正则与通配符一律不截断吸收，计入 ErrorCount 以便超阈值时告警。
 func ParseDomainsBlocklist(content string) ParseResult {
 	var domains []string
+	var exceptions map[string]struct{}
 	errorCount := 0
 	for _, line := range strings.Split(content, "\n") {
-		candidate := line
-		if sharp := strings.IndexByte(candidate, '#'); sharp >= 0 {
-			candidate = candidate[:sharp]
-		}
-		candidate = strings.TrimSpace(candidate)
+		candidate := strings.TrimSpace(line)
 		if candidate == "" {
 			continue
 		}
+		if candidate[0] == '#' || candidate[0] == '!' || isAdblockHeaderLine(candidate) {
+			continue
+		}
+		// 元素隐藏规则（example.com##.ad 等）必须在剥离行内注释前拦截：
+		// 直接按 '#' 截断会把整个站点域名误解析为封禁规则。
+		if isCosmeticRule(candidate) {
+			errorCount++
+			continue
+		}
+		if idx := inlineHashCommentIndex(candidate); idx >= 0 {
+			candidate = strings.TrimSpace(candidate[:idx])
+			if candidate == "" {
+				continue
+			}
+		}
+
+		if strings.HasPrefix(candidate, "@@") {
+			domain, ok := parseAdblockDomainRule(candidate[2:])
+			if !ok {
+				errorCount++
+				continue
+			}
+			if exceptions == nil {
+				exceptions = make(map[string]struct{})
+			}
+			exceptions[domain] = struct{}{}
+			continue
+		}
+		if strings.HasPrefix(candidate, "||") {
+			domain, ok := parseAdblockDomainRule(candidate)
+			if !ok {
+				errorCount++
+				continue
+			}
+			domains = append(domains, domain)
+			continue
+		}
+
 		domain, err := NormalizeDomain(candidate)
 		if err != nil {
 			errorCount++
@@ -223,7 +267,84 @@ func ParseDomainsBlocklist(content string) ParseResult {
 		}
 		domains = append(domains, domain)
 	}
+	if len(exceptions) > 0 && len(domains) > 0 {
+		filtered := domains[:0]
+		for _, domain := range domains {
+			if matchesDomainSuffixSet(domain, exceptions) {
+				continue
+			}
+			filtered = append(filtered, domain)
+		}
+		domains = filtered
+	}
 	return ParseResult{Domains: domains, ErrorCount: errorCount}
+}
+
+// matchesDomainSuffixSet 判断 domain 自身或其任意父域（按标签边界）是否在集合中。
+func matchesDomainSuffixSet(domain string, set map[string]struct{}) bool {
+	for {
+		if _, ok := set[domain]; ok {
+			return true
+		}
+		dot := strings.IndexByte(domain, '.')
+		if dot < 0 {
+			return false
+		}
+		domain = domain[dot+1:]
+		if domain == "" {
+			return false
+		}
+	}
+}
+
+// isAdblockHeaderLine 判断是否为 `[Adblock Plus 2.0]` 这类列表头部声明。
+func isAdblockHeaderLine(line string) bool {
+	if len(line) < 9 || line[0] != '[' || line[len(line)-1] != ']' {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(line[1:len(line)-1]), "adblock")
+}
+
+// isCosmeticRule 判断是否为浏览器元素隐藏 / 脚本注入类规则。
+func isCosmeticRule(line string) bool {
+	return strings.Contains(line, "##") ||
+		strings.Contains(line, "#@#") ||
+		strings.Contains(line, "#?#") ||
+		strings.Contains(line, "#$#") ||
+		strings.Contains(line, "#%#")
+}
+
+// inlineHashCommentIndex 找到跟在空白后面的 '#' 行内注释起始位置。
+func inlineHashCommentIndex(line string) int {
+	for i := 1; i < len(line); i++ {
+		if line[i] == '#' && (line[i-1] == ' ' || line[i-1] == '\t') {
+			return i
+		}
+	}
+	return -1
+}
+
+// parseAdblockDomainRule 解析纯域名级 Adblock DNS 规则：`||example.com^`
+// 或 `||example.com^$important`。带路径、通配符或条件修饰符的规则一律拒绝。
+func parseAdblockDomainRule(raw string) (string, bool) {
+	if !strings.HasPrefix(raw, "||") {
+		return "", false
+	}
+	rest := raw[2:]
+	caret := strings.IndexByte(rest, '^')
+	if caret <= 0 {
+		return "", false
+	}
+	domainPart := rest[:caret]
+	tail := strings.TrimSpace(rest[caret+1:])
+	if tail != "" && !strings.EqualFold(tail, "$important") {
+		return "", false
+	}
+	domain, err := NormalizeDomain(domainPart)
+	if err != nil {
+		return "", false
+	}
+	return domain, true
 }
 
 // ParseWarning 判断一次解析是否值得给用户一个警告，返回警告文字（没有
