@@ -1600,3 +1600,153 @@ func TestApplyRefreshResultToleratesAFormatWrittenBackByARefresh(t *testing.T) {
 		t.Fatal("a real edit by someone else must still be caught")
 	}
 }
+
+// —— 有效变更通知回调（#183：联动系统 DNS 缓存刷新）——
+
+func TestOnEffectiveChangeCallback(t *testing.T) {
+	var body atomic.Value
+	body.Store("0.0.0.0 ads.example.com\n")
+	var etag atomic.Value
+	etag.Store(`"v1"`)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		currentTag := etag.Load().(string)
+		if r.Header.Get("If-None-Match") == currentTag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", currentTag)
+		_, _ = w.Write([]byte(body.Load().(string)))
+	}))
+	defer server.Close()
+
+	var notifications atomic.Int32
+	service := newService(t, WithOnEffectiveChange(func() {
+		notifications.Add(1)
+	}))
+	source := addSourceFor(t, service, server.URL+"/hosts")
+
+	// 关闭态下的各种改动不会影响当前 DNS 裁决，不应无谓触发缓存刷新。
+	if err := service.Refresh(context.Background(), source.ID); err != nil {
+		t.Fatalf("refresh while disabled: %v", err)
+	}
+	if err := service.AddWhitelist("safe.example.com"); err != nil {
+		t.Fatalf("add whitelist while disabled: %v", err)
+	}
+	if err := service.RemoveWhitelist("safe.example.com"); err != nil {
+		t.Fatalf("remove whitelist while disabled: %v", err)
+	}
+	if err := service.SetSourceEnabled(source.ID, false); err != nil {
+		t.Fatalf("pause source while disabled: %v", err)
+	}
+	if err := service.SetSourceEnabled(source.ID, true); err != nil {
+		t.Fatalf("resume source while disabled: %v", err)
+	}
+	if got := notifications.Load(); got != 0 {
+		t.Fatalf("notifications while disabled = %d, want 0", got)
+	}
+
+	// 开启开关：关 → 开 必须触发；重复设为 true 不再触发。
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	if got := notifications.Load(); got != 1 {
+		t.Fatalf("notifications after enable = %d, want 1", got)
+	}
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable again: %v", err)
+	}
+	if got := notifications.Load(); got != 1 {
+		t.Fatalf("notifications after redundant enable = %d, want 1", got)
+	}
+
+	// 开启态下白名单增删触发。
+	if err := service.AddWhitelist("allow.example.com"); err != nil {
+		t.Fatalf("add whitelist: %v", err)
+	}
+	if err := service.RemoveWhitelist("allow.example.com"); err != nil {
+		t.Fatalf("remove whitelist: %v", err)
+	}
+	if got := notifications.Load(); got != 3 {
+		t.Fatalf("notifications after whitelist add/remove = %d, want 3", got)
+	}
+
+	// 开启态下 304 Not Modified 没有改变规则，不应触发；内容变化后刷新应触发。
+	if err := service.Refresh(context.Background(), source.ID); err != nil {
+		t.Fatalf("refresh 304: %v", err)
+	}
+	if got := notifications.Load(); got != 3 {
+		t.Fatalf("notifications after 304 refresh = %d, want 3", got)
+	}
+	body.Store("0.0.0.0 ads.example.com\n0.0.0.0 tracker.example.com\n")
+	etag.Store(`"v2"`)
+	if err := service.Refresh(context.Background(), source.ID); err != nil {
+		t.Fatalf("refresh v2: %v", err)
+	}
+	if got := notifications.Load(); got != 4 {
+		t.Fatalf("notifications after updated refresh = %d, want 4", got)
+	}
+
+	// 仅改来源名称不改变拦截语义，不应触发；改应答类型应触发。
+	if err := service.UpdateSource(source.ID, SourceInput{
+		Name:     "renamed",
+		URL:      server.URL + "/hosts",
+		Response: adblock.ResponseZeroAddress,
+		Format:   adblock.FormatHosts,
+	}); err != nil {
+		t.Fatalf("rename source: %v", err)
+	}
+	if got := notifications.Load(); got != 4 {
+		t.Fatalf("notifications after rename = %d, want 4", got)
+	}
+	if err := service.UpdateSource(source.ID, SourceInput{
+		Name:     "renamed",
+		URL:      server.URL + "/hosts",
+		Response: adblock.ResponseNXDomain,
+		Format:   adblock.FormatHosts,
+	}); err != nil {
+		t.Fatalf("change response: %v", err)
+	}
+	if got := notifications.Load(); got != 5 {
+		t.Fatalf("notifications after response change = %d, want 5", got)
+	}
+
+	// 暂停来源触发，重复暂停不触发；删除已停用来源不触发。
+	if err := service.SetSourceEnabled(source.ID, false); err != nil {
+		t.Fatalf("pause source: %v", err)
+	}
+	if err := service.SetSourceEnabled(source.ID, false); err != nil {
+		t.Fatalf("pause source again: %v", err)
+	}
+	if got := notifications.Load(); got != 6 {
+		t.Fatalf("notifications after pause = %d, want 6", got)
+	}
+	if err := service.RemoveSource(source.ID); err != nil {
+		t.Fatalf("remove paused source: %v", err)
+	}
+	if got := notifications.Load(); got != 6 {
+		t.Fatalf("notifications after removing paused source = %d, want 6", got)
+	}
+
+	// 删除启用中的来源应触发。
+	activeSource := addSourceFor(t, service, server.URL+"/hosts")
+	if err := service.Refresh(context.Background(), activeSource.ID); err != nil {
+		t.Fatalf("refresh active source: %v", err)
+	}
+	beforeRemove := notifications.Load()
+	if err := service.RemoveSource(activeSource.ID); err != nil {
+		t.Fatalf("remove active source: %v", err)
+	}
+	if got := notifications.Load(); got != beforeRemove+1 {
+		t.Fatalf("notifications after removing active source = %d, want %d", got, beforeRemove+1)
+	}
+
+	// 支持运行后通过 SetOnEffectiveChange 替换/接线回调（alphaboot 组装顺序）。
+	var replaced atomic.Int32
+	service.SetOnEffectiveChange(func() { replaced.Add(1) })
+	if err := service.SetEnabled(false); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	if got := replaced.Load(); got != 1 {
+		t.Fatalf("replaced callback calls = %d, want 1", got)
+	}
+}

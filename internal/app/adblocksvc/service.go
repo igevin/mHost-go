@@ -88,6 +88,13 @@ func WithAutoRefreshIdle(idle time.Duration) Option {
 	return func(s *Service) { s.idle = idle }
 }
 
+// WithOnEffectiveChange 注册「裁决结果发生变化」后的通知回调（#183）。
+//
+// 回调总在所有内部锁之外执行，用于驱动 DNS 运行时刷新系统 DNS 缓存。
+func WithOnEffectiveChange(fn func()) Option {
+	return func(s *Service) { s.onEffectiveChange = fn }
+}
+
 // Service 是广告屏蔽的服务。
 type Service struct {
 	store     *adblock.Store
@@ -132,6 +139,11 @@ type Service struct {
 	// refreshMu 串行化刷新：两个刷新同时写同一个缓存文件、同时改同一个
 	// 来源记录，只会让「谁赢了」变得不可解释。
 	refreshMu sync.Mutex
+
+	// onEffectiveChange 在会改变当前 DNS 拦截裁决的操作完成后回调（#183）。
+	// 单独一把 RWMutex 保护，调用时总在锁外，不与 mu/engineMu/compileMu 成环。
+	onEffectiveChangeMu sync.RWMutex
+	onEffectiveChange   func()
 
 	autoMu     sync.Mutex
 	autoCancel context.CancelFunc
@@ -309,18 +321,44 @@ func (s *Service) Issues() []adblock.Issue {
 	return issues
 }
 
+// SetOnEffectiveChange 设置（或清除）「裁决结果发生变化」后的通知回调（#183）。
+//
+// 用于在服务与 DNS 运行时分步组装的场景（如 alphaboot）后置接线。
+func (s *Service) SetOnEffectiveChange(fn func()) {
+	s.onEffectiveChangeMu.Lock()
+	s.onEffectiveChange = fn
+	s.onEffectiveChangeMu.Unlock()
+}
+
+// notifyEffectiveChange 在锁外触发有效变更回调。
+func (s *Service) notifyEffectiveChange() {
+	s.onEffectiveChangeMu.RLock()
+	fn := s.onEffectiveChange
+	s.onEffectiveChangeMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 // SetEnabled 开或关广告屏蔽。
 //
 // 走增量路径：只换引擎的开关，规则原样沿用（不重读缓存、不重建规则集，
 // #138）。开关是用户最常点的按钮，规则可能有几十万条。
 func (s *Service) SetEnabled(enabled bool) error {
+	changed := false
 	if err := s.commitState(func(state *adblock.State) error {
-		state.Enabled = enabled
+		if state.Enabled != enabled {
+			changed = true
+			state.Enabled = enabled
+		}
 		return nil
 	}); err != nil {
 		return err
 	}
 	s.applyEnabled()
+	if changed {
+		s.notifyEffectiveChange()
+	}
 	return nil
 }
 
@@ -402,6 +440,8 @@ func (s *Service) UpdateSource(sourceID string, input SourceInput) error {
 		return err
 	}
 
+	wasEnabled := false
+	sourceWasEnabled := false
 	s.mu.Lock()
 	index := indexOfSource(&s.state, sourceID)
 	if index < 0 {
@@ -409,6 +449,8 @@ func (s *Service) UpdateSource(sourceID string, input SourceInput) error {
 		return ErrSourceNotFound
 	}
 	current := s.state.Sources[index]
+	wasEnabled = s.state.Enabled
+	sourceWasEnabled = current.Enabled
 	s.mu.Unlock()
 
 	dropCache := current.URL != normalized.URL || current.Format != normalized.Format
@@ -421,12 +463,17 @@ func (s *Service) UpdateSource(sourceID string, input SourceInput) error {
 		}
 	}
 
+	effectiveChanged := false
 	if err := s.commit(func(state *adblock.State) error {
 		index := indexOfSource(state, sourceID)
 		if index < 0 {
 			return ErrSourceNotFound
 		}
 		source := &state.Sources[index]
+		if state.Enabled && source.Enabled &&
+			(source.URL != normalized.URL || source.Format != normalized.Format || source.Response != normalized.Response) {
+			effectiveChanged = true
+		}
 		source.Name = normalized.Name
 		source.URL = normalized.URL
 		source.Response = normalized.Response
@@ -439,35 +486,56 @@ func (s *Service) UpdateSource(sourceID string, input SourceInput) error {
 		// 缓存已经删了、状态没改成：引擎要跟磁盘一致（旧规则不能继续在
 		// 引擎里冒充「当前来源的规则」）。
 		s.syncEngine()
+		if wasEnabled && sourceWasEnabled {
+			s.notifyEffectiveChange()
+		}
 		return fmt.Errorf("the old cache was removed but the source could not be updated: %w", err)
+	}
+	if effectiveChanged {
+		s.notifyEffectiveChange()
 	}
 	return nil
 }
 
 // SetSourceEnabled 启用或停用一个来源。
 func (s *Service) SetSourceEnabled(sourceID string, enabled bool) error {
-	return s.commit(func(state *adblock.State) error {
+	effectiveChanged := false
+	if err := s.commit(func(state *adblock.State) error {
 		index := indexOfSource(state, sourceID)
 		if index < 0 {
 			return ErrSourceNotFound
 		}
-		state.Sources[index].Enabled = enabled
+		if state.Sources[index].Enabled != enabled {
+			effectiveChanged = state.Enabled
+			state.Sources[index].Enabled = enabled
+		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	if effectiveChanged {
+		s.notifyEffectiveChange()
+	}
+	return nil
 }
 
 // RemoveSource 删除一个来源，连同它的缓存。
 func (s *Service) RemoveSource(sourceID string) error {
+	effectiveChanged := false
 	err := s.commit(func(state *adblock.State) error {
 		index := indexOfSource(state, sourceID)
 		if index < 0 {
 			return ErrSourceNotFound
 		}
+		effectiveChanged = state.Enabled && state.Sources[index].Enabled
 		state.Sources = append(state.Sources[:index], state.Sources[index+1:]...)
 		return nil
 	})
 	if err != nil {
 		return err
+	}
+	if effectiveChanged {
+		s.notifyEffectiveChange()
 	}
 	if err := s.store.DeleteCache(sourceID); err != nil {
 		return fmt.Errorf("the source was removed but its cache file could not be deleted: %w", err)
@@ -481,18 +549,23 @@ func (s *Service) AddWhitelist(raw string) error {
 	if err != nil {
 		return fmt.Errorf("invalid whitelist entry: %w", err)
 	}
+	effectiveChanged := false
 	if err := s.commitState(func(state *adblock.State) error {
 		for _, existing := range state.Whitelist {
 			if existing == domain {
 				return fmt.Errorf("%q is already in the whitelist", domain)
 			}
 		}
+		effectiveChanged = state.Enabled
 		state.Whitelist = append(state.Whitelist, domain)
 		return nil
 	}); err != nil {
 		return err
 	}
 	s.applyWhitelist()
+	if effectiveChanged {
+		s.notifyEffectiveChange()
+	}
 	return nil
 }
 
@@ -521,9 +594,11 @@ func (s *Service) RemoveWhitelist(raw string) error {
 	if err != nil {
 		return fmt.Errorf("invalid whitelist entry: %w", err)
 	}
+	effectiveChanged := false
 	if err := s.commitState(func(state *adblock.State) error {
 		for index, existing := range state.Whitelist {
 			if existing == domain {
+				effectiveChanged = state.Enabled
 				state.Whitelist = append(state.Whitelist[:index], state.Whitelist[index+1:]...)
 				return nil
 			}
@@ -533,6 +608,9 @@ func (s *Service) RemoveWhitelist(raw string) error {
 		return err
 	}
 	s.applyWhitelist()
+	if effectiveChanged {
+		s.notifyEffectiveChange()
+	}
 	return nil
 }
 
@@ -562,13 +640,16 @@ func (s *Service) Refresh(ctx context.Context, sourceID string) error {
 		startedWith = *source
 	}
 
-	refreshErr := s.refresher.Refresh(ctx, &working, sourceID)
+	refreshOutcome, refreshErr := s.refresher.RefreshWithOutcome(ctx, &working, sourceID)
 
-	outcome, saveErr := s.applyRefreshResult(sourceID, startedWith, working)
+	outcome, saveErr, rulesChanged := s.applyRefreshResultWithChange(sourceID, startedWith, working, refreshErr == nil && !refreshOutcome.NotModified)
 	// 引擎跟磁盘走：缓存已经写好了，存不下状态也不能让规则和缓存对不上。
 	// 编译在状态锁之外做（#138）：几十万条规则要几百毫秒，不能把界面读
 	// 状态堵住。
 	s.syncEngine()
+	if rulesChanged {
+		s.notifyEffectiveChange()
+	}
 	if outcome != nil {
 		return outcome
 	}
@@ -581,11 +662,19 @@ func (s *Service) Refresh(ctx context.Context, sourceID string) error {
 	return nil
 }
 
-// applyRefreshResult 在锁内把抓取结果写回状态。
-//
-// 返回两个错误：outcome 是这次刷新要报给调用方的（来源被删、被改）；
-// saveErr 是「规则抓到了但状态存不下」。两者都为 nil 表示状态已经更新。
+// applyRefreshResult 在锁内把抓取结果写回状态（保留既有签名供单测直调）。
 func (s *Service) applyRefreshResult(sourceID string, startedWith adblock.Source, working adblock.State) (outcome error, saveErr error) {
+	outcome, saveErr, _ = s.applyRefreshResultWithChange(sourceID, startedWith, working, false)
+	return outcome, saveErr
+}
+
+// applyRefreshResultWithChange 在锁内把抓取结果写回状态，并报告本次刷新是否
+// 改变了当前启用中的屏蔽规则（用于触发系统 DNS 缓存刷新）。
+//
+// 返回三个值：outcome 是这次刷新要报给调用方的（来源被删、被改）；
+// saveErr 是「规则抓到了但状态存不下」；rulesChanged 表示生效中的屏蔽规则
+// 发生了实际变化（写入了新缓存或丢弃了旧缓存）。
+func (s *Service) applyRefreshResultWithChange(sourceID string, startedWith adblock.Source, working adblock.State, cacheUpdated bool) (outcome error, saveErr error, rulesChanged bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -594,9 +683,9 @@ func (s *Service) applyRefreshResult(sourceID string, startedWith adblock.Source
 		// 抓取期间来源被删了：刚写进去的缓存没人清理，会留下孤儿文件。
 		// 删掉它，并当作失败处理。
 		if err := s.store.DeleteCache(sourceID); err != nil {
-			return fmt.Errorf("%w: it was removed while it was being refreshed (and its cache could not be deleted: %v)", ErrSourceNotFound, err), nil
+			return fmt.Errorf("%w: it was removed while it was being refreshed (and its cache could not be deleted: %v)", ErrSourceNotFound, err), nil, false
 		}
-		return fmt.Errorf("%w: it was removed while it was being refreshed", ErrSourceNotFound), nil
+		return fmt.Errorf("%w: it was removed while it was being refreshed", ErrSourceNotFound), nil, false
 	}
 	fetched := working.FindSource(sourceID)
 	if current := s.state.Sources[index]; current.URL != startedWith.URL || formatChangedBySomeoneElse(current, startedWith, fetched) {
@@ -604,7 +693,7 @@ func (s *Service) applyRefreshResult(sourceID string, startedWith adblock.Source
 		// 来源的规则生效 —— 否则用户以为换到了新列表，拦的还是旧列表，
 		// 而界面上显示「刚刚抓取成功」。
 		if err := s.store.DeleteCache(sourceID); err != nil {
-			return fmt.Errorf("the source was changed while it was being refreshed, and the fetched rules could not be discarded: %w", err), nil
+			return fmt.Errorf("the source was changed while it was being refreshed, and the fetched rules could not be discarded: %w", err), nil, false
 		}
 		message := "the source was changed while it was being refreshed; the fetched rules were discarded"
 		failedAt := s.now().UTC()
@@ -618,14 +707,16 @@ func (s *Service) applyRefreshResult(sourceID string, startedWith adblock.Source
 		if err := s.store.Save(next); err == nil {
 			s.state = next
 		}
-		return errors.New(message), nil
+		return errors.New(message), nil, s.state.Enabled && current.Enabled
 	}
 
 	next := cloneState(s.state)
+	activeTarget := false
 	if fetched != nil {
 		// 只写回「抓取结果」那几栏：抓取期间用户可能改了名称、地址、
 		// 开关或应答方式，那些不该被一次抓取覆盖。
 		target := &next.Sources[indexOfSource(&next, sourceID)]
+		activeTarget = next.Enabled && target.Enabled
 		target.LastFetchedAt = fetched.LastFetchedAt
 		target.LastError = fetched.LastError
 		target.RuleCount = fetched.RuleCount
@@ -639,10 +730,10 @@ func (s *Service) applyRefreshResult(sourceID string, startedWith adblock.Source
 		}
 	}
 	if err := s.store.Save(next); err != nil {
-		return nil, err
+		return nil, err, cacheUpdated && activeTarget
 	}
 	s.state = next
-	return nil, nil
+	return nil, nil, cacheUpdated && activeTarget
 }
 
 // formatChangedBySomeoneElse 报告来源的格式是不是被**这次刷新以外**的人改

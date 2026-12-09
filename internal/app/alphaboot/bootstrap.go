@@ -201,6 +201,10 @@ func Prepare(ctx context.Context, opts Options) (*Result, error) {
 			Message: "DNS mode is unavailable in this build",
 			Detail:  runtimeErr.Error(), Recoverable: true,
 		})
+	} else if adBlockService != nil && runtime != nil {
+		// 广告屏蔽开关、白名单或启用来源发生变化时，若 DNS 模式正在运行，
+		// 异步防抖刷新系统 DNS 缓存，确保 macOS mDNSResponder 立即生效（#183）。
+		adBlockService.SetOnEffectiveChange(runtime.ScheduleSystemCacheFlush)
 	}
 
 	return &Result{

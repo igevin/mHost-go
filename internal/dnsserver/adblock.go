@@ -8,6 +8,16 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 
 	"github.com/igevin/mHost-go/internal/adblock"
+	"github.com/igevin/mHost-go/internal/dnsrule"
+)
+
+const (
+	// typeSVCB 与 typeHTTPS 是 RFC 9460 的服务绑定记录类型。
+	// 现代 macOS / Safari / Chrome 会与 A/AAAA 并发发起 HTTPS(65) 查询，
+	// 其 ipv4hint/ipv6hint 与 TargetName 可能绕过仅针对 A/AAAA 的拦截，
+	// 或持续将已屏蔽域名泄露给上游 DNS（#183）。
+	typeSVCB  dnsmessage.Type = 64
+	typeHTTPS dnsmessage.Type = 65
 )
 
 // 广告屏蔽接进查询路径。
@@ -19,8 +29,8 @@ import (
 // 本地规则排在**广告屏蔽之前**（#155）：本地规则是用户逐条手写的明确意图，
 // 广告屏蔽是批量过滤，批量过滤盖住明确意图时用户无从察觉。一条本地规则
 // 相当于「带地址的白名单」—— 与广告屏蔽自己的语义一致（白名单本来就优先
-// 于规则）。代价是：用户给广告域名写了本地规则时，广告屏蔽对它失效，这是
-// 显式的语义选择。
+// 于规则）。即使本地规则只配置了 IPv4，该域名的 AAAA/HTTPS/SVCB 查询同样
+// 不受广告屏蔽拦截，避免误杀手写域名。
 //
 // 广告屏蔽排在**缓存之前**，这是与源项目的一处有意差别。源项目的顺序是
 // 「先查缓存、再判广告」，所以一个在开启屏蔽之前被缓存的域名，在 TTL 内
@@ -31,10 +41,22 @@ import (
 // 不会去查缓存；关掉之后走缓存/上游，拿到的是本来就该拿的答案。广告屏蔽
 // 自己的应答也不进缓存（否则关掉之后还要等 TTL 才恢复）。
 //
-// # 只拦 A/AAAA
+// # 拦截类型：A / AAAA / HTTPS / SVCB
 //
-// 与源项目一致：其他类型（MX、TXT、HTTPS/SVCB 等）照常透传上游。广告域名
-// 的 A/AAAA 被拦之后，浏览器已经拿不到地址了。
+// 除了地址记录 A/AAAA 外，同时拦截 RFC 9460 的 HTTPS(65) 与 SVCB(64)，
+// 堵住 ipv4hint/ipv6hint 绕过与上游查询泄露；MX/TXT 等其他记录照常透传上游。
+// 命中 zero_address 时，非 A 查询（AAAA/HTTPS/SVCB）统一返回带短 TTL SOA 的
+// NXDOMAIN，与 AAAA 口径一致。
+
+// isAdBlockQueryType 报告该查询类型是否参与广告屏蔽拦截。
+func isAdBlockQueryType(queryType dnsmessage.Type) bool {
+	switch queryType {
+	case dnsmessage.TypeA, dnsmessage.TypeAAAA, typeSVCB, typeHTTPS:
+		return true
+	default:
+		return false
+	}
+}
 
 // adBlockHolder 持有当前的广告屏蔽引擎。
 //
@@ -66,9 +88,16 @@ func (e *Engine) answerFromAdBlock(parsed parsedQuery) ([]byte, bool, error) {
 	if !engine.Enabled() {
 		return nil, false, nil
 	}
-	// 只有 A/AAAA 走广告屏蔽。
-	if _, supported := familyForType(parsed.Question.Type); !supported {
+	// 只有 A / AAAA / HTTPS / SVCB 走广告屏蔽。
+	if !isAdBlockQueryType(parsed.Question.Type) {
 		return nil, false, nil
+	}
+	// 本地 DNS 规则优先于广告屏蔽（#155/#183）：只要任意地址族的本地规则
+	// 覆盖了这个域名，其 AAAA / HTTPS / SVCB 查询同样不该被广告屏蔽错杀。
+	if rules := e.Rules(); rules != nil {
+		if _, ok := rules.Lookup(parsed.Question.Name.String(), dnsrule.FamilyAny); ok {
+			return nil, false, nil
+		}
 	}
 	// 引擎自己会规范化（转小写、去尾点），这里把原始名字给它就行。
 	switch engine.Check(parsed.Question.Name.String()) {
@@ -81,10 +110,9 @@ func (e *Engine) answerFromAdBlock(parsed parsedQuery) ([]byte, bool, error) {
 		}
 		return answer, true, nil
 	case adblock.ActionZeroAddress:
-		// 0.0.0.0 是 IPv4：只有 A 查询能回它。AAAA 查询命中 IPv4 规则时回
-		// NXDOMAIN，而不是「NoError + 空答案」—— 后者在 RFC 2308 语义里是
-		// 「名字存在但没有这个类型的记录」，客户端会继续去别处解析，屏蔽
-		// 意图被完全绕开（源项目 PR #154 review P1）。
+		// 0.0.0.0 是 IPv4：只有 A 查询能回它。AAAA / HTTPS / SVCB 命中
+		// zero_address 规则时统一回带短 TTL SOA 的 NXDOMAIN，避免客户端通过
+		// NOERROR 空答案或 HTTPS ipv4hint/ipv6hint 绕过拦截（#154/#183）。
 		if parsed.Question.Type != dnsmessage.TypeA {
 			answer, err := nxdomainResponse(parsed)
 			if err != nil {

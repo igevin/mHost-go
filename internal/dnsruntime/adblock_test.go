@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -402,5 +403,114 @@ func TestRuntimeReportsWhenNoUpstreamIsLeft(t *testing.T) {
 	}
 	if status.UpstreamError == "" {
 		t.Fatal("the reason must be recorded when no upstream is left")
+	}
+}
+
+// —— 广告屏蔽变更联动系统 DNS 缓存刷新（#183）——
+
+type flushRecordingProcess struct {
+	*stubProcess
+	flushes atomic.Int32
+	err     atomic.Pointer[error]
+}
+
+func (p *flushRecordingProcess) FlushSystemCache(context.Context) error {
+	p.flushes.Add(1)
+	if ptr := p.err.Load(); ptr != nil {
+		return *ptr
+	}
+	return nil
+}
+
+type flushRecordingLauncher struct {
+	process *flushRecordingProcess
+}
+
+func (l *flushRecordingLauncher) Start(context.Context) (dnslifecycle.ProxyProcess, error) {
+	l.process = &flushRecordingProcess{stubProcess: &stubProcess{wait: make(chan error, 1)}}
+	return l.process, nil
+}
+
+func (l *flushRecordingLauncher) StopStale(context.Context) error { return nil }
+
+func newFlushTestRuntime(t *testing.T, debounce time.Duration) (*Runtime, *flushRecordingLauncher) {
+	t.Helper()
+	system := &stubSystemDNS{
+		capture: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindDHCPEmpty},
+		current: dnslifecycle.DNSState{Service: "Wi-Fi", Kind: dnslifecycle.KindDHCPEmpty},
+	}
+	launcher := &flushRecordingLauncher{}
+	runtime, err := New(Options{
+		Store:              dnslifecycle.NewFileStore(t.TempDir()),
+		SystemDNS:          system,
+		Launcher:           launcher,
+		UpstreamSource:     &stubUpstreamSource{servers: []string{"1.1.1.1"}},
+		LocalAddresses:     func() ([]netip.Addr, error) { return nil, nil },
+		Rules:              dnsrule.NewRuleSet("v1", nil),
+		ServerListen:       "127.0.0.1:0",
+		CacheFlushDebounce: debounce,
+	})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	return runtime, launcher
+}
+
+func TestRuntimeScheduleSystemCacheFlushDebouncesAndRespectsRunningState(t *testing.T) {
+	runtime, launcher := newFlushTestRuntime(t, 40*time.Millisecond)
+
+	// DNS 模式未运行时调度刷新必须静默跳过。
+	runtime.ScheduleSystemCacheFlush()
+	time.Sleep(80 * time.Millisecond)
+	if launcher.process != nil {
+		t.Fatal("proxy should not have started")
+	}
+
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	t.Cleanup(func() { _ = runtime.Stop(context.Background()) })
+
+	// 连续快速触发多次，防抖窗口内应合并为一次实际刷新。
+	for i := 0; i < 5; i++ {
+		runtime.ScheduleSystemCacheFlush()
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for launcher.process.flushes.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if got := launcher.process.flushes.Load(); got != 1 {
+		t.Fatalf("flushes = %d, want 1 merged flush", got)
+	}
+
+	// 刷新失败时错误必须通过 Errors() 暴露。
+	flushErr := errors.New("mDNSResponder unavailable")
+	launcher.process.err.Store(&flushErr)
+	runtime.ScheduleSystemCacheFlush()
+	select {
+	case err := <-runtime.Errors():
+		if !errors.Is(err, flushErr) {
+			t.Fatalf("error = %v, want wrapped %v", err, flushErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("flush error was not reported on Runtime.Errors()")
+	}
+}
+
+func TestRuntimeStopCancelsPendingSystemCacheFlush(t *testing.T) {
+	runtime, launcher := newFlushTestRuntime(t, 150*time.Millisecond)
+	if err := runtime.Start(context.Background()); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	runtime.ScheduleSystemCacheFlush()
+	if err := runtime.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop(): %v", err)
+	}
+	time.Sleep(220 * time.Millisecond)
+	if got := launcher.process.flushes.Load(); got != 0 {
+		t.Fatalf("flushes after Stop = %d, want 0", got)
 	}
 }

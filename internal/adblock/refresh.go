@@ -84,6 +84,12 @@ type RefreshResult struct {
 	Err      error
 }
 
+// RefreshOutcome 描述一次成功刷新的细节。
+type RefreshOutcome struct {
+	// NotModified 表示上游返回了 304，缓存内容未发生变化。
+	NotModified bool
+}
+
 // Refresh 刷新一个来源。
 //
 // 成功时：缓存写成规范化的 hosts 文本，来源记录更新
@@ -100,12 +106,18 @@ type RefreshResult struct {
 //     否则广告屏蔽会悄悄停摆；
 //   - 规则数超限（整份拒绝，不截断）。
 func (r *Refresher) Refresh(ctx context.Context, state *State, sourceID string) error {
+	_, err := r.RefreshWithOutcome(ctx, state, sourceID)
+	return err
+}
+
+// RefreshWithOutcome 刷新一个来源并返回是否命中 304 Not Modified。
+func (r *Refresher) RefreshWithOutcome(ctx context.Context, state *State, sourceID string) (RefreshOutcome, error) {
 	source := state.FindSource(sourceID)
 	if source == nil {
-		return fmt.Errorf("ad block source not found: %s", sourceID)
+		return RefreshOutcome{}, fmt.Errorf("ad block source not found: %s", sourceID)
 	}
 	started := time.Now()
-	err := r.refresh(ctx, source)
+	outcome, err := r.refresh(ctx, source)
 	duration := time.Since(started).Milliseconds()
 
 	source.LastRefreshDurationMS = &duration
@@ -114,19 +126,19 @@ func (r *Refresher) Refresh(ctx context.Context, state *State, sourceID string) 
 		failedAt := r.options.Now().UTC()
 		source.LastError = &message
 		source.LastRefreshFailedAt = &failedAt
-		return err
+		return RefreshOutcome{}, err
 	}
-	return nil
+	return outcome, nil
 }
 
 // refresh 是 Refresh 的主体：成功路径更新记录，失败路径不动缓存。
-func (r *Refresher) refresh(ctx context.Context, source *Source) error {
+func (r *Refresher) refresh(ctx context.Context, source *Source) (RefreshOutcome, error) {
 	// 缓存路径由来源 id 拼出来，id 来自磁盘 —— 先确认它是 UUID（#117）。
 	if _, err := r.store.CachePath(source.ID); err != nil {
-		return err
+		return RefreshOutcome{}, err
 	}
 	if source.Format != FormatHosts && source.Format != FormatDomains {
-		return fmt.Errorf("source %q has an unknown blocklist format %q; re-add it with a supported format", source.Name, source.Format)
+		return RefreshOutcome{}, fmt.Errorf("source %q has an unknown blocklist format %q; re-add it with a supported format", source.Name, source.Format)
 	}
 
 	// 有 ETag 且缓存还在才发条件请求：缓存不在了必须完整抓一遍，304 没有
@@ -140,7 +152,7 @@ func (r *Refresher) refresh(ctx context.Context, source *Source) error {
 
 	fetched, err := r.fetcher.FetchConditional(ctx, source.URL, etag)
 	if err != nil {
-		return err
+		return RefreshOutcome{}, err
 	}
 	if fetched.NotModified {
 		// 内容没变：缓存与规则数照旧，只把「上次成功」的时间更新到这次
@@ -153,38 +165,38 @@ func (r *Refresher) refresh(ctx context.Context, source *Source) error {
 			updated := fetched.ETag
 			source.ETag = &updated
 		}
-		return nil
+		return RefreshOutcome{NotModified: true}, nil
 	}
 
 	// 声明的格式读不顺时才探测另一种，并回写实际用的格式（#147）：落盘的
 	// 值只能是 hosts / domains，探测结果要落进来源里。
 	parsed, usedFormat, err := ParseBlocklistDetecting(string(fetched.Body), source.Format)
 	if err != nil {
-		return err
+		return RefreshOutcome{}, err
 	}
 	if err := r.checkRuleLimit(source, len(parsed.Domains)); err != nil {
-		return err
+		return RefreshOutcome{}, err
 	}
 	// 一条规则都解析不出来就是失败：上游返回空内容、格式选错都会走到这里。
 	// 把空结果写进缓存，等于让广告屏蔽悄悄停摆。
 	if len(parsed.Domains) == 0 {
 		if parsed.ErrorCount > 0 {
-			return fmt.Errorf(
+			return RefreshOutcome{}, fmt.Errorf(
 				"parsed 0 rules but %d lines failed to parse — the list is not in a format this app can read (hosts file or one domain per line)",
 				parsed.ErrorCount,
 			)
 		}
-		return fmt.Errorf("the source returned no rules (0 rules parsed); the previous rules are still in use")
+		return RefreshOutcome{}, fmt.Errorf("the source returned no rules (0 rules parsed); the previous rules are still in use")
 	}
 
 	// 写之前自检：写出去读不回来的规则宁可让这次刷新失败，也不能写进去
 	// 然后悄悄少拦（#139）。
 	if err := r.options.VerifyRules(parsed.Domains); err != nil {
-		return err
+		return RefreshOutcome{}, err
 	}
 
 	if err := r.store.WriteCache(source.ID, []byte(RenderCache(parsed.Domains))); err != nil {
-		return err
+		return RefreshOutcome{}, err
 	}
 
 	// 探测改写了格式：回写进来源，下次（以及别的应用）读到的就是实际用的
@@ -208,7 +220,7 @@ func (r *Refresher) refresh(ctx context.Context, source *Source) error {
 		source.ETag = &etag
 	}
 	source.LastRefreshFailedAt = nil
-	return nil
+	return RefreshOutcome{}, nil
 }
 
 // checkRuleLimit 校验规则数：来源自己的 override 优先，但不能突破绝对

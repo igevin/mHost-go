@@ -38,6 +38,9 @@ const defaultServerListen = "127.0.0.1:1053"
 // defaultUpstreamInterval 是上游刷新间隔。
 const defaultUpstreamInterval = 5 * time.Second
 
+// defaultCacheFlushDebounce 是广告屏蔽等高频变更触发系统 DNS 缓存刷新的防抖窗口。
+const defaultCacheFlushDebounce = 500 * time.Millisecond
+
 // upstreamUnreachableThreshold 是连续几次探测全失败才报「上游不可达」。
 //
 // 一次失败可能是瞬时抖动（丢一个 UDP 包、切网络的那一下）。#133 的教训
@@ -90,6 +93,9 @@ type Options struct {
 	// 主要是实例标识与进程探测这类平台差异，测试里用来构造“另一个实例
 	// 正在服务”的场景。
 	ManagerOptions []dnslifecycle.Option
+	// CacheFlushDebounce 是广告屏蔽变更触发系统 DNS 缓存刷新的防抖窗口，
+	// 0 表示默认 500ms（测试里可设短，加快执行）。
+	CacheFlushDebounce time.Duration
 }
 
 // Runtime 是 DNS 模式的运行时。
@@ -153,6 +159,13 @@ type Runtime struct {
 
 	shutdownOnce sync.Once
 	shutdownErr  error
+
+	// flushMu 保护异步防抖的系统 DNS 缓存刷新会话与定时器（#183）。
+	flushMu     sync.Mutex
+	flushTimer  *time.Timer
+	flushCtx    context.Context
+	flushCancel context.CancelFunc
+	flushWg     sync.WaitGroup
 }
 
 // New 创建运行时。
@@ -194,6 +207,9 @@ func New(options Options) (*Runtime, error) {
 	})
 	runtime.options.UpstreamInterval = interval
 	runtime.options.ServerListen = listen
+	if runtime.options.CacheFlushDebounce <= 0 {
+		runtime.options.CacheFlushDebounce = defaultCacheFlushDebounce
+	}
 	// 设置决定要不要用公共 DNS 兜底：读设置失败不能挡住启动，用默认
 	// 值（不兜底）继续 —— 少一个上游来源好过整个 DNS 模式起不来。
 	settings, err := LoadSettings(runtime.settingsPath)
@@ -318,6 +334,7 @@ func (r *Runtime) start(ctx context.Context, force bool) error {
 		_ = r.Stop(ctx)
 		return err
 	}
+	r.beginCacheFlushSession()
 	r.startUpstreamWatcher()
 	return nil
 }
@@ -433,6 +450,7 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 // 的提示。
 // Stop 恢复系统 DNS 并关掉本地 DNS server。
 func (r *Runtime) Stop(ctx context.Context) error {
+	r.cancelPendingCacheFlush()
 	r.stopUpstreamWatcher()
 	// 上游的说明属于这一轮会话：关掉之后不该还挂着一行警告。
 	r.setUpstreamNote("")
@@ -718,6 +736,76 @@ func (r *Runtime) SetAdBlock(engine *adblock.Engine) {
 	r.mu.Unlock()
 	if server != nil {
 		server.SetAdBlock(engine)
+	}
+}
+
+// ScheduleSystemCacheFlush 在 DNS 模式运行中异步调度一次带防抖的系统 DNS
+// 缓存刷新（#183）。
+//
+// 广告屏蔽切开关、增删白名单、刷新来源时，应用内引擎虽然立刻换入新快照，
+// 但 macOS 的 mDNSResponder 仍会按 TTL 返回旧缓存（含 60s 负缓存或上游
+// 长 TTL 正缓存）。连续多次点击会被合并进防抖窗口，且不阻塞调用方线程；
+// DNS 模式未运行时直接跳过。
+func (r *Runtime) ScheduleSystemCacheFlush() {
+	if !r.Running() {
+		return
+	}
+	r.flushMu.Lock()
+	defer r.flushMu.Unlock()
+	if r.flushCtx == nil {
+		return
+	}
+	if r.flushTimer != nil {
+		r.flushTimer.Stop()
+	}
+	sessionCtx := r.flushCtx
+	debounce := r.options.CacheFlushDebounce
+	r.flushTimer = time.AfterFunc(debounce, func() {
+		r.runScheduledCacheFlush(sessionCtx)
+	})
+}
+
+func (r *Runtime) beginCacheFlushSession() {
+	r.cancelPendingCacheFlush()
+	r.flushMu.Lock()
+	defer r.flushMu.Unlock()
+	r.flushCtx, r.flushCancel = context.WithCancel(context.Background())
+}
+
+func (r *Runtime) cancelPendingCacheFlush() {
+	r.flushMu.Lock()
+	if r.flushTimer != nil {
+		r.flushTimer.Stop()
+		r.flushTimer = nil
+	}
+	cancel := r.flushCancel
+	r.flushCancel = nil
+	r.flushCtx = nil
+	r.flushMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	r.flushWg.Wait()
+}
+
+func (r *Runtime) runScheduledCacheFlush(sessionCtx context.Context) {
+	r.flushMu.Lock()
+	if r.flushCtx != sessionCtx || sessionCtx.Err() != nil {
+		r.flushMu.Unlock()
+		return
+	}
+	r.flushWg.Add(1)
+	r.flushMu.Unlock()
+	defer r.flushWg.Done()
+
+	if !r.Running() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(sessionCtx, 5*time.Second)
+	defer cancel()
+	if err := r.manager.FlushSystemCache(ctx); err != nil && sessionCtx.Err() == nil {
+		r.manager.ReportError(fmt.Errorf("flush system DNS cache after an ad block change: %w", err))
 	}
 }
 

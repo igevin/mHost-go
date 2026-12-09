@@ -53,6 +53,18 @@ func TestAdBlockNXDomainCarriesShortSOA(t *testing.T) {
 			query:    dnsmessage.TypeAAAA,
 			question: "ads.example.com.",
 		},
+		{
+			name:     "HTTPS query hits a zero_address rule",
+			rules:    adblock.Rules{ZeroAddress: []string{"ads.example.com"}},
+			query:    dnsmessage.Type(65),
+			question: "ads.example.com.",
+		},
+		{
+			name:     "SVCB query hits an NXDOMAIN rule",
+			rules:    adblock.Rules{NXDomain: []string{"tracker.example.com"}},
+			query:    dnsmessage.Type(64),
+			question: "tracker.example.com.",
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

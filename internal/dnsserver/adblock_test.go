@@ -393,23 +393,175 @@ func TestAdBlockAnswersAreNotCached(t *testing.T) {
 	}
 }
 
-// TestAdBlockIgnoresOtherQueryTypes 只有 A/AAAA 走广告屏蔽（与源项目
-// 一致）：其他类型照常透传上游。
+// TestAdBlockIgnoresOtherQueryTypes 只有 A/AAAA/HTTPS/SVCB 走广告屏蔽：
+// MX/TXT 等其他类型照常透传上游。
 func TestAdBlockIgnoresOtherQueryTypes(t *testing.T) {
-	upstream := answerUpstream("203.0.113.10", 300)
-	engine := NewEngine(EngineOptions{Upstream: upstream})
-	engine.SetAdBlock(newAdBlockEngine(adblock.Rules{ZeroAddress: []string{"ads.example.com"}}))
+	for _, queryType := range []dnsmessage.Type{dnsmessage.TypeMX, dnsmessage.TypeTXT} {
+		upstream := answerUpstream("203.0.113.10", 300)
+		engine := NewEngine(EngineOptions{Upstream: upstream})
+		engine.SetAdBlock(newAdBlockEngine(adblock.Rules{ZeroAddress: []string{"ads.example.com"}}))
 
-	query := queryPacket(t, 1, "ads.example.com.", dnsmessage.TypeMX, false)
-	response, err := engine.Resolve(context.Background(), query)
-	if err != nil {
-		t.Fatalf("resolve: %v", err)
+		query := queryPacket(t, 1, "ads.example.com.", queryType, false)
+		response, err := engine.Resolve(context.Background(), query)
+		if err != nil {
+			t.Fatalf("resolve %v: %v", queryType, err)
+		}
+		if parseAnswer(t, response).Header.RCode == dnsmessage.RCodeNameError {
+			t.Fatalf("a %v query must not be answered with NXDOMAIN by the ad blocker", queryType)
+		}
+		if upstream.callCount() != 1 {
+			t.Fatalf("%v upstream calls = %d, want the query to be forwarded", queryType, upstream.callCount())
+		}
 	}
-	if parseAnswer(t, response).Header.RCode == dnsmessage.RCodeNameError {
-		t.Fatal("an MX query must not be answered with NXDOMAIN by the ad blocker")
+}
+
+// TestAdBlockBlocksHTTPSAndSVCB 现代 macOS / 浏览器会并发查 HTTPS(65)/SVCB(64)
+// 记录（可能带 ipv4hint/ipv6hint 绕过 A/AAAA 拦截或泄露查询给上游），
+// 命中广告规则时必须一并拦截并返回带短 TTL SOA 的 NXDOMAIN（#183）。
+func TestAdBlockBlocksHTTPSAndSVCB(t *testing.T) {
+	const (
+		typeSVCB  = dnsmessage.Type(64)
+		typeHTTPS = dnsmessage.Type(65)
+	)
+	tests := []struct {
+		name      string
+		rules     adblock.Rules
+		question  string
+		queryType dnsmessage.Type
+	}{
+		{
+			name:      "zero_address blocks HTTPS",
+			rules:     adblock.Rules{ZeroAddress: []string{"ads.example.com"}},
+			question:  "ads.example.com.",
+			queryType: typeHTTPS,
+		},
+		{
+			name:      "zero_address blocks SVCB",
+			rules:     adblock.Rules{ZeroAddress: []string{"ads.example.com"}},
+			question:  "ads.example.com.",
+			queryType: typeSVCB,
+		},
+		{
+			name:      "nxdomain blocks HTTPS",
+			rules:     adblock.Rules{NXDomain: []string{"tracker.example.com"}},
+			question:  "tracker.example.com.",
+			queryType: typeHTTPS,
+		},
+		{
+			name:      "nxdomain blocks SVCB",
+			rules:     adblock.Rules{NXDomain: []string{"tracker.example.com"}},
+			question:  "tracker.example.com.",
+			queryType: typeSVCB,
+		},
+		{
+			name:      "suffix rule blocks subdomain HTTPS",
+			rules:     adblock.Rules{ZeroAddress: []string{"example.com"}},
+			question:  "cdn.ads.example.com.",
+			queryType: typeHTTPS,
+		},
 	}
-	if upstream.callCount() != 1 {
-		t.Fatalf("upstream calls = %d, want the query to be forwarded", upstream.callCount())
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			upstream := answerUpstream("203.0.113.10", 300)
+			engine := NewEngine(EngineOptions{Upstream: upstream})
+			engine.SetAdBlock(newAdBlockEngine(testCase.rules))
+
+			query := queryPacket(t, 0x2026, testCase.question, testCase.queryType, true)
+			response, err := engine.Resolve(context.Background(), query)
+			if err != nil {
+				t.Fatalf("resolve: %v", err)
+			}
+			message := parseAnswer(t, response)
+			if message.Header.RCode != dnsmessage.RCodeNameError {
+				t.Fatalf("rcode = %v, want NXDOMAIN", message.Header.RCode)
+			}
+			if len(message.Answers) != 0 {
+				t.Fatalf("answers = %d, want none", len(message.Answers))
+			}
+			if soa := findSOA(t, message); soa == nil || soa.MinTTL != syntheticNegativeTTL {
+				t.Fatalf("soa = %+v, want short SOA (%ds)", soa, syntheticNegativeTTL)
+			}
+			if upstream.callCount() != 0 {
+				t.Fatal("a blocked HTTPS/SVCB query must not reach the upstream")
+			}
+		})
+	}
+}
+
+// TestAdBlockHTTPSAndSVCBRespectWhitelistAndLocalRules 白名单与本地 DNS 规则
+// 同样优先于广告屏蔽：即使本地规则只有 IPv4，该域名的 AAAA/HTTPS/SVCB 也不该
+// 被广告屏蔽错杀成 NXDOMAIN（#183）。
+func TestAdBlockHTTPSAndSVCBRespectWhitelistAndLocalRules(t *testing.T) {
+	const (
+		typeSVCB  = dnsmessage.Type(64)
+		typeHTTPS = dnsmessage.Type(65)
+	)
+	tests := []struct {
+		name      string
+		local     *dnsrule.RuleSet
+		rules     adblock.Rules
+		question  string
+		queryType dnsmessage.Type
+	}{
+		{
+			name:      "whitelisted HTTPS passes through",
+			rules:     adblock.Rules{ZeroAddress: []string{"ads.example.com"}, Whitelist: []string{"ads.example.com"}},
+			question:  "ads.example.com.",
+			queryType: typeHTTPS,
+		},
+		{
+			name:      "whitelisted SVCB passes through",
+			rules:     adblock.Rules{NXDomain: []string{"ads.example.com"}, Whitelist: []string{"example.com"}},
+			question:  "ads.example.com.",
+			queryType: typeSVCB,
+		},
+		{
+			name:      "IPv4 local rule protects HTTPS from adblock",
+			local:     rulesWith(t, "v1", rule(t, "r1", dnsrule.KindExact, "ads.example.com", "127.0.0.1")),
+			rules:     adblock.Rules{NXDomain: []string{"example.com"}},
+			question:  "ads.example.com.",
+			queryType: typeHTTPS,
+		},
+		{
+			name:      "IPv4 local rule protects SVCB from adblock",
+			local:     rulesWith(t, "v1", rule(t, "r1", dnsrule.KindExact, "ads.example.com", "127.0.0.1")),
+			rules:     adblock.Rules{ZeroAddress: []string{"ads.example.com"}},
+			question:  "ads.example.com.",
+			queryType: typeSVCB,
+		},
+		{
+			name:      "IPv4 local rule protects AAAA from adblock",
+			local:     rulesWith(t, "v1", rule(t, "r1", dnsrule.KindExact, "ads.example.com", "127.0.0.1")),
+			rules:     adblock.Rules{ZeroAddress: []string{"ads.example.com"}},
+			question:  "ads.example.com.",
+			queryType: dnsmessage.TypeAAAA,
+		},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			upstream := &fakeUpstream{respond: func(query []byte) []byte {
+				return buildUpstreamResponse(query, "203.0.113.10", 300, dnsmessage.RCodeSuccess)
+			}}
+			engine := NewEngine(EngineOptions{Upstream: upstream, Rules: testCase.local})
+			adBlock := newAdBlockEngine(testCase.rules)
+			engine.SetAdBlock(adBlock)
+
+			query := queryPacket(t, 1, testCase.question, testCase.queryType, false)
+			response, err := engine.Resolve(context.Background(), query)
+			if err != nil {
+				t.Fatalf("resolve: %v", err)
+			}
+			if rcode := parseAnswer(t, response).Header.RCode; rcode != dnsmessage.RCodeSuccess {
+				t.Fatalf("rcode = %v, want upstream success", rcode)
+			}
+			if upstream.callCount() != 1 {
+				t.Fatalf("upstream calls = %d, want 1", upstream.callCount())
+			}
+			stats := adBlock.Stats()
+			if stats.HitsZeroAddress != 0 || stats.HitsNXDomain != 0 {
+				t.Fatalf("stats = %+v, want zero block hits", stats)
+			}
+		})
 	}
 }
 
