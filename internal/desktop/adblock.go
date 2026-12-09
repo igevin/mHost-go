@@ -34,6 +34,9 @@ type AdBlockModel struct {
 	//
 	// 广告屏蔽依赖 DNS 模式：DNS 模式没开时规则不会生效。nil 视为没开。
 	DNSRunning func() bool
+	// LocalRuleMatch 查询某个域名是否被本地 DNS 规则覆盖（本地规则优先于广告屏蔽）。
+	// 可选：nil 表示当前上下文无法检查本地 DNS 规则。
+	LocalRuleMatch func(domain string) (address string, ok bool)
 	// OnOpenDNS 打开 DNS 页面（#147 闭环）：DNS 页能跳到广告屏蔽，反过来
 	// 也要能跳回去 —— 页面自己不知道导航怎么切，由壳层接上。
 	OnOpenDNS func()
@@ -75,6 +78,12 @@ type AdBlockModel struct {
 	IntervalInput string
 	// intervalInitialized 表示输入框已经从状态同步过一次。
 	intervalInitialized bool
+	// CheckDomainInput 是域名裁决测试器的输入框（#186）。
+	CheckDomainInput string
+	// ActivityOpen 控制「Recent activity」折叠面板是否展开（默认收起，#186）。
+	ActivityOpen bool
+	// ActivityFilter 是近期活动列表的关键字过滤框（#186）。
+	ActivityFilter string
 
 	// closed 表示页面已经关闭：之后不再发起刷新，也不再把后台结果写回
 	// 模型（窗口已经销毁了）。
@@ -83,11 +92,12 @@ type AdBlockModel struct {
 	refreshCtx    context.Context
 	refreshCancel context.CancelFunc
 
-	// State / Rules / Stats / Issues 是最近一次从服务读回来的快照。
-	State  adblock.State
-	Rules  adblock.View
-	Stats  adblock.Stats
-	Issues []adblock.Issue
+	// State / Rules / Stats / Issues / Activity 是最近一次从服务读回来的快照。
+	State    adblock.State
+	Rules    adblock.View
+	Stats    adblock.Stats
+	Issues   []adblock.Issue
+	Activity []adblock.ActivityEvent
 }
 
 // NewAdBlockModel 构造页面。
@@ -124,12 +134,14 @@ func (m *AdBlockModel) Load() {
 		m.Rules = adblock.View{}
 		m.Stats = adblock.Stats{}
 		m.Issues = nil
+		m.Activity = nil
 		return
 	}
 	m.State = m.Service.State()
 	m.Rules = m.Service.View()
 	m.Stats = m.Service.Stats()
 	m.Issues = m.Service.Issues()
+	m.Activity = m.Service.RecentActivity()
 	if !m.intervalInitialized {
 		m.IntervalInput = fmt.Sprintf("%d", m.State.RefreshIntervalHours)
 		m.intervalInitialized = true
@@ -404,6 +416,95 @@ func (m *AdBlockModel) AddWhitelist() {
 // RemoveWhitelist 把一个域名从白名单里去掉。
 func (m *AdBlockModel) RemoveWhitelist(domain string) {
 	m.mutate("The whitelist could not be changed", func() error { return m.Service.RemoveWhitelist(domain) })
+}
+
+// AllowDomain 把一个被拦截域名一键加入白名单（#186）。
+func (m *AdBlockModel) AllowDomain(domain string) {
+	if m.Service == nil {
+		return
+	}
+	if m.IsDomainWhitelisted(domain) {
+		return
+	}
+	m.mutate("The whitelist could not be changed", func() error { return m.Service.AddWhitelist(domain) })
+}
+
+// IsDomainWhitelisted 报告该域名是否已被当前白名单（精确或父域）覆盖。
+func (m *AdBlockModel) IsDomainWhitelisted(domain string) bool {
+	return domainCoveredByWhitelist(domain, m.State.Whitelist)
+}
+
+// ClearActivity 清空近期活动日志（#186）。
+func (m *AdBlockModel) ClearActivity() {
+	if m.Service == nil {
+		return
+	}
+	m.Service.ClearActivity()
+	m.Activity = nil
+}
+
+// FilteredActivity 返回按关键词过滤后的近期活动（匹配查询域名或命中规则域名）。
+func (m *AdBlockModel) FilteredActivity() []adblock.ActivityEvent {
+	needle := strings.ToLower(strings.TrimSpace(m.ActivityFilter))
+	if needle == "" {
+		return m.Activity
+	}
+	filtered := make([]adblock.ActivityEvent, 0, len(m.Activity))
+	for _, event := range m.Activity {
+		if strings.Contains(strings.ToLower(event.Domain), needle) ||
+			strings.Contains(strings.ToLower(event.MatchedRule), needle) {
+			filtered = append(filtered, event)
+		}
+	}
+	return filtered
+}
+
+// CheckDomainResult 评估 CheckDomainInput 并返回面向用户的裁决说明（#186）。
+// 输入为空时返回空串。
+func (m *AdBlockModel) CheckDomainResult() string {
+	trimmed := strings.TrimSpace(m.CheckDomainInput)
+	if trimmed == "" {
+		return ""
+	}
+	if m.Service == nil {
+		return "Ad blocking is unavailable."
+	}
+	domain, err := adblock.NormalizeDomain(trimmed)
+	if err != nil {
+		return "Enter a valid domain name (for example, ads.example.com)."
+	}
+	decision := m.Service.Explain(domain)
+	var localAddr string
+	var hasLocalRule bool
+	if m.LocalRuleMatch != nil {
+		localAddr, hasLocalRule = m.LocalRuleMatch(domain)
+	}
+	return adBlockDecisionLine(decision, localAddr, hasLocalRule, m.dnsRunning())
+}
+
+// CheckDomainAllowCandidate 在当前测试的域名正被广告屏蔽拦截且尚未在白名单时，
+// 返回规范化域名与 true，供界面提供快捷 Allow 入口。
+func (m *AdBlockModel) CheckDomainAllowCandidate() (string, bool) {
+	if m.Service == nil {
+		return "", false
+	}
+	domain, err := adblock.NormalizeDomain(strings.TrimSpace(m.CheckDomainInput))
+	if err != nil {
+		return "", false
+	}
+	if m.LocalRuleMatch != nil {
+		if _, ok := m.LocalRuleMatch(domain); ok {
+			return "", false
+		}
+	}
+	decision := m.Service.Explain(domain)
+	if !decision.Enabled || decision.Action == adblock.ActionNone {
+		return "", false
+	}
+	if m.IsDomainWhitelisted(domain) {
+		return "", false
+	}
+	return domain, true
 }
 
 // RefreshSource 刷新一个来源。联网操作放后台，界面显示进度。
@@ -700,6 +801,82 @@ func adBlockResponseLabel(response adblock.Response) string {
 		return "Report no such domain"
 	default:
 		return "Answer with an empty address"
+	}
+}
+
+// domainCoveredByWhitelist 判断 domain 是否与白名单条目完全相同或是其子域（按标签边界）。
+func domainCoveredByWhitelist(domain string, whitelist []string) bool {
+	name := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	if name == "" || len(whitelist) == 0 {
+		return false
+	}
+	for _, raw := range whitelist {
+		entry := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+		if entry == "" {
+			continue
+		}
+		if name == entry || strings.HasSuffix(name, "."+entry) {
+			return true
+		}
+	}
+	return false
+}
+
+// adBlockDecisionLine 把域名裁决结果翻译成用户能懂的一句话（#186）。
+func adBlockDecisionLine(decision adblock.Decision, localAddr string, hasLocalRule bool, dnsRunning bool) string {
+	if !decision.Enabled {
+		return "Ad blocking is off — not blocked."
+	}
+	if hasLocalRule {
+		if localAddr != "" {
+			return fmt.Sprintf("Not blocked — matched by a local DNS rule (%s).", localAddr)
+		}
+		return "Not blocked — matched by a local DNS rule."
+	}
+	suffix := ""
+	if !dnsRunning {
+		suffix = " Takes effect when DNS mode is on."
+	}
+	switch decision.Reason {
+	case adblock.ReasonWhitelist:
+		return fmt.Sprintf("Allowed by whitelist entry %q.", decision.MatchedRule)
+	case adblock.ReasonZeroAddress:
+		return fmt.Sprintf("Blocked by rule %q (%s).%s", decision.MatchedRule, adBlockResponseLabel(adblock.ResponseZeroAddress), suffix)
+	case adblock.ReasonNXDomain:
+		return fmt.Sprintf("Blocked by rule %q (%s).%s", decision.MatchedRule, adBlockResponseLabel(adblock.ResponseNXDomain), suffix)
+	default:
+		return "Not blocked."
+	}
+}
+
+// adBlockActivityHeader 生成近期活动折叠标题。
+func adBlockActivityHeader(total int) string {
+	if total <= 0 {
+		return "Recent activity"
+	}
+	return fmt.Sprintf("Recent activity (%s)", formatCount(total))
+}
+
+// adBlockActivitySummary 生成一条活动记录的次要说明行（时间、记录类型与命中规则）。
+func adBlockActivitySummary(event adblock.ActivityEvent) string {
+	stamp := event.Time.Local().Format("15:04:05")
+	qtype := event.QueryType
+	if qtype == "" {
+		qtype = "DNS"
+	}
+	switch event.Reason {
+	case adblock.ReasonWhitelist:
+		if event.MatchedRule != "" {
+			return fmt.Sprintf("%s · %s · Allowed by whitelist (%s)", stamp, qtype, event.MatchedRule)
+		}
+		return fmt.Sprintf("%s · %s · Allowed by whitelist", stamp, qtype)
+	case adblock.ReasonZeroAddress, adblock.ReasonNXDomain:
+		if event.MatchedRule != "" && event.MatchedRule != event.Domain {
+			return fmt.Sprintf("%s · %s · Blocked by rule %s", stamp, qtype, event.MatchedRule)
+		}
+		return fmt.Sprintf("%s · %s · Blocked", stamp, qtype)
+	default:
+		return fmt.Sprintf("%s · %s", stamp, qtype)
 	}
 }
 

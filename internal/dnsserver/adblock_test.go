@@ -710,6 +710,72 @@ func TestServerStartsWithAdBlock(t *testing.T) {
 	}
 }
 
+// TestAdBlockRecordsActivityEvents 验证 DNS 查询路径会把拦截与白名单放行记入
+// 内存环形日志，含准确记录类型与命中的父级规则；普通放行与本地规则命中不污染日志（#186）。
+func TestAdBlockRecordsActivityEvents(t *testing.T) {
+	upstream := &fakeUpstream{respond: func(query []byte) []byte {
+		return buildUpstreamResponse(query, "203.0.113.10", 300, dnsmessage.RCodeSuccess)
+	}}
+	adBlock := newAdBlockEngine(adblock.Rules{
+		ZeroAddress: []string{"ads.example.com"},
+		NXDomain:    []string{"tracker.example.net"},
+		Whitelist:   []string{"safe.ads.example.com"},
+	})
+	engine := NewEngine(EngineOptions{
+		Upstream: upstream,
+		Rules:    rulesWith(t, "v1", rule(t, "r1", dnsrule.KindExact, "local.ads.example.com", "127.0.0.1")),
+		AdBlock:  adBlock,
+	})
+
+	queries := []struct {
+		domain string
+		qtype  dnsmessage.Type
+	}{
+		{"pixel.ads.example.com.", dnsmessage.TypeA},
+		{"pixel.ads.example.com.", dnsmessage.TypeAAAA},
+		{"cdn.tracker.example.net.", typeHTTPS},
+		{"cdn.tracker.example.net.", typeSVCB},
+		{"app.safe.ads.example.com.", dnsmessage.TypeA},
+		// 普通未命中与本地规则命中不应写入广告屏蔽活动日志。
+		{"normal.example.org.", dnsmessage.TypeA},
+		{"local.ads.example.com.", dnsmessage.TypeA},
+	}
+	for i, q := range queries {
+		packet := queryPacket(t, uint16(i+1), q.domain, q.qtype, false)
+		if _, err := engine.Resolve(context.Background(), packet); err != nil {
+			t.Fatalf("resolve %s (%v): %v", q.domain, q.qtype, err)
+		}
+	}
+
+	events := adBlock.RecentActivity()
+	if len(events) != 5 {
+		t.Fatalf("len(RecentActivity) = %d, want 5: %+v", len(events), events)
+	}
+	// 最新在前：whitelist → SVCB → HTTPS → AAAA → A
+	want := []struct {
+		domain string
+		qtype  string
+		action adblock.Action
+		reason adblock.Reason
+		rule   string
+	}{
+		{"app.safe.ads.example.com", "A", adblock.ActionNone, adblock.ReasonWhitelist, "safe.ads.example.com"},
+		{"cdn.tracker.example.net", "SVCB", adblock.ActionNXDomain, adblock.ReasonNXDomain, "tracker.example.net"},
+		{"cdn.tracker.example.net", "HTTPS", adblock.ActionNXDomain, adblock.ReasonNXDomain, "tracker.example.net"},
+		{"pixel.ads.example.com", "AAAA", adblock.ActionZeroAddress, adblock.ReasonZeroAddress, "ads.example.com"},
+		{"pixel.ads.example.com", "A", adblock.ActionZeroAddress, adblock.ReasonZeroAddress, "ads.example.com"},
+	}
+	for i, w := range want {
+		got := events[i]
+		if got.Domain != w.domain || got.QueryType != w.qtype || got.Action != w.action || got.Reason != w.reason || got.MatchedRule != w.rule {
+			t.Fatalf("events[%d] = %+v, want %+v", i, got, w)
+		}
+		if got.Time.IsZero() {
+			t.Fatalf("events[%d].Time is zero", i)
+		}
+	}
+}
+
 // BenchmarkResolveWithAdBlock 记录广告屏蔽在查询路径上的开销。
 //
 // 只是把数字摆出来（不设门槛）：关着时应该与不接广告屏蔽一样；开着时多出

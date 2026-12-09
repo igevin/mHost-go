@@ -586,3 +586,216 @@ func TestEngineIncrementalSwapsAreAtomic(t *testing.T) {
 		}
 	}
 }
+
+// —— 裁决解释与环形拦截日志（#186）——
+
+func TestEngineExplainMatchesCheckAndDoesNotMutateStatsOrActivity(t *testing.T) {
+	tests := []struct {
+		name        string
+		enabled     bool
+		rules       Rules
+		query       string
+		wantAction  Action
+		wantReason  Reason
+		wantRule    string
+		wantDomain  string
+		wantEnabled bool
+	}{
+		{
+			name:        "disabled engine reports disabled without matching rules",
+			enabled:     false,
+			rules:       rulesOf([]string{"ads.example.com"}, nil, []string{"ads.example.com"}),
+			query:       "pixel.ads.example.com",
+			wantAction:  ActionNone,
+			wantReason:  ReasonDisabled,
+			wantRule:    "",
+			wantDomain:  "pixel.ads.example.com",
+			wantEnabled: false,
+		},
+		{
+			name:        "whitelist parent rule beats block rule",
+			enabled:     true,
+			rules:       rulesOf([]string{"ads.example.com"}, []string{"pixel.ads.example.com"}, []string{"example.com"}),
+			query:       "Pixel.Ads.Example.COM.",
+			wantAction:  ActionNone,
+			wantReason:  ReasonWhitelist,
+			wantRule:    "example.com",
+			wantDomain:  "pixel.ads.example.com",
+			wantEnabled: true,
+		},
+		{
+			name:        "parent nxdomain rule overrides child zero address rule",
+			enabled:     true,
+			rules:       rulesOf([]string{"pixel.ads.example.com"}, []string{"ads.example.com"}, nil),
+			query:       "pixel.ads.example.com",
+			wantAction:  ActionNXDomain,
+			wantReason:  ReasonNXDomain,
+			wantRule:    "ads.example.com",
+			wantDomain:  "pixel.ads.example.com",
+			wantEnabled: true,
+		},
+		{
+			name:        "zero address suffix match reports matched parent rule",
+			enabled:     true,
+			rules:       rulesOf([]string{"ads.example.com"}, nil, nil),
+			query:       "a.b.ads.example.com",
+			wantAction:  ActionZeroAddress,
+			wantReason:  ReasonZeroAddress,
+			wantRule:    "ads.example.com",
+			wantDomain:  "a.b.ads.example.com",
+			wantEnabled: true,
+		},
+		{
+			name:        "label boundary respected",
+			enabled:     true,
+			rules:       rulesOf([]string{"example.com"}, nil, nil),
+			query:       "notexample.com",
+			wantAction:  ActionNone,
+			wantReason:  ReasonNoMatch,
+			wantRule:    "",
+			wantDomain:  "notexample.com",
+			wantEnabled: true,
+		},
+		{
+			name:        "enabled with empty block rules reports no match",
+			enabled:     true,
+			rules:       rulesOf(nil, nil, nil),
+			query:       "example.com",
+			wantAction:  ActionNone,
+			wantReason:  ReasonNoMatch,
+			wantRule:    "",
+			wantDomain:  "example.com",
+			wantEnabled: true,
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			engine := NewEngine()
+			engine.Apply(testCase.rules, testCase.enabled)
+
+			got := engine.Explain(testCase.query)
+			if got.Action != testCase.wantAction ||
+				got.Reason != testCase.wantReason ||
+				got.MatchedRule != testCase.wantRule ||
+				got.Domain != testCase.wantDomain ||
+				got.Enabled != testCase.wantEnabled {
+				t.Fatalf("Explain(%q) = %+v, want action=%v reason=%v rule=%q domain=%q enabled=%v",
+					testCase.query, got, testCase.wantAction, testCase.wantReason, testCase.wantRule, testCase.wantDomain, testCase.wantEnabled)
+			}
+			// Explain 是只读查询：绝对不能动计数器或活动日志。
+			if stats := engine.Stats(); stats != (Stats{}) {
+				t.Fatalf("Explain mutated stats: %+v", stats)
+			}
+			if events := engine.RecentActivity(); len(events) != 0 {
+				t.Fatalf("Explain mutated activity log: %+v", events)
+			}
+
+			// CheckDecision 的裁决结论必须与 Explain 完全一致。
+			checked := engine.CheckDecision(testCase.query)
+			if checked != got {
+				t.Fatalf("CheckDecision(%q) = %+v, want %+v", testCase.query, checked, got)
+			}
+		})
+	}
+}
+
+func TestEngineActivityRingCapacityOrderAndClear(t *testing.T) {
+	engine := NewEngineWithActivityCapacity(3)
+	base := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+
+	for i := 1; i <= 5; i++ {
+		engine.RecordActivity(ActivityEvent{
+			Time:        base.Add(time.Duration(i) * time.Second),
+			Domain:      "ad" + string(rune('0'+i)) + ".example.com",
+			QueryType:   "A",
+			Action:      ActionZeroAddress,
+			Reason:      ReasonZeroAddress,
+			MatchedRule: "example.com",
+		})
+	}
+
+	events := engine.RecentActivity()
+	if len(events) != 3 {
+		t.Fatalf("len(events) = %d, want 3 (ring capacity)", len(events))
+	}
+	wantDomains := []string{"ad5.example.com", "ad4.example.com", "ad3.example.com"}
+	for i, want := range wantDomains {
+		if events[i].Domain != want {
+			t.Fatalf("events[%d].Domain = %q, want %q (newest first)", i, events[i].Domain, want)
+		}
+	}
+
+	// 返回的是副本：修改它不能污染内部环形缓冲区。
+	events[0].Domain = "mutated.example.com"
+	if again := engine.RecentActivity(); again[0].Domain != "ad5.example.com" {
+		t.Fatalf("internal ring mutated: %q", again[0].Domain)
+	}
+
+	// 清空立即生效，且后续写入仍然正常。
+	engine.ClearActivity()
+	if afterClear := engine.RecentActivity(); len(afterClear) != 0 {
+		t.Fatalf("len(events) after clear = %d, want 0", len(afterClear))
+	}
+	engine.RecordActivity(ActivityEvent{
+		Domain:      "fresh.example.com",
+		QueryType:   "HTTPS",
+		Action:      ActionNXDomain,
+		Reason:      ReasonNXDomain,
+		MatchedRule: "fresh.example.com",
+	})
+	afterWrite := engine.RecentActivity()
+	if len(afterWrite) != 1 || afterWrite[0].Domain != "fresh.example.com" || afterWrite[0].Time.IsZero() {
+		t.Fatalf("after write = %+v, want 1 event with auto-filled timestamp", afterWrite)
+	}
+}
+
+func TestEngineDefaultActivityCapacityIsBounded(t *testing.T) {
+	engine := NewEngine()
+	for i := 0; i < DefaultActivityCapacity+50; i++ {
+		engine.RecordActivity(ActivityEvent{
+			Domain:      "ads.example.com",
+			QueryType:   "A",
+			Action:      ActionZeroAddress,
+			Reason:      ReasonZeroAddress,
+			MatchedRule: "ads.example.com",
+		})
+	}
+	if got := len(engine.RecentActivity()); got != DefaultActivityCapacity {
+		t.Fatalf("len(RecentActivity) = %d, want %d", got, DefaultActivityCapacity)
+	}
+}
+
+func TestEngineActivityRingConcurrentAccess(t *testing.T) {
+	engine := NewEngineWithActivityCapacity(32)
+	engine.Apply(rulesOf([]string{"ads.example.com"}, nil, nil), true)
+
+	var wg sync.WaitGroup
+	for w := 0; w < 6; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				decision := engine.CheckDecision("sub.ads.example.com")
+				engine.RecordActivity(ActivityEvent{
+					Domain:      decision.Domain,
+					QueryType:   "A",
+					Action:      decision.Action,
+					Reason:      decision.Reason,
+					MatchedRule: decision.MatchedRule,
+				})
+				_ = engine.Explain("sub.ads.example.com")
+				if i%10 == 0 {
+					_ = engine.RecentActivity()
+				}
+				if i%50 == 0 {
+					engine.ClearActivity()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if got := len(engine.RecentActivity()); got > 32 {
+		t.Fatalf("len(RecentActivity) = %d, exceeds capacity 32", got)
+	}
+}

@@ -1978,3 +1978,60 @@ func TestRefreshAllRunsConcurrentlyAndCompilesOnce(t *testing.T) {
 		t.Fatalf("engine rules = %d, want %d", got, count)
 	}
 }
+
+// —— 域名裁决解释与环形活动日志（#186）——
+
+func TestServiceExplainAndActivity(t *testing.T) {
+	service, _ := newServiceWithRules(t, 2)
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+
+	// Explain 返回命中的具体规则，且不污染统计计数。
+	decision := service.Explain("pixel.ads1.example.com.")
+	if decision.Action != adblock.ActionZeroAddress ||
+		decision.Reason != adblock.ReasonZeroAddress ||
+		decision.MatchedRule != "ads1.example.com" ||
+		!decision.Enabled {
+		t.Fatalf("Explain = %+v, want zero_address matched ads1.example.com", decision)
+	}
+	if stats := service.Stats(); stats != (adblock.Stats{}) {
+		t.Fatalf("Explain mutated stats: %+v", stats)
+	}
+
+	// 加白名单后，Explain 立即反映白名单放行。
+	if err := service.AddWhitelist("ads1.example.com"); err != nil {
+		t.Fatalf("add whitelist: %v", err)
+	}
+	afterAllow := service.Explain("pixel.ads1.example.com")
+	if afterAllow.Action != adblock.ActionNone ||
+		afterAllow.Reason != adblock.ReasonWhitelist ||
+		afterAllow.MatchedRule != "ads1.example.com" {
+		t.Fatalf("Explain after whitelist = %+v, want whitelist", afterAllow)
+	}
+
+	// 关闭开关后，Explain 反映已关闭。
+	if err := service.SetEnabled(false); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	whenOff := service.Explain("ads2.example.com")
+	if whenOff.Enabled || whenOff.Reason != adblock.ReasonDisabled {
+		t.Fatalf("Explain while off = %+v, want disabled", whenOff)
+	}
+
+	// 活动日志透传引擎环形缓冲并支持清空。
+	service.Engine().RecordActivity(adblock.ActivityEvent{
+		Domain:      "ads2.example.com",
+		QueryType:   "A",
+		Action:      adblock.ActionZeroAddress,
+		Reason:      adblock.ReasonZeroAddress,
+		MatchedRule: "ads2.example.com",
+	})
+	if events := service.RecentActivity(); len(events) != 1 || events[0].Domain != "ads2.example.com" {
+		t.Fatalf("RecentActivity = %+v, want 1 event", events)
+	}
+	service.ClearActivity()
+	if events := service.RecentActivity(); len(events) != 0 {
+		t.Fatalf("RecentActivity after clear = %+v, want empty", events)
+	}
+}

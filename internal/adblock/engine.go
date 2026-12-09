@@ -128,20 +128,26 @@ func (s *ruleSet) len() int {
 // 逐级去掉最左标签：`a.b.example.com` → `b.example.com` → `example.com`
 // → `com`。按标签边界切分，所以 `example.com` 不会命中 `notexample.com`。
 func (s *ruleSet) matches(domain string) bool {
+	_, ok := s.matchRule(domain)
+	return ok
+}
+
+// matchRule 返回命中的具体规则域名（自身或父域后缀）与是否命中。
+func (s *ruleSet) matchRule(domain string) (string, bool) {
 	if s == nil || len(s.domains) == 0 {
-		return false
+		return "", false
 	}
 	for {
 		if _, ok := s.domains[domain]; ok {
-			return true
+			return domain, true
 		}
 		dot := strings.IndexByte(domain, '.')
 		if dot < 0 {
-			return false
+			return "", false
 		}
 		domain = domain[dot+1:]
 		if domain == "" {
-			return false
+			return "", false
 		}
 	}
 }
@@ -163,11 +169,21 @@ type Engine struct {
 	hitsNXDomain    atomic.Uint64
 	hitsWhitelist   atomic.Uint64
 	misses          atomic.Uint64
+
+	activity *activityRing
 }
 
-// NewEngine 创建一个空引擎：没有规则、开关关闭。
+// NewEngine 创建一个空引擎：没有规则、开关关闭，附带默认容量的内存活动日志。
 func NewEngine() *Engine {
-	engine := &Engine{}
+	return NewEngineWithActivityCapacity(DefaultActivityCapacity)
+}
+
+// NewEngineWithActivityCapacity 创建一个指定环形活动日志容量的空引擎。
+// capacity <= 0 时回退为 DefaultActivityCapacity。
+func NewEngineWithActivityCapacity(capacity int) *Engine {
+	engine := &Engine{
+		activity: newActivityRing(capacity),
+	}
 	engine.current.Store(&snapshot{
 		zeroAddr:  newRuleSet(nil),
 		nxdomain:  newRuleSet(nil),
@@ -256,29 +272,127 @@ func (e *Engine) Check(domain string) Action {
 	if snap == nil || !snap.enabled {
 		return ActionNone
 	}
-	name := canonicalQueryName(domain)
+	return e.checkSnapshot(snap, domain).Action
+}
 
-	// 白名单优先：命中即放行，计为白名单命中（不算未命中）。
-	if snap.whitelist.matches(name) {
-		e.hitsWhitelist.Add(1)
-		return ActionNone
+// CheckDecision 裁决一个域名并返回完整裁决明细（含命中的具体父级规则），
+// 同时按与 Check 完全一致的口径推进统计计数器。
+func (e *Engine) CheckDecision(domain string) Decision {
+	snap := e.current.Load()
+	if snap == nil || !snap.enabled {
+		return Decision{
+			Domain:  canonicalQueryName(domain),
+			Action:  ActionNone,
+			Reason:  ReasonDisabled,
+			Enabled: false,
+		}
 	}
-	// 开着但一条屏蔽规则都没有：不算未命中。「没有规则」时的「没匹配上」
-	// 是空答案，不是「本该拦却没拦」的信号。
+	return e.checkSnapshot(snap, domain)
+}
+
+func (e *Engine) checkSnapshot(snap *snapshot, domain string) Decision {
+	decision := evaluateSnapshot(snap, domain)
+	switch decision.Reason {
+	case ReasonWhitelist:
+		e.hitsWhitelist.Add(1)
+	case ReasonNXDomain:
+		e.hitsNXDomain.Add(1)
+	case ReasonZeroAddress:
+		e.hitsZeroAddress.Add(1)
+	case ReasonNoMatch:
+		// 开着但一条屏蔽规则都没有：不算未命中。「没有规则」时的「没匹配上」
+		// 是空答案，不是「本该拦却没拦」的信号。
+		if snap.blockRules > 0 {
+			e.misses.Add(1)
+		}
+	}
+	return decision
+}
+
+// Explain 只读评估一个域名在当前开关与规则下的裁决结果及命中的具体规则，
+// 不修改任何统计计数器或活动日志（#186）。
+func (e *Engine) Explain(domain string) Decision {
+	snap := e.current.Load()
+	return evaluateSnapshot(snap, domain)
+}
+
+func evaluateSnapshot(snap *snapshot, domain string) Decision {
+	name := canonicalQueryName(domain)
+	if snap == nil || !snap.enabled {
+		return Decision{
+			Domain:  name,
+			Action:  ActionNone,
+			Reason:  ReasonDisabled,
+			Enabled: false,
+		}
+	}
+	// 白名单优先：命中即放行。
+	if rule, ok := snap.whitelist.matchRule(name); ok {
+		return Decision{
+			Domain:      name,
+			Action:      ActionNone,
+			Reason:      ReasonWhitelist,
+			MatchedRule: rule,
+			Enabled:     true,
+		}
+	}
 	if snap.blockRules == 0 {
-		return ActionNone
+		return Decision{
+			Domain:  name,
+			Action:  ActionNone,
+			Reason:  ReasonNoMatch,
+			Enabled: true,
+		}
 	}
 	// NXDOMAIN 先查：父级 NXDOMAIN 规则要能盖住更具体的 0.0.0.0 规则。
-	if snap.nxdomain.matches(name) {
-		e.hitsNXDomain.Add(1)
-		return ActionNXDomain
+	if rule, ok := snap.nxdomain.matchRule(name); ok {
+		return Decision{
+			Domain:      name,
+			Action:      ActionNXDomain,
+			Reason:      ReasonNXDomain,
+			MatchedRule: rule,
+			Enabled:     true,
+		}
 	}
-	if snap.zeroAddr.matches(name) {
-		e.hitsZeroAddress.Add(1)
-		return ActionZeroAddress
+	if rule, ok := snap.zeroAddr.matchRule(name); ok {
+		return Decision{
+			Domain:      name,
+			Action:      ActionZeroAddress,
+			Reason:      ReasonZeroAddress,
+			MatchedRule: rule,
+			Enabled:     true,
+		}
 	}
-	e.misses.Add(1)
-	return ActionNone
+	return Decision{
+		Domain:  name,
+		Action:  ActionNone,
+		Reason:  ReasonNoMatch,
+		Enabled: true,
+	}
+}
+
+// RecordActivity 把一次查询路径上的拦截或白名单命中写入内存环形日志（#186）。
+func (e *Engine) RecordActivity(event ActivityEvent) {
+	if e == nil || e.activity == nil {
+		return
+	}
+	e.activity.record(event)
+}
+
+// RecentActivity 返回内存环形日志中的最近记录（最新在前）。
+func (e *Engine) RecentActivity() []ActivityEvent {
+	if e == nil || e.activity == nil {
+		return nil
+	}
+	return e.activity.snapshot()
+}
+
+// ClearActivity 立即清空内存环形日志。
+func (e *Engine) ClearActivity() {
+	if e == nil || e.activity == nil {
+		return
+	}
+	e.activity.clear()
 }
 
 // View 返回当前发布的规则条数与开关状态（一次原子读）。
