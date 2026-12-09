@@ -367,10 +367,11 @@ func (e *Engine) Explain(domain string) Decision {
 
 // CheckCNAMEChain 对上游 DNS 应答里提取出的 CNAME 目标链做广告屏蔽检查（#188）。
 //
-// 优先级语义与单域名裁决完全一致：
+// 逐跳独立裁决（与 AdGuard / Pi-hole CNAME 检测口径一致）：
 //  1. 广告屏蔽关闭、CNAME 伪装检测关闭、或没有屏蔽规则时直接放行；
-//  2. 链中任一目标命中白名单时优先放行（避免 CDN 误杀）；
-//  3. 链中任一目标命中 NXDOMAIN 规则优先于 0.0.0.0 规则；
+//  2. 每一跳先查白名单：该跳命中白名单则放行该跳（例如放行 safe.adtech.net 时不误杀），
+//     但不会替链上其他无关的追踪跳（如后续跳向 tracker.adtech.net）开绿灯；
+//  3. 未被白名单豁免的各跳中，NXDOMAIN 规则优先于 0.0.0.0 / 自定义屏蔽规则；
 //  4. 仅在真正拦截时推进拦截计数器，未命中不额外推进 misses（原 QNAME 查询已计过一次）。
 func (e *Engine) CheckCNAMEChain(targets []string) (Decision, string) {
 	if e == nil || len(targets) == 0 || !e.cnameCloaking.Load() {
@@ -384,29 +385,28 @@ func (e *Engine) CheckCNAMEChain(targets []string) (Decision, string) {
 		return Decision{Action: ActionNone, Reason: ReasonNoMatch, Enabled: true}, ""
 	}
 
-	// Pass 1：白名单优先覆盖整条 CNAME 链，避免误杀合法 CDN。
+	var zeroMatch Decision
+	zeroTarget := ""
+	var whitelistMatch Decision
+	whitelistTarget := ""
+
 	for _, raw := range targets {
 		name := canonicalQueryName(raw)
 		if name == "" {
 			continue
 		}
+		// 逐跳白名单优先：命中白名单的这一跳不参与拦截。
 		if rule, ok := snap.whitelist.matchRule(name); ok {
-			return Decision{
-				Domain:      name,
-				Action:      ActionNone,
-				Reason:      ReasonWhitelist,
-				MatchedRule: rule,
-				Enabled:     true,
-			}, name
-		}
-	}
-
-	// Pass 2：NXDOMAIN 规则优先于 0.0.0.0 / 自定义屏蔽规则。
-	var zeroMatch Decision
-	zeroTarget := ""
-	for _, raw := range targets {
-		name := canonicalQueryName(raw)
-		if name == "" {
+			if whitelistTarget == "" {
+				whitelistTarget = name
+				whitelistMatch = Decision{
+					Domain:      name,
+					Action:      ActionNone,
+					Reason:      ReasonWhitelist,
+					MatchedRule: rule,
+					Enabled:     true,
+				}
+			}
 			continue
 		}
 		if rule, ok := snap.nxdomain.matchRule(name); ok {
@@ -444,6 +444,9 @@ func (e *Engine) CheckCNAMEChain(targets []string) (Decision, string) {
 	if zeroTarget != "" {
 		e.hitsZeroAddress.Add(1)
 		return zeroMatch, zeroTarget
+	}
+	if whitelistTarget != "" {
+		return whitelistMatch, whitelistTarget
 	}
 	return Decision{Action: ActionNone, Reason: ReasonNoMatch, Enabled: true}, ""
 }

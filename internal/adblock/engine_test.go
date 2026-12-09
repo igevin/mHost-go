@@ -873,7 +873,7 @@ func TestEngineCheckCNAMEChainSemanticsAndToggle(t *testing.T) {
 	engine.Apply(Rules{
 		ZeroAddress: []string{"adtech.net"},
 		NXDomain:    []string{"hardblock.org"},
-		Whitelist:   []string{"allowed-cdn.net"},
+		Whitelist:   []string{"allowed-cdn.net", "safe.adtech.net"},
 	}, true)
 
 	// 多跳 CNAME 链：第 2 跳命中 0.0.0.0 父级规则。
@@ -888,10 +888,16 @@ func TestEngineCheckCNAMEChainSemanticsAndToggle(t *testing.T) {
 		t.Fatalf("nxdomain priority = (%+v, %q), want nxdomain/hardblock.org", dec, target)
 	}
 
-	// CNAME 链中任一目标命中白名单：优先放行不误杀。
-	dec, target = engine.CheckCNAMEChain([]string{"tracker.adtech.net", "edge.allowed-cdn.net"})
-	if dec.Action != ActionNone || dec.Reason != ReasonWhitelist || dec.MatchedRule != "allowed-cdn.net" || target != "edge.allowed-cdn.net" {
-		t.Fatalf("whitelist hop = (%+v, %q), want whitelist allow", dec, target)
+	// 单跳同时命中屏蔽规则与白名单：该跳由白名单豁免，不误杀。
+	dec, target = engine.CheckCNAMEChain([]string{"edge.site.net", "safe.adtech.net"})
+	if dec.Action != ActionNone || dec.Reason != ReasonWhitelist || dec.MatchedRule != "safe.adtech.net" || target != "safe.adtech.net" {
+		t.Fatalf("whitelisted hop = (%+v, %q), want whitelist allow", dec, target)
+	}
+
+	// 逐跳独立裁决：中间一跳在白名单中，不能替后续无关的追踪跳开绿灯（PR #195 review）。
+	dec, target = engine.CheckCNAMEChain([]string{"edge.allowed-cdn.net", "tracker.adtech.net"})
+	if dec.Action != ActionZeroAddress || dec.MatchedRule != "adtech.net" || target != "tracker.adtech.net" {
+		t.Fatalf("whitelisted intermediate + blocked tracker = (%+v, %q), want blocked tracker.adtech.net", dec, target)
 	}
 
 	// 全部不命中时放行，且不额外污染 misses 计数器。
