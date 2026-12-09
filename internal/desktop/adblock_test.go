@@ -465,6 +465,8 @@ func TestAdBlockTextHasNoInternalJargon(t *testing.T) {
 		adBlockDecisionLine(adblock.Decision{Enabled: true, Action: adblock.ActionNone, Reason: adblock.ReasonNoMatch}, "127.0.0.1", true, true),
 		adBlockActivitySummary(adblock.ActivityEvent{Time: time.Now(), Domain: "pixel.ads.example.com", QueryType: "HTTPS", Action: adblock.ActionZeroAddress, Reason: adblock.ReasonZeroAddress, MatchedRule: "ads.example.com"}),
 		adBlockActivitySummary(adblock.ActivityEvent{Time: time.Now(), Domain: "safe.example.com", QueryType: "A", Action: adblock.ActionNone, Reason: adblock.ReasonWhitelist, MatchedRule: "example.com"}),
+		adBlockPausedStatusLine(10 * time.Minute),
+		adBlockPausedStatusLine(30 * time.Second),
 	}
 	banned := []string{"blocklist", "snapshot", "trie", "rule set", "ruleset", "adblock.json", "engine", "cache"}
 	for _, text := range texts {
@@ -1519,5 +1521,188 @@ func TestAdBlockViewRendersDomainTesterAndCollapsibleActivity(t *testing.T) {
 	tester.Frame()
 	if !tester.HasText("Recent activity (1 of 2)") {
 		t.Fatalf("Filtered activity header mismatch: %q", tester.Texts())
+	}
+}
+
+// —— 编辑来源、规则上限覆盖、临时暂停与批量白名单/自定义屏蔽（#187）——
+
+func TestAdBlockModelEditSourceAndRulesLimitAutoRefreshesOnURLChange(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1":
+			_, _ = w.Write([]byte("0.0.0.0 old-ad.example.com\n"))
+		case "/v2":
+			_, _ = w.Write([]byte("0.0.0.0 new-ad1.example.com\n0.0.0.0 new-ad2.example.com\n"))
+		}
+	}))
+	defer server.Close()
+
+	service, err := adblocksvc.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	t.Cleanup(service.Close)
+
+	model := NewAdBlockModel(service)
+	model.DNSRunning = func() bool { return true }
+	model.Async = func(fn func()) { fn() }
+	model.Dispatch = func(fn func()) { fn() }
+	model.Load()
+
+	// 先添加一个来源（自动抓取 /v1）。
+	model.OpenAddSource()
+	model.NewName = "Initial"
+	model.NewURL = server.URL + "/v1"
+	model.AddSource()
+	if len(model.State.Sources) != 1 || model.State.Sources[0].RuleCount != 1 {
+		t.Fatalf("initial source = %+v, want 1 rule", model.State.Sources)
+	}
+	id := model.State.Sources[0].ID
+
+	// 打开编辑对话框并校验非法上限被内联拦截。
+	model.OpenEditSource(id)
+	if !model.AddSourceOpen || model.EditingSourceID != id {
+		t.Fatalf("edit dialog state = (%v, %q), want open for %q", model.AddSourceOpen, model.EditingSourceID, id)
+	}
+	model.NewRulesLimit = "3000000"
+	model.SaveSource()
+	if !model.AddSourceOpen || model.addSourceProblem == "" {
+		t.Fatalf("invalid limit should stay open with inline error: open=%v problem=%q", model.AddSourceOpen, model.addSourceProblem)
+	}
+
+	// 修改名称、URL、应答方式与合法上限：保存后因 URL 变化自动重新抓取 /v2。
+	model.NewName = "Updated List"
+	model.NewURL = server.URL + "/v2"
+	model.NewResponse = adblock.ResponseNXDomain
+	model.NewRulesLimit = "900000"
+	model.SaveSource()
+	if model.AddSourceOpen || model.EditingSourceID != "" {
+		t.Fatalf("dialog must close after successful edit: open=%v editing=%q problem=%q", model.AddSourceOpen, model.EditingSourceID, model.addSourceProblem)
+	}
+	if model.Problem != nil {
+		t.Fatalf("problem = %+v", model.Problem)
+	}
+	got := model.State.Sources[0]
+	if got.Name != "Updated List" || got.Response != adblock.ResponseNXDomain ||
+		got.RulesLimitOverride == nil || *got.RulesLimitOverride != 900_000 || got.RuleCount != 2 {
+		t.Fatalf("updated source = %+v, want Updated List / nxdomain / 900000 / 2 rules", got)
+	}
+	if detail := adBlockSourceDetail(got); !strings.Contains(detail, "900,000") {
+		t.Fatalf("source detail = %q, want custom limit shown", detail)
+	}
+}
+
+func TestAdBlockModelTemporaryPauseStatusAndResume(t *testing.T) {
+	model, service := newAdBlockModel(t, true)
+	service.Engine().Apply(adblock.Rules{ZeroAddress: []string{"ads.example.com"}}, true)
+	model.SetEnabled(true)
+
+	model.PauseFor(10 * time.Minute)
+	if model.Problem != nil {
+		t.Fatalf("PauseFor problem = %+v", model.Problem)
+	}
+	if !model.IsPaused() {
+		t.Fatal("model must report IsPaused() = true")
+	}
+	if status := model.StatusLine(); !strings.Contains(status, "Paused") || !strings.Contains(status, "min") {
+		t.Fatalf("paused status = %q, want Paused with remaining minutes", status)
+	}
+	if model.lightState() != lightWarning {
+		t.Fatalf("lightState while paused = %v, want lightWarning", model.lightState())
+	}
+
+	model.ResumePause()
+	if model.IsPaused() {
+		t.Fatal("model must not be paused after ResumePause")
+	}
+	if !service.Engine().Enabled() {
+		t.Fatal("engine must be enabled after ResumePause")
+	}
+}
+
+func TestAdBlockModelBatchWhitelistFilterAndCustomBlocks(t *testing.T) {
+	model, service := newAdBlockModel(t, true)
+	model.SetEnabled(true)
+
+	// 批量粘贴白名单（含合法、重复与非法条目）。
+	model.WhitelistInput = "alpha.example.com, beta.example.com\ngamma.example.com\n*.bad.example.com"
+	model.AddWhitelist()
+	if len(model.State.Whitelist) != 3 {
+		t.Fatalf("whitelist = %v, want 3 valid entries added", model.State.Whitelist)
+	}
+	if model.Problem == nil || !strings.Contains(model.Problem.Message, "*.bad.example.com") {
+		t.Fatalf("problem = %+v, want invalid entry reported", model.Problem)
+	}
+	// 非法条目保留在输入框中方便用户修正。
+	if model.WhitelistInput != "*.bad.example.com" {
+		t.Fatalf("WhitelistInput = %q, want only invalid token retained", model.WhitelistInput)
+	}
+
+	// 白名单关键字筛选。
+	model.WhitelistFilter = "BETA"
+	if filtered := model.FilteredWhitelist(); len(filtered) != 1 || filtered[0] != "beta.example.com" {
+		t.Fatalf("FilteredWhitelist = %v, want [beta.example.com]", filtered)
+	}
+	model.WhitelistFilter = ""
+
+	// 自定义手动屏蔽域名。
+	model.CustomBlockInput = "custom-ad.example.com, extra.tracker.test"
+	model.AddCustomBlocks()
+	if model.Problem != nil {
+		t.Fatalf("AddCustomBlocks problem = %+v", model.Problem)
+	}
+	if len(model.CustomBlocks) != 2 {
+		t.Fatalf("CustomBlocks = %v, want 2", model.CustomBlocks)
+	}
+	if got := service.Engine().Check("sub.custom-ad.example.com"); got != adblock.ActionZeroAddress {
+		t.Fatalf("Check custom blocked = %v, want zero_address", got)
+	}
+	model.RemoveCustomBlock("custom-ad.example.com")
+	if len(model.CustomBlocks) != 1 {
+		t.Fatalf("CustomBlocks after remove = %v, want 1", model.CustomBlocks)
+	}
+}
+
+func TestAdBlockViewRendersEditMenuPauseAndCustomBlocks(t *testing.T) {
+	model, service := newAdBlockModel(t, true)
+	source, err := service.AddSource(adblocksvc.SourceInput{
+		Name:     "EasyList",
+		URL:      "https://example.com/list.txt",
+		Response: adblock.ResponseZeroAddress,
+		Format:   adblock.FormatHosts,
+	})
+	if err != nil {
+		t.Fatalf("add source: %v", err)
+	}
+	model.SetEnabled(true)
+	model.Load()
+
+	tester := ui.NewTester(model.View, 1120, 1200)
+	tester.Frame()
+	if !tester.HasText("Pause…") {
+		t.Fatalf("View missing Pause… menu when enabled: %q", tester.Texts())
+	}
+	if !tester.HasText("Custom blocked domains") {
+		t.Fatalf("View missing Custom blocked domains section: %q", tester.Texts())
+	}
+
+	// 通过 Source actions 菜单点开 Edit… 对话框。
+	if err := tester.Click("Source actions"); err != nil {
+		t.Fatalf("click Source actions: %v", err)
+	}
+	if err := tester.ChooseMenuItem("Edit…"); err != nil {
+		t.Fatalf("choose Edit…: %v", err)
+	}
+	tester.Frame()
+	if model.EditingSourceID != source.ID || !tester.HasText("Edit Source") || !tester.HasText("Save") {
+		t.Fatalf("Edit Source dialog did not open properly: editing=%q texts=%q", model.EditingSourceID, tester.Texts())
+	}
+	model.CancelAddSource()
+
+	// 暂停态渲染 Resume Now 按钮。
+	model.PauseFor(10 * time.Minute)
+	tester.Frame()
+	if !tester.HasText("Resume Now") {
+		t.Fatalf("View missing Resume Now button while paused: %q", tester.Texts())
 	}
 }

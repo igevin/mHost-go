@@ -2046,3 +2046,225 @@ func TestServiceExplainAndActivity(t *testing.T) {
 		t.Fatalf("RecentActivity after clear = %+v, want empty", events)
 	}
 }
+
+// —— 编辑来源上限覆盖、临时暂停、批量白名单与自定义屏蔽域名（#187）——
+
+func TestServiceRulesLimitOverrideValidationAndPersistence(t *testing.T) {
+	service := newService(t)
+	limit := 800_000
+	source, err := service.AddSource(SourceInput{
+		Name:               "Large List",
+		URL:                "https://example.com/large.txt",
+		Response:           adblock.ResponseZeroAddress,
+		Format:             adblock.FormatHosts,
+		RulesLimitOverride: &limit,
+	})
+	if err != nil {
+		t.Fatalf("AddSource with override: %v", err)
+	}
+	if source.RulesLimitOverride == nil || *source.RulesLimitOverride != 800_000 {
+		t.Fatalf("created override = %v, want 800000", source.RulesLimitOverride)
+	}
+
+	// 非法上限（0 / 负数 / 超过 200 万绝对上限）必须被拒绝。
+	for _, bad := range []int{0, -100, adblock.AbsoluteMaxRulesPerSource + 1} {
+		v := bad
+		if err := service.UpdateSource(source.ID, SourceInput{
+			Name:               "Large List",
+			URL:                "https://example.com/large.txt",
+			Response:           adblock.ResponseZeroAddress,
+			Format:             adblock.FormatHosts,
+			RulesLimitOverride: &v,
+		}); err == nil {
+			t.Fatalf("UpdateSource accepted invalid limit %d", bad)
+		}
+	}
+
+	// 更新为新的合法上限并落盘。
+	updatedLimit := 1_200_000
+	if err := service.UpdateSource(source.ID, SourceInput{
+		Name:               "Renamed List",
+		URL:                "https://example.com/large.txt",
+		Response:           adblock.ResponseNXDomain,
+		Format:             adblock.FormatHosts,
+		RulesLimitOverride: &updatedLimit,
+	}); err != nil {
+		t.Fatalf("UpdateSource valid override: %v", err)
+	}
+	got := service.State().Sources[0]
+	if got.Name != "Renamed List" || got.Response != adblock.ResponseNXDomain ||
+		got.RulesLimitOverride == nil || *got.RulesLimitOverride != 1_200_000 {
+		t.Fatalf("updated source = %+v, want updated name/response/limit", got)
+	}
+
+	// 清空为 nil 恢复默认上限。
+	if err := service.UpdateSource(source.ID, SourceInput{
+		Name:     "Renamed List",
+		URL:      "https://example.com/large.txt",
+		Response: adblock.ResponseNXDomain,
+		Format:   adblock.FormatHosts,
+	}); err != nil {
+		t.Fatalf("UpdateSource clear override: %v", err)
+	}
+	if got := service.State().Sources[0].RulesLimitOverride; got != nil {
+		t.Fatalf("cleared override = %v, want nil", *got)
+	}
+}
+
+func TestServiceTemporaryPauseAutoResumesAndDoesNotPersistOff(t *testing.T) {
+	service, _ := newServiceWithRules(t, 1)
+	var flushes atomic.Int32
+	service.SetOnEffectiveChange(func() { flushes.Add(1) })
+
+	// 关闭态不允许暂停。
+	if err := service.PauseFor(time.Minute); err == nil {
+		t.Fatal("PauseFor while disabled must fail")
+	}
+
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	flushes.Store(0)
+
+	// 暂停 60ms：引擎立即停止拦截，但磁盘 adblock.json 保持 enabled=true。
+	if err := service.PauseFor(60 * time.Millisecond); err != nil {
+		t.Fatalf("PauseFor: %v", err)
+	}
+	if _, paused := service.PausedUntil(); !paused {
+		t.Fatal("PausedUntil must report paused=true")
+	}
+	if service.Engine().Enabled() {
+		t.Fatal("engine must be disabled while temporarily paused")
+	}
+	if !service.State().Enabled {
+		t.Fatal("persisted state.Enabled must stay true during temporary pause")
+	}
+	if got := flushes.Load(); got != 1 {
+		t.Fatalf("flushes after PauseFor = %d, want 1", got)
+	}
+
+	// 暂停期间即使发生全量引擎重建（如后台刷新完成），也不能提前把引擎打开。
+	service.syncEngine()
+	if service.Engine().Enabled() {
+		t.Fatal("syncEngine must keep engine disabled while temporarily paused")
+	}
+
+	// 到期自动恢复。
+	waitFor(t, func() bool {
+		_, paused := service.PausedUntil()
+		return !paused && service.Engine().Enabled() && flushes.Load() >= 2
+	}, "temporary pause did not auto-resume")
+
+	// 手动提前 Resume 立即恢复。
+	if err := service.PauseFor(10 * time.Minute); err != nil {
+		t.Fatalf("PauseFor 10m: %v", err)
+	}
+	if service.Engine().Enabled() {
+		t.Fatal("engine must be disabled after second PauseFor")
+	}
+	service.Resume()
+	if _, paused := service.PausedUntil(); paused {
+		t.Fatal("PausedUntil must report false after Resume")
+	}
+	if !service.Engine().Enabled() {
+		t.Fatal("engine must be enabled immediately after Resume")
+	}
+
+	// 暂停期间关闭总开关应取消暂停并持久关闭。
+	if err := service.PauseFor(10 * time.Minute); err != nil {
+		t.Fatalf("PauseFor before disable: %v", err)
+	}
+	if err := service.SetEnabled(false); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	if _, paused := service.PausedUntil(); paused {
+		t.Fatal("SetEnabled(false) must cancel temporary pause")
+	}
+	if service.State().Enabled || service.Engine().Enabled() {
+		t.Fatal("both state and engine must be off after SetEnabled(false)")
+	}
+}
+
+func TestServiceAddWhitelistBatchParsesMultipleAndReportsInvalid(t *testing.T) {
+	service := newService(t)
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	flushes := 0
+	service.SetOnEffectiveChange(func() { flushes++ })
+
+	// 混合分隔符（换行、逗号、空格）+ 重复 + 非法条目：合法的批量一次落盘，非法的逐条报告。
+	result, err := service.AddWhitelistBatch("Alpha.Example.COM., beta.example.com\ngamma.example.com, alpha.example.com\n*.bad.example.com")
+	if err != nil {
+		t.Fatalf("partial batch save error: %v", err)
+	}
+	if len(result.Added) != 3 {
+		t.Fatalf("Added = %v, want 3 entries", result.Added)
+	}
+	if len(result.Skipped) != 1 || result.Skipped[0] != "alpha.example.com" {
+		t.Fatalf("Skipped = %v, want [alpha.example.com]", result.Skipped)
+	}
+	if len(result.Invalid) != 1 || result.Invalid[0].Input != "*.bad.example.com" {
+		t.Fatalf("Invalid = %+v, want [*.bad.example.com]", result.Invalid)
+	}
+	if flushes != 1 {
+		t.Fatalf("effective change callbacks = %d, want 1 atomic notification", flushes)
+	}
+	if got := len(service.State().Whitelist); got != 3 {
+		t.Fatalf("whitelist len = %d, want 3", got)
+	}
+}
+
+func TestServiceCustomBlockedDomainsPersistAndRespectWhitelist(t *testing.T) {
+	dir := t.TempDir()
+	service, err := New(dir)
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	if err := service.SetEnabled(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	flushes := 0
+	service.SetOnEffectiveChange(func() { flushes++ })
+
+	res, err := service.AddCustomBlockBatch("custom-ad.example.com, tracker.local.test\n*.bad.com")
+	if err != nil {
+		t.Fatalf("AddCustomBlockBatch: %v", err)
+	}
+	if len(res.Added) != 2 || len(res.Invalid) != 1 {
+		t.Fatalf("batch result = %+v", res)
+	}
+	if flushes != 1 {
+		t.Fatalf("flushes = %d, want 1", flushes)
+	}
+	if got := service.Engine().Check("sub.custom-ad.example.com"); got != adblock.ActionZeroAddress {
+		t.Fatalf("Check custom block = %v, want zero_address", got)
+	}
+	// 白名单仍然优先于自定义屏蔽域名。
+	if err := service.AddWhitelist("safe.custom-ad.example.com"); err != nil {
+		t.Fatalf("add whitelist: %v", err)
+	}
+	if got := service.Engine().Check("safe.custom-ad.example.com"); got != adblock.ActionNone {
+		t.Fatalf("Check whitelisted custom block = %v, want ActionNone", got)
+	}
+
+	// 重启后自定义屏蔽域名依然生效，且 adblock.json 未包含非标准字段。
+	service.Close()
+	restarted, err := New(dir)
+	if err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	defer restarted.Close()
+	if got := restarted.CustomBlocks(); len(got) != 2 {
+		t.Fatalf("restarted custom blocks = %v, want 2", got)
+	}
+	if got := restarted.Engine().Check("sub.custom-ad.example.com"); got != adblock.ActionZeroAddress {
+		t.Fatalf("restarted Check = %v, want zero_address", got)
+	}
+	if err := restarted.RemoveCustomBlock("custom-ad.example.com"); err != nil {
+		t.Fatalf("RemoveCustomBlock: %v", err)
+	}
+	if got := restarted.Engine().Check("sub.custom-ad.example.com"); got != adblock.ActionNone {
+		t.Fatalf("Check after RemoveCustomBlock = %v, want ActionNone", got)
+	}
+}

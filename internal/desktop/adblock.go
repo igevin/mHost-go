@@ -3,10 +3,12 @@ package desktop
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/igevin/mHost-go/internal/adblock"
 	app "github.com/igevin/mHost-go/internal/app"
@@ -56,8 +58,16 @@ type AdBlockModel struct {
 	NewURL         string
 	NewResponse    adblock.Response
 	NewFormat      adblock.Format
+	NewRulesLimit  string
 	WhitelistInput string
-	// AddSourceOpen 表示「添加来源」对话框开着（#147）：表单不再常驻
+	// WhitelistFilter 是白名单列表的关键字筛选输入（#187）。
+	WhitelistFilter string
+	// CustomBlockInput 与 CustomBlocksOpen 管理自定义手动屏蔽域名（#187）。
+	CustomBlockInput string
+	CustomBlocksOpen bool
+	// EditingSourceID 非空表示当前弹窗处于编辑已有来源模式，空表示添加新来源（#187）。
+	EditingSourceID string
+	// AddSourceOpen 表示「添加/编辑来源」对话框开着（#147/#187）：表单不再常驻
 	// 卡片里，默认收起。
 	AddSourceOpen bool
 	// PendingRemoveSource 非空时展示删除来源的二次确认对话框（#175）。
@@ -92,12 +102,14 @@ type AdBlockModel struct {
 	refreshCtx    context.Context
 	refreshCancel context.CancelFunc
 
-	// State / Rules / Stats / Issues / Activity 是最近一次从服务读回来的快照。
+	// State / Rules / Stats / Issues / Activity / CustomBlocks / PausedUntil 是最近一次从服务读回来的快照。
 	State               adblock.State
 	Rules               adblock.View
 	Stats               adblock.Stats
 	Issues              []adblock.Issue
 	Activity            []adblock.ActivityEvent
+	CustomBlocks        []string
+	PausedUntil         time.Time
 	activityLoaded      bool
 	lastActivityVersion uint64
 }
@@ -137,6 +149,8 @@ func (m *AdBlockModel) Load() {
 		m.Stats = adblock.Stats{}
 		m.Issues = nil
 		m.Activity = nil
+		m.CustomBlocks = nil
+		m.PausedUntil = time.Time{}
 		m.activityLoaded = false
 		m.lastActivityVersion = 0
 		return
@@ -145,6 +159,12 @@ func (m *AdBlockModel) Load() {
 	m.Rules = m.Service.View()
 	m.Stats = m.Service.Stats()
 	m.Issues = m.Service.Issues()
+	m.CustomBlocks = m.Service.CustomBlocks()
+	if until, paused := m.Service.PausedUntil(); paused {
+		m.PausedUntil = until
+	} else {
+		m.PausedUntil = time.Time{}
+	}
 	if version := m.Service.ActivityVersion(); !m.activityLoaded || version != m.lastActivityVersion {
 		m.Activity = m.Service.RecentActivity()
 		m.lastActivityVersion = version
@@ -166,7 +186,49 @@ func (m *AdBlockModel) StatusLine() string {
 	if m.Service == nil {
 		return "Ad blocking is unavailable"
 	}
+	if remaining, paused := m.PauseRemaining(); paused {
+		return adBlockPausedStatusLine(remaining)
+	}
 	return adBlockStatusLine(m.State, m.Rules, m.dnsRunning())
+}
+
+// IsPaused 报告广告屏蔽当前是否处于临时暂停态（#187）。
+func (m *AdBlockModel) IsPaused() bool {
+	_, paused := m.PauseRemaining()
+	return paused
+}
+
+// PauseRemaining 返回临时暂停剩余时长（若未暂停则返回 0, false）。
+func (m *AdBlockModel) PauseRemaining() (time.Duration, bool) {
+	if m.Service == nil || !m.State.Enabled {
+		return 0, false
+	}
+	until, paused := m.Service.PausedUntil()
+	if !paused {
+		return 0, false
+	}
+	remaining := time.Until(until)
+	if remaining < 0 {
+		remaining = 0
+	}
+	return remaining, true
+}
+
+// PauseFor 临时暂停广告屏蔽指定时长（#187）。
+func (m *AdBlockModel) PauseFor(duration time.Duration) {
+	m.mutate("Ad blocking could not be paused", func() error {
+		return m.Service.PauseFor(duration)
+	})
+}
+
+// ResumePause 手动提前结束临时暂停（#187）。
+func (m *AdBlockModel) ResumePause() {
+	if m.Service == nil {
+		return
+	}
+	m.Service.Resume()
+	m.Problem = nil
+	m.Load()
 }
 
 // DependencyNotice 是「广告屏蔽依赖 DNS 模式」那句说明。
@@ -251,20 +313,65 @@ func (m *AdBlockModel) autoRefreshOn() bool {
 
 // OpenAddSource 打开「添加来源」对话框，并清掉上一次的失败原因。
 func (m *AdBlockModel) OpenAddSource() {
+	if m.EditingSourceID != "" {
+		// 从编辑模式切回添加模式时清空表单，避免把旧来源内容带进新建弹层。
+		m.EditingSourceID = ""
+		m.NewName = ""
+		m.NewURL = ""
+		m.NewResponse = adblock.ResponseZeroAddress
+		m.NewFormat = adblock.FormatHosts
+		m.NewRulesLimit = ""
+		m.advancedOpen = false
+	}
 	m.AddSourceOpen = true
 	m.addSourceProblem = ""
 	m.addSourceNameTouched = false
 	m.addSourceURLTouched = false
 }
 
-// CancelAddSource 关掉对话框，表单内容留着（下次打开不用重填）。
+// OpenEditSource 打开「编辑来源」对话框并回填当前来源字段（#187）。
+func (m *AdBlockModel) OpenEditSource(sourceID string) {
+	for _, source := range m.State.Sources {
+		if source.ID != sourceID {
+			continue
+		}
+		m.EditingSourceID = source.ID
+		m.NewName = source.Name
+		m.NewURL = source.URL
+		m.NewResponse = source.Response
+		m.NewFormat = source.Format
+		if source.RulesLimitOverride != nil {
+			m.NewRulesLimit = strconv.Itoa(*source.RulesLimitOverride)
+		} else {
+			m.NewRulesLimit = ""
+		}
+		m.advancedOpen = source.Response != adblock.ResponseZeroAddress || source.RulesLimitOverride != nil
+		m.AddSourceOpen = true
+		m.addSourceProblem = ""
+		m.addSourceNameTouched = false
+		m.addSourceURLTouched = false
+		return
+	}
+}
+
+// CancelAddSource 关掉对话框；编辑模式取消时复位表单，添加模式保留草稿方便下次继续填。
 func (m *AdBlockModel) CancelAddSource() {
 	m.AddSourceOpen = false
 	m.addSourceNameTouched = false
 	m.addSourceURLTouched = false
+	m.addSourceProblem = ""
+	if m.EditingSourceID != "" {
+		m.EditingSourceID = ""
+		m.NewName = ""
+		m.NewURL = ""
+		m.NewResponse = adblock.ResponseZeroAddress
+		m.NewFormat = adblock.FormatHosts
+		m.NewRulesLimit = ""
+		m.advancedOpen = false
+	}
 }
 
-// canAddSource 报告表单是否填齐了：缺名称或地址时「Add」不可点，点了也
+// canAddSource 报告表单是否填齐了：缺名称或地址时「Add/Save」不可点，点了也
 // 只会得到一条弹层之外的报错。
 func (m *AdBlockModel) canAddSource() bool {
 	return strings.TrimSpace(m.NewName) != "" && strings.TrimSpace(m.NewURL) != ""
@@ -273,11 +380,19 @@ func (m *AdBlockModel) canAddSource() bool {
 // HasSourceURL 报告当前来源列表里是否已经包含相同的地址（忽略首尾空白，
 // 协议与主机名不区分大小写，路径保持区分大小写）。
 func (m *AdBlockModel) HasSourceURL(rawURL string) bool {
+	return m.HasOtherSourceURL("", rawURL)
+}
+
+// HasOtherSourceURL 报告除 excludeID 外是否存在相同地址的来源（编辑去重用）。
+func (m *AdBlockModel) HasOtherSourceURL(excludeID, rawURL string) bool {
 	target := canonicalSourceURL(rawURL)
 	if target == "" {
 		return false
 	}
 	for _, source := range m.State.Sources {
+		if excludeID != "" && source.ID == excludeID {
+			continue
+		}
 		if canonicalSourceURL(source.URL) == target {
 			return true
 		}
@@ -299,6 +414,33 @@ func canonicalSourceURL(raw string) string {
 	return parsed.String()
 }
 
+func parseRulesLimitInput(raw string) (*int, error) {
+	cleaned := strings.TrimSpace(strings.ReplaceAll(raw, ",", ""))
+	if cleaned == "" {
+		return nil, nil
+	}
+	value, err := strconv.Atoi(cleaned)
+	if err != nil {
+		return nil, fmt.Errorf("rules limit %q is not a whole number", strings.TrimSpace(raw))
+	}
+	if value < 1 {
+		return nil, fmt.Errorf("rules limit must be at least 1")
+	}
+	if value > adblock.AbsoluteMaxRulesPerSource {
+		return nil, fmt.Errorf("rules limit cannot exceed %s", formatCount(adblock.AbsoluteMaxRulesPerSource))
+	}
+	return &value, nil
+}
+
+// SaveSource 提交当前添加或编辑来源表单（#187）。
+func (m *AdBlockModel) SaveSource() {
+	if m.EditingSourceID != "" {
+		m.updateEditingSource()
+		return
+	}
+	m.AddSource()
+}
+
 // AddSource 按表单添加一个来源。成功后清空表单、关掉对话框并自动后台抓取，
 // 失败时留着让用户改，并把原因摆进对话框里（#185）。
 func (m *AdBlockModel) AddSource() {
@@ -309,11 +451,17 @@ func (m *AdBlockModel) AddSource() {
 		m.addSourceProblem = "This list has already been added."
 		return
 	}
+	limitOverride, err := parseRulesLimitInput(m.NewRulesLimit)
+	if err != nil {
+		m.addSourceProblem = err.Error()
+		return
+	}
 	created, err := m.Service.AddSource(adblocksvc.SourceInput{
-		Name:     m.NewName,
-		URL:      m.NewURL,
-		Response: m.NewResponse,
-		Format:   m.NewFormat,
+		Name:               m.NewName,
+		URL:                m.NewURL,
+		Response:           m.NewResponse,
+		Format:             m.NewFormat,
+		RulesLimitOverride: limitOverride,
 	})
 	m.finish("The source could not be added", err)
 	if err != nil {
@@ -327,9 +475,62 @@ func (m *AdBlockModel) AddSource() {
 	m.addSourceURLTouched = false
 	m.NewName = ""
 	m.NewURL = ""
+	m.NewRulesLimit = ""
 	m.AddSourceOpen = false
 	if m.AutoRefreshOnAdd {
 		m.RefreshSource(created.ID)
+	}
+}
+
+func (m *AdBlockModel) updateEditingSource() {
+	if m.Service == nil || m.EditingSourceID == "" {
+		return
+	}
+	id := m.EditingSourceID
+	if m.HasOtherSourceURL(id, m.NewURL) {
+		m.addSourceProblem = "This list has already been added."
+		return
+	}
+	limitOverride, err := parseRulesLimitInput(m.NewRulesLimit)
+	if err != nil {
+		m.addSourceProblem = err.Error()
+		return
+	}
+	prevURL := ""
+	for _, source := range m.State.Sources {
+		if source.ID == id {
+			prevURL = source.URL
+			break
+		}
+	}
+	urlChanged := canonicalSourceURL(prevURL) != canonicalSourceURL(m.NewURL)
+	err = m.Service.UpdateSource(id, adblocksvc.SourceInput{
+		Name:               m.NewName,
+		URL:                m.NewURL,
+		Response:           m.NewResponse,
+		Format:             m.NewFormat,
+		RulesLimitOverride: limitOverride,
+	})
+	m.finish("The source could not be updated", err)
+	if err != nil {
+		if m.Problem != nil {
+			m.addSourceProblem = m.Problem.Message
+		}
+		return
+	}
+	m.addSourceProblem = ""
+	m.addSourceNameTouched = false
+	m.addSourceURLTouched = false
+	m.EditingSourceID = ""
+	m.NewName = ""
+	m.NewURL = ""
+	m.NewResponse = adblock.ResponseZeroAddress
+	m.NewFormat = adblock.FormatHosts
+	m.NewRulesLimit = ""
+	m.advancedOpen = false
+	m.AddSourceOpen = false
+	if urlChanged && m.AutoRefreshOnAdd {
+		m.RefreshSource(id)
 	}
 }
 
@@ -409,16 +610,97 @@ func (m *AdBlockModel) RemoveSource(sourceID string) {
 	m.mutate("The source could not be removed", func() error { return m.Service.RemoveSource(sourceID) })
 }
 
-// AddWhitelist 把输入框里的域名加进白名单。
+// AddWhitelist 把输入框里的一个或多个域名（支持换行/逗号/空格批量粘贴）加进白名单（#187）。
 func (m *AdBlockModel) AddWhitelist() {
 	if m.Service == nil {
 		return
 	}
-	err := m.Service.AddWhitelist(m.WhitelistInput)
-	m.finish("The whitelist could not be changed", err)
-	if err == nil {
-		m.WhitelistInput = ""
+	result, err := m.Service.AddWhitelistBatch(m.WhitelistInput)
+	if err != nil {
+		m.finish("The whitelist could not be changed", err)
+		return
 	}
+	if len(result.Invalid) > 0 {
+		badInputs := make([]string, 0, len(result.Invalid))
+		reasons := make([]string, 0, len(result.Invalid))
+		for _, item := range result.Invalid {
+			badInputs = append(badInputs, item.Input)
+			reasons = append(reasons, fmt.Sprintf("%s (%s)", item.Input, item.Reason))
+		}
+		// 仅保留非法条目在输入框中方便修正（全部无效且只有一条时保持原样）。
+		if len(result.Added) > 0 || len(result.Skipped) > 0 || len(result.Invalid) > 1 {
+			m.WhitelistInput = strings.Join(badInputs, ", ")
+		}
+		msg := strings.Join(reasons, "; ")
+		if len(result.Added) > 0 {
+			msg = fmt.Sprintf("added %d, skipped invalid: %s", len(result.Added), msg)
+		}
+		m.finish("The whitelist could not be changed", fmt.Errorf("%s", msg))
+		return
+	}
+	if len(result.Added) == 0 && len(result.Skipped) > 0 {
+		m.finish("The whitelist could not be changed", fmt.Errorf("%q is already in the whitelist", result.Skipped[0]))
+		return
+	}
+	m.WhitelistInput = ""
+	m.finish("", nil)
+}
+
+// FilteredWhitelist 返回按关键词过滤后的白名单域名列表（#187）。
+func (m *AdBlockModel) FilteredWhitelist() []string {
+	needle := strings.ToLower(strings.TrimSpace(m.WhitelistFilter))
+	if needle == "" {
+		return m.State.Whitelist
+	}
+	out := make([]string, 0, len(m.State.Whitelist))
+	for _, domain := range m.State.Whitelist {
+		if strings.Contains(strings.ToLower(domain), needle) {
+			out = append(out, domain)
+		}
+	}
+	return out
+}
+
+// AddCustomBlocks 批量添加自定义手动屏蔽域名（#187）。
+func (m *AdBlockModel) AddCustomBlocks() {
+	if m.Service == nil {
+		return
+	}
+	result, err := m.Service.AddCustomBlockBatch(m.CustomBlockInput)
+	if err != nil {
+		m.finish("Custom blocked domains could not be changed", err)
+		return
+	}
+	if len(result.Invalid) > 0 {
+		badInputs := make([]string, 0, len(result.Invalid))
+		reasons := make([]string, 0, len(result.Invalid))
+		for _, item := range result.Invalid {
+			badInputs = append(badInputs, item.Input)
+			reasons = append(reasons, fmt.Sprintf("%s (%s)", item.Input, item.Reason))
+		}
+		if len(result.Added) > 0 || len(result.Skipped) > 0 || len(result.Invalid) > 1 {
+			m.CustomBlockInput = strings.Join(badInputs, ", ")
+		}
+		msg := strings.Join(reasons, "; ")
+		if len(result.Added) > 0 {
+			msg = fmt.Sprintf("added %d, skipped invalid: %s", len(result.Added), msg)
+		}
+		m.finish("Custom blocked domains could not be changed", fmt.Errorf("%s", msg))
+		return
+	}
+	if len(result.Added) == 0 && len(result.Skipped) > 0 {
+		m.finish("Custom blocked domains could not be changed", fmt.Errorf("%q is already blocked", result.Skipped[0]))
+		return
+	}
+	m.CustomBlockInput = ""
+	m.finish("", nil)
+}
+
+// RemoveCustomBlock 从自定义手动屏蔽列表中移除一个域名（#187）。
+func (m *AdBlockModel) RemoveCustomBlock(domain string) {
+	m.mutate("Custom blocked domains could not be changed", func() error {
+		return m.Service.RemoveCustomBlock(domain)
+	})
 }
 
 // RemoveWhitelist 把一个域名从白名单里去掉。
@@ -694,11 +976,34 @@ func adBlockStatusLine(state adblock.State, view adblock.View, dnsRunning bool) 
 			active++
 		}
 	}
+	if active == 0 {
+		noun := "rules"
+		if rules == 1 {
+			noun = "rule"
+		}
+		return fmt.Sprintf("On · %s custom %s", formatCount(rules), noun)
+	}
 	noun := "sources"
 	if active == 1 {
 		noun = "source"
 	}
 	return fmt.Sprintf("On · %s rules from %d %s", formatCount(rules), active, noun)
+}
+
+// adBlockPausedStatusLine 生成临时暂停时的状态行（#187）。
+func adBlockPausedStatusLine(remaining time.Duration) string {
+	minutes := pauseRemainingMinutes(remaining)
+	if minutes <= 1 {
+		return "Paused · resumes in less than 1 min"
+	}
+	return fmt.Sprintf("Paused · resumes in %d min", minutes)
+}
+
+func pauseRemainingMinutes(remaining time.Duration) int {
+	if remaining <= 0 {
+		return 0
+	}
+	return int(math.Ceil(remaining.Minutes()))
 }
 
 // adBlockDependencyNotice 说明广告屏蔽依赖 DNS 模式。
@@ -776,10 +1081,14 @@ func adBlockAutoRefreshHint(state adblock.State, draft string) string {
 // 用 NXDOMAIN 的来源在界面上和别的没有任何区别。列表格式不再是用户要关心
 // 的概念（添加时自动探测），所以不管来源声明的是什么格式都不说。
 func adBlockSourceDetail(source adblock.Source) string {
-	if source.Response == adblock.ResponseZeroAddress {
-		return ""
+	var parts []string
+	if source.Response != adblock.ResponseZeroAddress {
+		parts = append(parts, adBlockResponseLabel(source.Response))
 	}
-	return adBlockResponseLabel(source.Response)
+	if source.RulesLimitOverride != nil && *source.RulesLimitOverride > 0 {
+		parts = append(parts, fmt.Sprintf("Limit: %s rules", formatCount(*source.RulesLimitOverride)))
+	}
+	return strings.Join(parts, " · ")
 }
 
 // adBlockStatsHeadline 是统计卡的主数字：拦了多少次。

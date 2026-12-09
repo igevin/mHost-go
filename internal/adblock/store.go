@@ -22,6 +22,9 @@ import (
 const (
 	// StateFileName 是状态文件名。
 	StateFileName = "adblock.json"
+	// CustomBlockFileName 是自定义手动屏蔽域名的独立侧车文件名（#187）。
+	// 不放进 adblock.json，以保持与原版 Rust mHost 的 schema 100% 兼容。
+	CustomBlockFileName = "adblock-custom.json"
 	// CacheDirName 是缓存目录名。
 	CacheDirName = "adblock-cache"
 	// CacheFileExtension 是缓存文件扩展名。
@@ -50,6 +53,60 @@ func (s *Store) Directory() string { return s.directory }
 // StatePath 返回状态文件的路径。
 func (s *Store) StatePath() string {
 	return filepath.Join(s.directory, StateFileName)
+}
+
+// CustomBlocksPath 返回自定义屏蔽域名侧车文件的路径（#187）。
+func (s *Store) CustomBlocksPath() string {
+	return filepath.Join(s.directory, CustomBlockFileName)
+}
+
+type customBlocksDoc struct {
+	Domains []string `json:"domains"`
+}
+
+// LoadCustomBlocks 读取自定义手动屏蔽域名列表。
+// 文件不存在视为首次使用，返回空切片且无错误；文件内容损坏时返回空切片与 warning，
+// 不阻断广告屏蔽主服务启动。
+func (s *Store) LoadCustomBlocks() ([]string, []Issue, error) {
+	data, err := os.ReadFile(s.CustomBlocksPath())
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return []string{}, nil, nil
+		}
+		return nil, nil, fmt.Errorf("read %s: %w", CustomBlockFileName, err)
+	}
+	var doc customBlocksDoc
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return []string{}, []Issue{{
+			Code:     "custom_blocks_corrupt",
+			Severity: SeverityWarning,
+			Message:  "The custom blocked domains list could not be read and was skipped.",
+			Detail:   err.Error(),
+		}}, nil
+	}
+	if doc.Domains == nil {
+		return []string{}, nil, nil
+	}
+	return doc.Domains, nil, nil
+}
+
+// SaveCustomBlocks 原子写入自定义手动屏蔽域名列表（独立侧车文件，不动 adblock.json）。
+func (s *Store) SaveCustomBlocks(domains []string) error {
+	if err := os.MkdirAll(s.directory, 0o700); err != nil {
+		return fmt.Errorf("create %s: %w", s.directory, err)
+	}
+	if domains == nil {
+		domains = []string{}
+	}
+	data, err := json.MarshalIndent(customBlocksDoc{Domains: domains}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode %s: %w", CustomBlockFileName, err)
+	}
+	data = append(data, '\n')
+	if err := writeFileAtomic(s.CustomBlocksPath(), data, 0o600); err != nil {
+		return fmt.Errorf("write %s: %w", CustomBlockFileName, err)
+	}
+	return nil
 }
 
 // Load 读状态。
@@ -269,10 +326,11 @@ func (s *Store) SweepTemporaries() (int, error) {
 	return removed, nil
 }
 
-// isStateTemporaryName 判断是不是本包写状态文件时的临时文件：
-// `.adblock.json.tmp-<随机>`。
+// isStateTemporaryName 判断是不是本包写状态或侧车文件时的临时文件：
+// `.adblock.json.tmp-<随机>` 或 `.adblock-custom.json.tmp-<随机>`。
 func isStateTemporaryName(name string) bool {
-	return strings.HasPrefix(name, "."+StateFileName+".tmp-")
+	return strings.HasPrefix(name, "."+StateFileName+".tmp-") ||
+		strings.HasPrefix(name, "."+CustomBlockFileName+".tmp-")
 }
 
 // isCacheTemporaryName 判断是不是本包写缓存文件时的临时文件：

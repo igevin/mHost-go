@@ -158,6 +158,15 @@ func NewAlphaModel(boot *alphaboot.Result, picker app.DirectoryPicker) *AlphaMod
 	}
 	if boot.AdBlock == nil {
 		model.AdBlock.UnavailableReason = adBlockUnavailableReason(boot.Issues)
+	} else {
+		boot.AdBlock.SetOnPauseChange(func() {
+			if model.closed.Load() || model.AdBlock == nil {
+				return
+			}
+			model.AdBlock.dispatch(func() {
+				model.AdBlock.Load()
+			})
+		})
 	}
 
 	if boot.DNS != nil {

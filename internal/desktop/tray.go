@@ -1,8 +1,10 @@
 package desktop
 
 import (
+	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/igevin/mHost-go/internal/app/appname"
@@ -38,9 +40,11 @@ type traySnapshot struct {
 	DNSBusy       bool
 	DNSAction     dnsstatus.Action
 
-	AdBlockAvailable bool
-	AdBlockEnabled   bool
-	AdBlockBusy      bool
+	AdBlockAvailable     bool
+	AdBlockEnabled       bool
+	AdBlockPaused        bool
+	AdBlockPausedMinutes int
+	AdBlockBusy          bool
 }
 
 // Equal 逐字段比较两份托盘快照，用于跳过无变化的原生菜单重建。
@@ -58,6 +62,8 @@ func (a traySnapshot) Equal(b traySnapshot) bool {
 		a.DNSAction == b.DNSAction &&
 		a.AdBlockAvailable == b.AdBlockAvailable &&
 		a.AdBlockEnabled == b.AdBlockEnabled &&
+		a.AdBlockPaused == b.AdBlockPaused &&
+		a.AdBlockPausedMinutes == b.AdBlockPausedMinutes &&
 		a.AdBlockBusy == b.AdBlockBusy
 }
 
@@ -70,6 +76,8 @@ type trayActions struct {
 	StopDNS            func()
 	RestoreDNS         func()
 	ToggleAdBlock      func(enabled bool)
+	PauseAdBlock       func(duration time.Duration)
+	ResumeAdBlock      func()
 }
 
 // trayTarget 是原生 *mygo.Tray 的最小抽象，方便单测验证差量刷新。
@@ -175,6 +183,22 @@ func trayHostsSummary(activeName string, drifted bool) string {
 	return "Hosts: " + activeName
 }
 
+func trayAdBlockSummary(snap traySnapshot) string {
+	if !snap.AdBlockEnabled {
+		return "Ad Blocking: Off"
+	}
+	if snap.AdBlockPaused {
+		if snap.AdBlockPausedMinutes > 0 {
+			return fmt.Sprintf("Ad Blocking: Paused (%d min left)", snap.AdBlockPausedMinutes)
+		}
+		return "Ad Blocking: Paused"
+	}
+	if !snap.DNSAvailable || snap.DNSState != dnsstatus.DisplayRunning {
+		return "Ad Blocking: On (waiting for DNS Mode)"
+	}
+	return "Ad Blocking: On"
+}
+
 // buildTrayMenuItems 按当前状态构建托盘菜单项列表。
 func buildTrayMenuItems(snap traySnapshot, actions trayActions) []*mygo.MenuItem {
 	items := []*mygo.MenuItem{
@@ -187,11 +211,7 @@ func buildTrayMenuItems(snap traySnapshot, actions trayActions) []*mygo.MenuItem
 		})
 	}
 	if snap.AdBlockAvailable {
-		adLabel := "Ad Blocking: Off"
-		if snap.AdBlockEnabled {
-			adLabel = "Ad Blocking: On"
-		}
-		items = append(items, &mygo.MenuItem{Label: adLabel, Disabled: true})
+		items = append(items, &mygo.MenuItem{Label: trayAdBlockSummary(snap), Disabled: true})
 	}
 
 	var quickItems []*mygo.MenuItem
@@ -276,6 +296,47 @@ func buildTrayMenuItems(snap traySnapshot, actions trayActions) []*mygo.MenuItem
 				}
 			},
 		})
+		if snap.AdBlockEnabled {
+			if snap.AdBlockPaused {
+				quickItems = append(quickItems, &mygo.MenuItem{
+					Label:    "Resume Ad Blocking",
+					Disabled: snap.AdBlockBusy,
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						if actions.ResumeAdBlock != nil {
+							actions.ResumeAdBlock()
+						}
+					},
+				})
+			} else {
+				durations := []struct {
+					label    string
+					duration time.Duration
+				}{
+					{"For 5 minutes", 5 * time.Minute},
+					{"For 10 minutes", 10 * time.Minute},
+					{"For 15 minutes", 15 * time.Minute},
+					{"For 30 minutes", 30 * time.Minute},
+				}
+				sub := make([]*mygo.MenuItem, 0, len(durations))
+				for _, opt := range durations {
+					d := opt.duration
+					sub = append(sub, &mygo.MenuItem{
+						Label:    opt.label,
+						Disabled: snap.AdBlockBusy,
+						Click: func(*mygo.MenuItem, *mygo.Window) {
+							if actions.PauseAdBlock != nil {
+								actions.PauseAdBlock(d)
+							}
+						},
+					})
+				}
+				quickItems = append(quickItems, &mygo.MenuItem{
+					Label:    "Pause Ad Blocking",
+					Disabled: snap.AdBlockBusy,
+					Submenu:  sub,
+				})
+			}
+		}
 	}
 
 	if len(quickItems) > 0 {
@@ -342,11 +403,15 @@ func (m *AlphaModel) TraySnapshot() traySnapshot {
 		snap.DNSAction = primaryDNSAction(view.Actions)
 	}
 	if m.AdBlock != nil && m.AdBlock.Service != nil {
-		// 直接读模型里缓存的快照（启动时预热、变更后刷新），不在渲染路径上
+		// 直接读模型里缓存的快照与无锁暂停时间戳，不在渲染路径上
 		// 持服务锁深拷贝，避免与后台写盘竞争阻塞 UI 线程。
 		snap.AdBlockAvailable = true
 		snap.AdBlockEnabled = m.AdBlock.State.Enabled
 		snap.AdBlockBusy = m.AdBlock.BusyLabel != ""
+		if remaining, paused := m.AdBlock.PauseRemaining(); paused {
+			snap.AdBlockPaused = true
+			snap.AdBlockPausedMinutes = pauseRemainingMinutes(remaining)
+		}
 	}
 	return snap
 }
@@ -449,6 +514,20 @@ func (m *AlphaModel) TrayActions(showWindow func()) trayActions {
 			runOnUI(func() {
 				if m.AdBlock != nil && m.AdBlock.Service != nil {
 					m.AdBlock.SetEnabled(enabled)
+				}
+			})
+		},
+		PauseAdBlock: func(duration time.Duration) {
+			runOnUI(func() {
+				if m.AdBlock != nil && m.AdBlock.Service != nil {
+					m.AdBlock.PauseFor(duration)
+				}
+			})
+		},
+		ResumeAdBlock: func() {
+			runOnUI(func() {
+				if m.AdBlock != nil && m.AdBlock.Service != nil {
+					m.AdBlock.ResumePause()
 				}
 			})
 		},
