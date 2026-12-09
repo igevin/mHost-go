@@ -77,8 +77,9 @@ func (e *Engine) AdBlock() *adblock.Engine {
 }
 
 // answerFromAdBlock 按广告屏蔽规则作答。没命中（放行）时返回 ok=false，
-// 交给本地规则、缓存与上游。
-func (e *Engine) answerFromAdBlock(parsed parsedQuery) ([]byte, bool, error) {
+// 交给缓存与上游。localRuleChecked/hasLocalRule 复用 answerFromRules 的单趟
+// 扫描结果，避免 A/AAAA 热路径重复遍历本地规则集。
+func (e *Engine) answerFromAdBlock(parsed parsedQuery, localRuleChecked, hasLocalRule bool) ([]byte, bool, error) {
 	engine := e.adBlock.engine.Load()
 	if engine == nil {
 		return nil, false, nil
@@ -94,7 +95,11 @@ func (e *Engine) answerFromAdBlock(parsed parsedQuery) ([]byte, bool, error) {
 	}
 	// 本地 DNS 规则优先于广告屏蔽（#155/#183）：只要任意地址族的本地规则
 	// 覆盖了这个域名，其 AAAA / HTTPS / SVCB 查询同样不该被广告屏蔽错杀。
-	if rules := e.Rules(); rules != nil {
+	if localRuleChecked {
+		if hasLocalRule {
+			return nil, false, nil
+		}
+	} else if rules := e.Rules(); rules != nil {
 		if _, ok := rules.Lookup(parsed.Question.Name.String(), dnsrule.FamilyAny); ok {
 			return nil, false, nil
 		}

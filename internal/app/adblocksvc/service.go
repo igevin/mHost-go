@@ -440,8 +440,6 @@ func (s *Service) UpdateSource(sourceID string, input SourceInput) error {
 		return err
 	}
 
-	wasEnabled := false
-	sourceWasEnabled := false
 	s.mu.Lock()
 	index := indexOfSource(&s.state, sourceID)
 	if index < 0 {
@@ -449,8 +447,6 @@ func (s *Service) UpdateSource(sourceID string, input SourceInput) error {
 		return ErrSourceNotFound
 	}
 	current := s.state.Sources[index]
-	wasEnabled = s.state.Enabled
-	sourceWasEnabled = current.Enabled
 	s.mu.Unlock()
 
 	dropCache := current.URL != normalized.URL || current.Format != normalized.Format
@@ -484,9 +480,17 @@ func (s *Service) UpdateSource(sourceID string, input SourceInput) error {
 			return err
 		}
 		// 缓存已经删了、状态没改成：引擎要跟磁盘一致（旧规则不能继续在
-		// 引擎里冒充「当前来源的规则」）。
+		// 引擎里冒充「当前来源的规则」），并按**最新**状态判断是否需要刷系统缓存。
 		s.syncEngine()
-		if wasEnabled && sourceWasEnabled {
+		s.mu.Lock()
+		stillActive := s.state.Enabled
+		if idx := indexOfSource(&s.state, sourceID); idx >= 0 {
+			stillActive = stillActive && s.state.Sources[idx].Enabled
+		} else {
+			stillActive = false
+		}
+		s.mu.Unlock()
+		if stillActive {
 			s.notifyEffectiveChange()
 		}
 		return fmt.Errorf("the old cache was removed but the source could not be updated: %w", err)
