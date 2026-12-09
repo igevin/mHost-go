@@ -1841,7 +1841,18 @@ func TestAutoRefreshChecksLastFetchedAtOnStartupAndAfterClockJump(t *testing.T) 
 	if err := store.DeleteCache("22222222-2222-4222-8222-222222222222"); err != nil {
 		t.Fatalf("delete fresh cache: %v", err)
 	}
-	waitFor(t, func() bool { return hitsFresh.Load() >= 1 }, "fresh source with missing cache was not refetched")
+	// 等两个来源本次刷新都落盘（LastFetchedAt == base）再推进墙钟，避免在
+	// Refresher 写入 LastFetchedAt 之前就把时钟拨快 25 小时。
+	waitFor(t, func() bool {
+		if hitsFresh.Load() < 1 {
+			return false
+		}
+		st := service.State()
+		s1 := st.FindSource("11111111-1111-4111-8111-111111111111")
+		s2 := st.FindSource("22222222-2222-4222-8222-222222222222")
+		return s1 != nil && s1.LastFetchedAt != nil && s1.LastFetchedAt.Equal(base) &&
+			s2 != nil && s2.LastFetchedAt != nil && s2.LastFetchedAt.Equal(base)
+	}, "fresh source with missing cache was not refetched and persisted")
 
 	// 模拟休眠/跨天：墙钟推进 25 小时，两个来源都到期，下一次巡检应全部刷新。
 	advanceClock(25 * time.Hour)
