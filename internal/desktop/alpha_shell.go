@@ -15,6 +15,7 @@ import (
 	app "github.com/igevin/mHost-go/internal/app"
 	"github.com/igevin/mHost-go/internal/app/alphaboot"
 	"github.com/igevin/mHost-go/internal/app/appname"
+	"github.com/igevin/mHost-go/internal/app/updatecheck"
 	"github.com/igevin/mHost-go/internal/app/version"
 	"github.com/igevin/mHost-go/internal/dnsrule"
 	"github.com/igevin/mHost-go/internal/hostsfile"
@@ -113,6 +114,18 @@ type AlphaModel struct {
 	// 托盘发起的 DNS 操作待观察标记（#176）：后台操作失败时自动唤起主窗口
 	// 并切到 DNS 页，让用户看到错误与「仍然接管」等出路；成功时保持静默。
 	trayDNSActionPending bool
+
+	// 更新检查（与原项目一致：仅检查 GitHub Releases 最新版并打开下载页）。
+	UpdateChecker         UpdateChecker
+	updateMu              sync.Mutex
+	updateStatus          updateCheckStatus
+	updateSilent          bool
+	latestRelease         *updatecheck.LatestRelease
+	updateErr             error
+	updateNoticeDismissed bool
+	updateSeq             uint64
+	updateCancel          context.CancelFunc
+	pendingOpenURL        string
 }
 
 const defaultCopyFeedbackTTL = 1800 * time.Millisecond
@@ -238,6 +251,9 @@ func (m *AlphaModel) Start() {
 	if m.AdBlock != nil && !m.adBlockLoaded {
 		m.adBlockLoaded = true
 		m.AdBlock.Load()
+	}
+	if m.UpdateChecker != nil {
+		m.startUpdateCheck(true)
 	}
 }
 
@@ -577,6 +593,10 @@ func (m *AlphaModel) appMenuButton(c *ui.Context) {
 		}
 		menu.Separator()
 		menu.Item("Version " + version.Version).Disabled(true)
+		if menu.Item("Check for Updates…").Chosen() {
+			m.aboutOpen = true
+			m.CheckForUpdates()
+		}
 		if menu.Item("About mHost-go…").Chosen() {
 			m.aboutOpen = true
 		}
@@ -599,9 +619,7 @@ func (m *AlphaModel) aboutDialog(c *ui.Context) {
 			ui.Text(c, "Version "+version.Version).FontSize(fontSecondary).TextColor(theme.TextMuted)
 			ui.Text(c, "Hosts and local DNS for macOS. This build is ad-hoc signed and not notarized: macOS will ask you to allow the first launch.").
 				FontSize(fontCaption).TextColor(theme.TextMuted)
-			if ui.Button(c, "Close").Clicked() {
-				m.aboutOpen = false
-			}
+			m.aboutUpdateSection(c)
 		})
 	})
 	if !open {
@@ -662,6 +680,7 @@ func (m *AlphaModel) View(c *ui.Context) {
 		})
 	m.aboutDialog(c)
 	m.overlapDialog(c)
+	m.flushPendingOpenURL(c)
 }
 
 // dnsView 渲染 DNS 模式的 Profile 页。首次进入时才加载列表：DNS 页
@@ -787,6 +806,9 @@ func (m *AlphaModel) shellNotifications() []Notification {
 		})
 	}
 	if notice := m.bootNotice(); notice != nil {
+		items = append(items, *notice)
+	}
+	if notice := m.updateNotification(); notice != nil {
 		items = append(items, *notice)
 	}
 	switch m.SelectedNav {
@@ -1523,6 +1545,7 @@ func (m *AlphaModel) hasModalOpen() bool {
 
 func (m *AlphaModel) Close() error {
 	m.closed.Store(true)
+	m.cancelUpdateCheck()
 	m.copyMu.Lock()
 	if m.copyTimer != nil {
 		m.copyTimer.Stop()
