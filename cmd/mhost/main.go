@@ -10,6 +10,7 @@ import (
 	"github.com/igevin/mHost-go/internal/app/alphaboot"
 	"github.com/igevin/mHost-go/internal/app/appname"
 	"github.com/igevin/mHost-go/internal/app/demo"
+	"github.com/igevin/mHost-go/internal/app/updatecheck"
 	"github.com/igevin/mHost-go/internal/app/version"
 	"github.com/igevin/mHost-go/internal/desktop"
 	"github.com/igevin/mHost-go/internal/storage"
@@ -48,7 +49,9 @@ func main() {
 			model = desktop.NewStartupErrorModel(err)
 			break
 		}
-		model = desktop.NewAlphaModel(boot, &desktop.NativeDirectoryPicker{})
+		alpha := desktop.NewAlphaModel(boot, &desktop.NativeDirectoryPicker{})
+		alpha.UpdateChecker = updatecheck.NewChecker()
+		model = alpha
 	}
 
 	if err := desktop.NewApp(model).Run(); err != nil {
