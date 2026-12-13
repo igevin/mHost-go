@@ -128,10 +128,6 @@ func (m *AlphaModel) openExternalURL(rawURL string) {
 	if rawURL == "" {
 		return
 	}
-	if m.OpenURL != nil {
-		m.OpenURL(rawURL)
-		return
-	}
 	m.pendingOpenURL = rawURL
 }
 
@@ -141,7 +137,17 @@ func (m *AlphaModel) flushPendingOpenURL(c *ui.Context) {
 	}
 	target := m.pendingOpenURL
 	m.pendingOpenURL = ""
-	c.OpenURLThen(target, func(err error) {
+	m.openURLWithContext(c, target)
+}
+
+func (m *AlphaModel) openURLWithContext(c *ui.Context, rawURL string) {
+	if rawURL == "" {
+		return
+	}
+	c.OpenURLThen(rawURL, func(err error) {
+		if m.closed.Load() {
+			return
+		}
 		if err != nil {
 			m.setShellProblem("Could not open the release page in your browser.", err)
 		}
@@ -192,7 +198,7 @@ func (m *AlphaModel) aboutUpdateSection(c *ui.Context) {
 	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 		if m.updateStatus == updateStatusAvailable && m.latestRelease != nil {
 			if ui.Button(c, "Download").Clicked() {
-				m.openExternalURL(m.latestRelease.URL)
+				m.openURLWithContext(c, m.latestRelease.URL)
 			}
 		}
 		checkLabel := "Check for Updates"

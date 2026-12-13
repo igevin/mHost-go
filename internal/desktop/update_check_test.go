@@ -3,6 +3,7 @@ package desktop
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -48,9 +49,7 @@ func TestStartupUpdateCheckNotifiesAndDownloads(t *testing.T) {
 			}, nil
 		},
 	}
-	var openedURL string
 	model.UpdateChecker = checker
-	model.OpenURL = func(u string) { openedURL = u }
 
 	model.Start()
 	if checker.callCount() != 1 {
@@ -67,8 +66,9 @@ func TestStartupUpdateCheckNotifiesAndDownloads(t *testing.T) {
 		t.Fatalf("click Download: %v", err)
 	}
 	tester.Frame()
-	if openedURL != "https://github.com/igevin/mHost-go/releases/tag/v9.9.9" {
-		t.Fatalf("openedURL = %q", openedURL)
+	wantURLs := []string{"https://github.com/igevin/mHost-go/releases/tag/v9.9.9"}
+	if !slices.Equal(tester.OpenedURLs(), wantURLs) {
+		t.Fatalf("OpenedURLs = %v, want %v", tester.OpenedURLs(), wantURLs)
 	}
 
 	if err := tester.Click("Dismiss"); err != nil {
@@ -125,7 +125,6 @@ func TestStartupUpdateCheckIsSilentOnFailureAndUpToDate(t *testing.T) {
 func TestSettingsMenuCheckForUpdatesAndAboutStates(t *testing.T) {
 	t.Run("Settings menu Check for Updates opens About with available release", func(t *testing.T) {
 		model := newNavShell(t)
-		var openedURL string
 		model.UpdateChecker = &stubUpdateChecker{
 			fn: func(_ context.Context, _ string) (*updatecheck.LatestRelease, error) {
 				return &updatecheck.LatestRelease{
@@ -135,7 +134,6 @@ func TestSettingsMenuCheckForUpdatesAndAboutStates(t *testing.T) {
 				}, nil
 			},
 		}
-		model.OpenURL = func(u string) { openedURL = u }
 
 		tester := ui.NewTester(model.View, 1120, 760)
 		tester.Frame()
@@ -156,8 +154,56 @@ func TestSettingsMenuCheckForUpdatesAndAboutStates(t *testing.T) {
 		if err := tester.Click("Download"); err != nil {
 			t.Fatalf("click Download in About: %v", err)
 		}
-		if openedURL != "https://github.com/igevin/mHost-go/releases/tag/v9.9.9" {
-			t.Fatalf("openedURL = %q", openedURL)
+		wantURLs := []string{"https://github.com/igevin/mHost-go/releases/tag/v9.9.9"}
+		if !slices.Equal(tester.OpenedURLs(), wantURLs) {
+			t.Fatalf("OpenedURLs = %v, want %v", tester.OpenedURLs(), wantURLs)
+		}
+	})
+
+	t.Run("opening About mHost-go does not trigger network check when idle", func(t *testing.T) {
+		model := newNavShell(t)
+		checker := &stubUpdateChecker{}
+		model.UpdateChecker = checker
+
+		tester := ui.NewTester(model.View, 1120, 760)
+		tester.Frame()
+		if err := tester.Click("Settings"); err != nil {
+			t.Fatal(err)
+		}
+		if err := tester.ChooseMenuItem("About mHost-go…"); err != nil {
+			t.Fatalf("ChooseMenuItem: %v", err)
+		}
+		tester.Frame()
+
+		if !model.aboutOpen {
+			t.Fatal("About dialog should open")
+		}
+		if checker.callCount() != 0 {
+			t.Fatalf("checker calls = %d, want 0 when opening About", checker.callCount())
+		}
+	})
+
+	t.Run("open URL failure surfaces shell problem", func(t *testing.T) {
+		model := newNavShell(t)
+		model.UpdateChecker = &stubUpdateChecker{
+			fn: func(_ context.Context, _ string) (*updatecheck.LatestRelease, error) {
+				return &updatecheck.LatestRelease{
+					Tag: "v9.9.9",
+					URL: "https://github.com/igevin/mHost-go/releases/tag/v9.9.9",
+				}, nil
+			},
+		}
+		model.Start()
+
+		tester := ui.NewTester(model.View, 1120, 760)
+		tester.FailOpenURL(errors.New("no browser configured"))
+		tester.Frame()
+		if err := tester.Click("Download"); err != nil {
+			t.Fatalf("click Download: %v", err)
+		}
+		tester.Frame()
+		if !tester.HasText("Could not open the release page in your browser.") {
+			t.Fatalf("open URL failure banner missing: %q", tester.Texts())
 		}
 	})
 

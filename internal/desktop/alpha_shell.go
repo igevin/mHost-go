@@ -117,7 +117,6 @@ type AlphaModel struct {
 
 	// 更新检查（与原项目一致：仅检查 GitHub Releases 最新版并打开下载页）。
 	UpdateChecker         UpdateChecker
-	OpenURL               func(string)
 	updateMu              sync.Mutex
 	updateStatus          updateCheckStatus
 	updateSilent          bool
@@ -600,9 +599,6 @@ func (m *AlphaModel) appMenuButton(c *ui.Context) {
 		}
 		if menu.Item("About mHost-go…").Chosen() {
 			m.aboutOpen = true
-			if m.UpdateChecker != nil && m.updateStatus == updateStatusIdle {
-				m.CheckForUpdates()
-			}
 		}
 	})
 }
@@ -633,7 +629,6 @@ func (m *AlphaModel) aboutDialog(c *ui.Context) {
 
 func (m *AlphaModel) View(c *ui.Context) {
 	theme := c.Theme()
-	m.flushPendingOpenURL(c)
 	// #37：主页面 Apply/Rollback/Undo 完成后，辅助页缓存同步失效。
 	m.invalidateOnNewReceipt()
 	// 全局导航快捷键（#175）：Cmd+1 Hosts / Cmd+2 DNS / Cmd+, Data。
@@ -685,6 +680,7 @@ func (m *AlphaModel) View(c *ui.Context) {
 		})
 	m.aboutDialog(c)
 	m.overlapDialog(c)
+	m.flushPendingOpenURL(c)
 }
 
 // dnsView 渲染 DNS 模式的 Profile 页。首次进入时才加载列表：DNS 页
